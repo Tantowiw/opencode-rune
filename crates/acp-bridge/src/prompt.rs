@@ -53,7 +53,11 @@ impl Bridge {
         let item = json!({ "id": id, "sessionID": sid, "time": { "created": ids::now_ms() }, "type": "user", "payload": payload, "delivery": delivery });
         if let Some(s) = self.sessions.get_mut(sid) {
             s.inbox.push(item.clone());
-            session::step_gate(&mut s.gate, GateEvent::Admitted);
+            // The app re-admits a queue it rewrites with `resume: false`
+            // (`crates/opencode-kit/src/client/rewrite.rs:264-287`): that doesn't release a halt.
+            if body["resume"] != false {
+                session::step_gate(&mut s.gate, GateEvent::Admitted);
+            }
         }
         self.emit("session.inbox.enqueued", sid, true, json!({ "inboxID": id, "sessionID": sid, "item": { "type": "user", "payload": payload, "delivery": delivery } }));
         // A session whose last load failed tries again for a new prompt.
@@ -72,6 +76,10 @@ impl Bridge {
             return;
         }
         let reachable = self.agent.ready() || self.agent.pending();
+        if reachable && s.never_prompted() && matches!(s.link, Link::Unloaded { .. } | Link::Failed { .. }) {
+            self.link_event(sid, crate::link::LinkEvent::Renew);
+            return;
+        }
         match &s.link {
             Link::Creating(_) | Link::Loading { .. } => {}
             Link::Unloaded { .. } if reachable => self.request_load(sid),
@@ -267,9 +275,14 @@ impl Bridge {
     /// whether waiting steers go on afterwards ([`session::Gate`]).
     pub fn interrupt(&mut self, sid: &str, resume: bool) -> Response {
         let Some(s) = self.sessions.get_mut(sid) else { return Response::error(404, "Session not found") };
-        if s.turn.stoppable() {
+        if !s.turn.idle() {
+            // A second interrupt while the first is being cancelled (Stop, then Rewind's plain
+            // interrupt, `crates/opencode-kit/src/session_ops.rs:81-85`) still says what happens to
+            // the waiting steers.
             session::step_gate(&mut s.gate, GateEvent::Stopped { resume });
-            self.turn_event(sid, TurnEvent::Cancel { deadline: Instant::now() + CANCEL_DEADLINE });
+            if s.turn.stoppable() {
+                self.turn_event(sid, TurnEvent::Cancel { deadline: Instant::now() + CANCEL_DEADLINE });
+            }
             return Response::ok(json!({ "interrupted": true }));
         }
         if s.turn.idle() && matches!(s.link, Link::Creating(_) | Link::Loading { .. }) {

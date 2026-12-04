@@ -87,6 +87,18 @@ impl ToolState {
     }
 }
 
+/// One part of a call in the transcript: its `input` as stored (fitted), a digest of the input
+/// it was fitted from (so an unchanged input isn't fitted and said again), and what it cost the
+/// message's budget (given back when the input changes).
+#[derive(Debug)]
+pub struct Part {
+    pub id: String,
+    pub name: String,
+    pub input: Value,
+    pub source: u64,
+    pub cost: usize,
+}
+
 /// One agent tool call: what the agent said about it so far, and its parts in the transcript.
 #[derive(Debug)]
 pub struct Tool {
@@ -96,8 +108,8 @@ pub struct Tool {
     pub call: String,
     /// What the agent sent about it, merged (title, kind, rawInput, locations, diffs, tool, preview).
     pub raw: Value,
-    /// Parts already in the transcript: `(id, name, input)`.
-    pub parts: Vec<(String, String, Value)>,
+    /// Parts already in the transcript.
+    pub parts: Vec<Part>,
     pub output: String,
     /// The output last reported as progress.
     pub shown: String,
@@ -236,14 +248,15 @@ impl Tool {
     }
 }
 
-/// `input` within what the message has left (`budget`, spent as it is used): whole when it
-/// fits, else only the strings that name it, clipped.
-pub fn fit(input: Value, budget: &mut usize) -> Value {
+/// `input` within what the message has left (`budget`, spent as it is used) and what it cost:
+/// whole when it fits, else only the strings that name it, clipped. The budget counts the JSON
+/// as sent; the per-part cap counts the texts themselves, so escaping (quotes, newlines) can't
+/// push an edit whose two texts are each within [`PART_LIMIT`] over it.
+pub fn fit(input: Value, budget: &mut usize) -> (Value, usize) {
     let size = input.to_string().len();
-    // An edit's two whole texts are each within the part limit.
-    if size <= *budget && size <= 2 * PART_LIMIT + 4096 {
+    if size <= *budget && text_len(&input) <= 2 * PART_LIMIT + 4096 {
         *budget -= size;
-        return input;
+        return (input, size);
     }
     let mut slim = Map::new();
     for key in ["path", "command", "url", "pattern", "description"] {
@@ -252,12 +265,28 @@ pub fn fit(input: Value, budget: &mut usize) -> Value {
         }
     }
     let slim = Value::Object(slim);
-    *budget = budget.saturating_sub(slim.to_string().len());
-    slim
+    let cost = slim.to_string().len();
+    *budget = budget.saturating_sub(cost);
+    (slim, cost)
+}
+
+/// The bytes of a value's strings and keys, unescaped.
+fn text_len(v: &Value) -> usize {
+    match v {
+        Value::String(s) => s.len(),
+        Value::Array(a) => a.iter().map(text_len).sum(),
+        Value::Object(o) => o.iter().map(|(k, v)| k.len() + text_len(v)).sum(),
+        other => other.to_string().len(),
+    }
+}
+
+/// A digest of `v` (FNV-1a over its JSON), to tell a changed input from the same one again.
+pub fn digest(v: &Value) -> u64 {
+    v.to_string().bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 
 /// `s` cut to at most `limit` bytes on a character boundary.
-fn clip(s: &str, limit: usize) -> &str {
+pub fn clip(s: &str, limit: usize) -> &str {
     if s.len() <= limit {
         return s;
     }

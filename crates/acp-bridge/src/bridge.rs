@@ -417,9 +417,16 @@ impl Bridge {
         self.deleted = map["deleted"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
     }
 
-    /// Marks the map due for the next tick's write.
+    /// Marks the map due for the next tick's write: for changes a lost write only makes stale
+    /// (a view, a rename, a turn's times).
     pub fn save_map(&mut self) {
         self.map = MapSave::Due;
+    }
+
+    /// Writes the map now: for changes a lost write would undo in a way the app sees (a session
+    /// made, whose id and transcript the map ties together, or one deleted, which would come back).
+    pub fn save_map_now(&mut self) {
+        self.write_map();
     }
 
     fn write_map(&mut self) {

@@ -142,7 +142,7 @@ impl Bridge {
         let transcript = Transcript::Held { messages: Vec::new(), record: Record::Bridge };
         self.sessions.insert(sid.clone(), Session::new(sid.clone(), meta, Link::Creating(Creating::AwaitingAgent), transcript));
         if self.add_project(&directory) {
-            self.save_map();
+            self.save_map_now();
         }
         self.send_new_session(&sid);
         self.defer(Wait::Create { sid }, reply, AGENT_WAIT);
@@ -190,6 +190,11 @@ impl Bridge {
     /// Deletes the session from the app: the bridge forgets it (and its transcript) and closes it
     /// in the agent; the agent's own history stays until R9 (`session/delete`, Fase 3).
     fn delete(&mut self, sid: &str) -> Response {
+        // A running turn is cancelled first: the agent stops, waiting permissions are answered
+        // `cancelled` (contract R9).
+        if self.sessions.get(sid).is_some_and(|s| s.turn.stoppable()) {
+            self.turn_event(sid, crate::turn::TurnEvent::Cancel { deadline: std::time::Instant::now() });
+        }
         let Some(s) = self.sessions.remove(sid) else { return Response::error(404, "Session not found") };
         if let Some(acp) = s.acp() {
             self.by_acp.remove(&acp);
@@ -199,7 +204,7 @@ impl Bridge {
             }
         }
         self.disk.remove_transcript(sid);
-        self.save_map();
+        self.save_map_now();
         self.emit_as(ids::ascending("evt"), "session.deleted", sid, false, json!({ "sessionID": sid }));
         Response::Empty(204)
     }
@@ -227,6 +232,12 @@ impl Bridge {
         let Some(delivery) = body["delivery"].as_str().filter(|d| matches!(*d, "steer" | "queue")) else { return Response::error(400, "delivery must be steer or queue") };
         let Some(entry) = self.sessions.get_mut(sid).and_then(|s| s.inbox.iter_mut().find(|i| i["id"] == item)) else { return Response::error(404, "Inbox item not found") };
         entry["delivery"] = delivery.into();
+        // Turning a queued prompt into a steer is the user asking for it now, as a new prompt is.
+        if delivery == "steer"
+            && let Some(s) = self.sessions.get_mut(sid)
+        {
+            crate::session::step_gate(&mut s.gate, crate::session::GateEvent::Admitted);
+        }
         self.emit("session.inbox.delivery.changed", sid, true, json!({ "sessionID": sid, "inboxID": item, "delivery": delivery }));
         // A queued prompt turned into a steer can go now.
         self.pump(sid);

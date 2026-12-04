@@ -100,11 +100,12 @@ impl Replay {
         let Some(content) = self.messages[index]["content"].as_array_mut() else { return };
         for (n, (name, input)) in tool.describe(&[]).into_iter().enumerate() {
             let id = tool.part_id(n);
-            // A part already written keeps its input; a new one spends from the budget.
-            let input = match content.iter().find(|p| p["id"] == id.as_str()) {
-                Some(part) => part["state"]["input"].clone(),
-                None => tools::fit(input, &mut self.budget),
-            };
+            // A part written before gives back what its stored input cost, then the input as it
+            // stands now is fitted (a call's input can grow over its updates).
+            if let Some(old) = content.iter().find(|p| p["id"] == id.as_str()) {
+                self.budget += old["state"]["input"].to_string().len();
+            }
+            let (input, _) = tools::fit(input, &mut self.budget);
             let mut state = json!({ "status": tool.status(), "input": input });
             match tool.state {
                 ToolState::Completed { .. } => {

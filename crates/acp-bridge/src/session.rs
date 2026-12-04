@@ -149,6 +149,12 @@ impl Session {
     }
 
     /// The agent's session id (from the link), once the agent has made the session.
+    /// The bridge's own session with no prompt in its record yet (the agent keeps no such session
+    /// across its restarts, [`crate::link::LinkEvent::Renew`]).
+    pub fn never_prompted(&self) -> bool {
+        matches!(&self.transcript, Transcript::Held { messages, record: Record::Bridge } if !messages.iter().any(|m| m["type"] == "user"))
+    }
+
     pub fn acp(&self) -> Option<String> {
         self.link.acp().map(str::to_owned)
     }
@@ -223,13 +229,12 @@ pub fn key(m: &Value) -> (i64, String) {
     (m["time"]["created"].as_i64().unwrap_or(0), m["id"].as_str().unwrap_or("").to_owned())
 }
 
-/// Bytes one page may carry: well under the app's 32 MiB read limit
-/// (`crates/opencode-kit/src/client/http.rs:26`), however many tool inputs its messages hold.
-const PAGE_BYTES: usize = 16 * 1024 * 1024;
-
-/// One `GET …/message` page: newest first, at most `limit` messages and [`PAGE_BYTES`] (always at
-/// least one message), after `cursor` (opaque to the app). A cursor the bridge didn't make, or
-/// one past the end, gives an empty page.
+/// One `GET …/message` page: newest first, `limit` messages (fewer only at the end of the
+/// history), after `cursor` (opaque to the app). A cursor the bridge didn't make, or one past the
+/// end, gives an empty page. No byte cap: a page shorter than asked reads as the history's start
+/// to the app (`apps/desktop/src/session/pages/mod.rs:583`), and a page over its 32 MiB read limit
+/// makes the app ask again for fewer (`apps/desktop/src/session/pages/worker.rs:134-138`; the
+/// bridge sends `content-length`). Tool inputs are already bounded per message (`tools::MESSAGE_BUDGET`).
 pub fn page(messages: &[Value], limit: usize, cursor: Option<&str>) -> Value {
     use base64::Engine;
     let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -243,16 +248,7 @@ pub fn page(messages: &[Value], limit: usize, cursor: Option<&str>) -> Value {
         },
     };
     let rest: Vec<&Value> = sorted.into_iter().filter(|m| after.as_ref().is_none_or(|a| key(m) < *a)).collect();
-    let mut bytes = 0;
-    let data: Vec<Value> = rest
-        .iter()
-        .take(limit)
-        .take_while(|m| {
-            bytes += m.to_string().len();
-            bytes <= PAGE_BYTES || bytes == m.to_string().len()
-        })
-        .map(|m| (*m).clone())
-        .collect();
+    let data: Vec<Value> = rest.iter().take(limit).map(|m| (*m).clone()).collect();
     let encode = |m: &Value| {
         let (t, id) = key(m);
         engine.encode(json!({ "t": t, "id": id }).to_string())

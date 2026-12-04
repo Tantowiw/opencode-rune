@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use crate::bridge::Bridge;
 use crate::ids;
 use crate::link::{Link, Loading};
-use crate::tools::{self, Tool, ToolEffect, ToolState};
+use crate::tools::{self, Part, Tool, ToolEffect, ToolState};
 use crate::turn::{self, Kind, TurnEffect, TurnEvent};
 
 impl Bridge {
@@ -74,27 +74,35 @@ impl Bridge {
         let (assistant, mut budget) = (live.assistant.clone(), live.budget);
         let now = ids::now_ms();
         // New parts appear (in the call's current state); a running call's changed input is said
-        // again; a finished call's parts stay as they ended.
+        // again; a finished call's parts stay as they ended. A changed input gives back what the
+        // old one cost before it is fitted, and is said again only when what is stored changes.
         for (n, (name, input)) in tool.describe(&dirs).into_iter().enumerate() {
-            match tool.parts.get(n) {
+            let source = tools::digest(&input);
+            match tool.parts.get_mut(n) {
                 None => {
                     let id = tool.part_id(n);
-                    let input = tools::fit(input, &mut budget);
+                    let (input, cost) = tools::fit(input, &mut budget);
                     self.part_write(sid, &assistant, &id, |content| content.push(json!({ "type": "tool", "id": id, "name": name, "executed": false, "state": { "status": "pending", "input": input }, "time": { "created": now } })));
                     self.emit("session.tool.input.started", sid, true, json!({ "sessionID": sid, "assistantMessageID": assistant, "id": id, "name": name }));
-                    tool.parts.push((id, name, input));
+                    tool.parts.push(Part { id, name, input, source, cost });
                     for effect in tool.state.catch_up() {
                         self.part_effect(sid, &assistant, &tool, n, effect);
                     }
                 }
-                Some((_, _, old)) if *old != input && !tool.state.terminal() => {
-                    let input = tools::fit(input, &mut budget);
-                    tool.parts[n].2 = input;
+                Some(part) if part.source != source && !tool.state.terminal() => {
+                    let mut trial = budget + part.cost;
+                    let (fitted, cost) = tools::fit(input, &mut trial);
+                    budget = trial;
+                    (part.source, part.cost) = (source, cost);
+                    if fitted == part.input {
+                        continue;
+                    }
+                    part.input = fitted;
                     if matches!(tool.state, ToolState::Running { .. }) {
                         self.part_effect(sid, &assistant, &tool, n, ToolEffect::Called);
                     } else {
-                        let input = tool.parts[n].2.clone();
-                        self.part_state(sid, &assistant, &tool.parts[n].0, |state| state["input"] = input);
+                        let (id, input) = (tool.parts[n].id.clone(), tool.parts[n].input.clone());
+                        self.part_state(sid, &assistant, &id, |state| state["input"] = input);
                     }
                 }
                 Some(_) => {}
@@ -107,7 +115,7 @@ impl Bridge {
         // Live output of a running shell.
         if matches!(tool.state, ToolState::Running { .. }) && tool.output != tool.shown {
             tool.shown = tool.output.clone();
-            let shells: Vec<String> = tool.parts.iter().filter(|(_, name, _)| name == "shell").map(|(id, _, _)| id.clone()).collect();
+            let shells: Vec<String> = tool.parts.iter().filter(|p| p.name == "shell").map(|p| p.id.clone()).collect();
             for id in shells {
                 let metadata = tool.metadata("shell");
                 self.part_state(sid, &assistant, &id, |state| state["metadata"] = metadata.clone());
@@ -134,7 +142,7 @@ impl Bridge {
     /// `called` (the app doesn't read `input.ended`).
     fn part_effect(&mut self, sid: &str, assistant: &str, tool: &Tool, n: usize, effect: ToolEffect) {
         let now = ids::now_ms();
-        let Some((id, name, input)) = tool.parts.get(n) else { return };
+        let Some(Part { id, name, input, .. }) = tool.parts.get(n) else { return };
         match effect {
             ToolEffect::Called => {
                 self.part_state(sid, assistant, id, |state| (state["status"], state["input"]) = ("running".into(), input.clone()));

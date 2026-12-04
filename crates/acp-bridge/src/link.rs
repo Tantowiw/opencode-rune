@@ -7,6 +7,8 @@
 //! Unloaded | Failed --Want--> Loading(Queued) --Send--> Loading(Requested{replay}) --ok--> Active
 //!                                                                                --err/agent lost--> Failed
 //! Active --agent lost--> Unloaded
+//! Unloaded | Failed --Renew--> Creating(AwaitingAgent)   (a bridge session never prompted: the
+//!                                                         agent keeps no such session, so it is made again)
 //! ```
 //!
 //! `Send` carries a request id reserved by the loop ([`crate::rpc::Rpc::reserve`]); a transition
@@ -58,6 +60,9 @@ pub enum LinkEvent<'a> {
     /// `session/load` answered.
     Loaded { rpc: u64, result: Result<(), String> },
     AgentLost { why: String },
+    /// The bridge's own session was never prompted: the agent doesn't keep those across its
+    /// restarts (`session/load` answers "Session not found"), so it is made anew.
+    Renew,
 }
 
 #[derive(Debug)]
@@ -70,6 +75,8 @@ pub enum LinkEffect {
     Created { acp: String },
     /// The session never came to be: the loop drops it and answers its create with an error.
     CreateFailed { message: String },
+    /// The old agent session id is dropped; `session/new` goes out when the agent is Ready.
+    Renew { old: String },
     /// The replay, as page messages.
     Ready { replay: Vec<Value> },
     LoadFailed { message: String },
@@ -99,6 +106,7 @@ pub fn step(link: &mut Link, event: LinkEvent) -> LinkEffect {
         },
         (Link::Loading { acp, .. }, LinkEvent::AgentLost { why }) => (Link::Failed { acp, message: why.clone() }, LinkEffect::LoadFailed { message: why }),
         (Link::Active { acp }, LinkEvent::AgentLost { .. }) => (Link::Unloaded { acp }, LinkEffect::None),
+        (Link::Unloaded { acp } | Link::Failed { acp, .. }, LinkEvent::Renew) => (Link::Creating(Creating::AwaitingAgent), LinkEffect::Renew { old: acp }),
         (state, _) => (state, LinkEffect::None),
     };
     *link = next;

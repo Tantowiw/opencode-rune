@@ -34,6 +34,10 @@ impl Bridge {
                 self.pump_loads();
             }
             LinkEffect::Created { acp } => self.created(sid, acp),
+            LinkEffect::Renew { old } => {
+                self.by_acp.remove(&old);
+                self.send_new_session(sid);
+            }
             LinkEffect::CreateFailed { message } => self.create_failed(sid, &message),
             LinkEffect::Ready { replay } => {
                 self.ensure_transcript(sid);
@@ -78,7 +82,13 @@ impl Bridge {
     /// The agent made the session: only now is it announced (`session.created`).
     fn created(&mut self, sid: &str, acp: String) {
         self.by_acp.insert(acp, sid.to_owned());
-        self.save_map();
+        // The (empty) transcript file goes down before the map that names the session owned: a
+        // bridge that dies before the first prompt reads it back as the bridge's own, empty
+        // session, not as one to load from the agent (which may not know a session never prompted).
+        if let Err(e) = self.disk.append(sid, &[]) {
+            eprintln!("acp-bridge: writing a transcript failed: {e}");
+        }
+        self.save_map_now();
         let Some(s) = self.sessions.get(sid) else { return };
         let data = json!({
             "sessionID": sid, "projectID": s.meta.project, "location": { "directory": s.meta.directory },

@@ -335,3 +335,39 @@ bisa dipicu dari Devin asli memakai agent ACP palsu (skrip Bun di `$TMPDIR`, tid
   Hanya terjadi bila 12 pesan berisi > 16 MiB input tool.
 - Uji write 1 MB dan izin webfetch/grep memakai agent palsu, karena Devin asli tidak bisa diminta menghasilkannya dengan andal.
 - `metadata.input` untuk aksi non-shell/file belum terlihat di dock untuk tool Devin asli.
+
+### Perbaikan reviewer setelah Fase 2.1 — 4 Des 2026
+
+Dikerjakan langsung oleh reviewer (Claude) atas temuan review Fase 2.1 (Mythos 5.2 High + uji langsung). Satu commit
+`fix(acp): review fixes after Fase 2.1`.
+
+| Temuan | Perbaikan |
+|---|---|
+| M1 anggaran dipotong ulang tanpa refund; part yang sudah di-slim di-fit ulang tiap update | \`tools::Part { id, name, input, source, cost }\`: \`source\` = digest input asal, \`cost\` = biaya di anggaran. Input berubah → biaya lama dikembalikan dulu, lalu di-fit; \`session.tool.called\` hanya dikirim bila yang tersimpan berubah. \`fit()\` mengembalikan \`(Value, cost)\`. Replay juga mengembalikan biaya input lama sebelum fit ulang |
+| M2 peta tertunda bisa hilang saat jembatan mati | \`save_map_now()\` untuk perubahan struktural: session dibuat (\`created\`), dihapus (\`delete\`), proyek baru (\`create\`). View/rename/waktu turn tetap digabung per tick |
+| M3 halaman pendek karena \`PAGE_BYTES\` | Batas byte halaman dihapus: halaman selalu \`limit\` pesan (lebih sedikit hanya di akhir riwayat). Halaman > 32 MiB ditangani app (\`TooLarge\` → \`shrink_limit\`, \`apps/desktop/src/session/pages/worker.rs:134-138\`); input tool sudah dibatasi per pesan |
+| m1 interrupt kedua saat Cancelling diabaikan | Gate tetap di-step (\`Stopped { resume }\`) selama turn belum Idle; cancel hanya bila \`stoppable\` |
+| m2 Halted + PATCH ke steer macet | \`inbox_delivery\` ke \`steer\` → \`GateEvent::Admitted\` |
+| m3 \`resume:false\` dari rewrite antrean membuka Halted | \`admit\` step \`Admitted\` hanya bila \`body.resume != false\` |
+| m4 resource kosong / \`metadata.input\` tanpa batas | \`find_map\` melewati string kosong; \`metadata.input\` lewat \`tools::fit\` dengan batas \`PART_LIMIT\` |
+| m5 hapus saat turn hidup | \`delete\` mengirim \`TurnEvent::Cancel\` dulu (session/cancel + izin tertunda \`cancelled\`) |
+| m7 batas per part mengukur JSON ter-escape | Batas per part mengukur teks mentah (\`text_len\`); anggaran tetap JSON terkirim |
+| n2 once/reject per kind | \`optionId\` persis dulu, lalu per kind dengan mengecualikan id \`*global*\` / \`*bypass*\` |
+| n3 fallback always → once tetap \`reply:"always"\` | Event \`permission.replied\` memakai \`"once"\` bila tidak ada opsi aman |
+| **Baru (ditemukan saat uji M2)** | Session milik jembatan yang mati **sebelum prompt pertama** tidak punya file transkrip → setelah restart dianggap \`Absent\`, \`session/load\` ke Devin gagal "Session not found" (Devin tidak menyimpan session yang belum pernah di-prompt), session tak bisa dipakai. Perbaikan: \`created()\` menulis file transkrip kosong sebelum peta; mesin \`Link\` mendapat \`LinkEvent::Renew\` (\`Unloaded\`/\`Failed\` → \`Creating(AwaitingAgent)\`, efek \`Renew { old }\`); \`pump\` memakainya untuk session milik jembatan tanpa pesan user (\`Session::never_prompted\`), jadi session dibuat ulang dengan \`session/new\` |
+
+Ditunda (tercatat): m6 keluaran tool belum masuk anggaran; m8 kerja berat di event loop (\`describe\`/\`shown\` clone);
+n1 \`Process.writer: Option\`, \`Ask.tool\` kosong, \`Replay.acp\` kosong; n4 status \`.git\` tidak disegarkan. Gagal \`session/new\`
+saat Renew menghapus session kosong itu tanpa menggagalkan prompt yang menunggu secara eksplisit (kasus tepi).
+
+**Verifikasi (live ke Devin asli, data terisolasi, log RPC lewat pembungkus \`devin\`):**
+- Allow always → \`{"outcome":"selected","optionId":"allow_session"}\`; Stop saat izin menunggu → agent menerima \`cancelled\`,
+  reply sesudahnya 404, urutan \`tool.failed → permission.replied → step.failed → execution.interrupted\`.
+- Halted (interrupt tanpa resume) → antrean tetap; prompt baru jalan lalu antrean terkirim. Halted lalu PATCH ke steer →
+  langsung jalan tanpa prompt baru (m2).
+- Create lalu \`SIGKILL\` jembatan seketika → setelah restart session ada (200) dan prompt pertama berhasil (Renew, \`session.created\`).
+- Ulang skenario Fase 2: edit (kartu \`edit {path, oldString, newString}\`), izin shell, Stop di tengah izin, keamanan
+  (401/413/431/400, password tidak ada di env agent); balasan izin kedua sekarang 404.
+- \`GET …/message?limit=2\` → 2 pesan + \`cursor.next\`.
+- \`cargo clippy -p acp-bridge --all-targets -- -D warnings\` bersih, build \`dev-fast\` lolos, \`scripts/guardrails.sh\` 11/11; tidak ada
+  \`devin acp\` tersisa.

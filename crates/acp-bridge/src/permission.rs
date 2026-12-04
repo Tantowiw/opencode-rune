@@ -93,7 +93,9 @@ pub fn step(ask: &mut Ask, event: AskEvent) -> AskEffect {
                 Some(option) => json!({ "outcome": "selected", "optionId": option }),
                 None => json!({ "outcome": "cancelled" }),
             };
-            (AskState::Replied, AskEffect::Answer { request, outcome, reply: decision.word() })
+            // "Always" with no safe option to save it goes as "once", and the app hears so.
+            let reply = if matches!(decision, Decision::Always) && always(&options).is_none() { Decision::Once.word() } else { decision.word() };
+            (AskState::Replied, AskEffect::Answer { request, outcome, reply })
         }
         (AskState::Asked { request, .. }, AskEvent::Cancel) => (AskState::Cancelled, AskEffect::Answer { request, outcome: json!({ "outcome": "cancelled" }), reply: "reject" }),
         (state, _) => (state, AskEffect::None),
@@ -111,7 +113,12 @@ fn always(options: &[Value]) -> Option<String> {
 /// `once`; `reject` → kind `reject_once`. Never `reject_always`, which saves a rule the user
 /// didn't choose (R11). `None` → `cancelled`.
 fn pick(options: &[Value], decision: Decision) -> Option<String> {
-    let of = |kind: &str| options.iter().find(|o| o["kind"] == kind).and_then(|o| o["optionId"].as_str()).map(str::to_owned);
+    // The option named exactly for it first (Devin's `allow_once` / `reject_once`), else one of
+    // its kind, never one that reaches past the folder or turns permissions off.
+    let safe = |o: &&Value| o["optionId"].as_str().is_some_and(|id| !id.contains("global") && !id.contains("bypass"));
+    let of = |kind: &str| {
+        options.iter().find(|o| o["optionId"] == kind).or_else(|| options.iter().filter(safe).find(|o| o["kind"] == kind)).and_then(|o| o["optionId"].as_str()).map(str::to_owned)
+    };
     match decision {
         Decision::Once => of("allow_once"),
         Decision::Always => always(options).or_else(|| of("allow_once")),
@@ -138,7 +145,7 @@ impl Bridge {
         let parts = tool.map(|t| t.describe(&dirs)).unwrap_or_default();
         let action = parts.first().map_or_else(|| "other".to_owned(), |(name, _)| name.clone());
         // What it touches, from every part: paths, URLs, patterns, commands.
-        let mut resources: Vec<String> = parts.iter().filter_map(|(_, input)| ["command", "url", "pattern", "path"].iter().find_map(|k| input[*k].as_str()).filter(|r| !r.is_empty()).map(str::to_owned)).collect();
+        let mut resources: Vec<String> = parts.iter().filter_map(|(_, input)| ["command", "url", "pattern", "path"].iter().find_map(|k| input[*k].as_str().filter(|r| !r.is_empty())).map(str::to_owned)).collect();
         if resources.is_empty()
             && let Some(command) = params["toolCall"]["_meta"]["cognition.ai/editableCommand"].as_str().filter(|c| !c.is_empty())
         {
@@ -150,6 +157,8 @@ impl Bridge {
         if !matches!(action.as_str(), "shell" | "edit" | "write" | "read")
             && let Some(input) = tool.map(|t| t.raw["rawInput"].clone()).filter(Value::is_object)
         {
+            let mut cap = crate::tools::PART_LIMIT;
+            let (input, _) = crate::tools::fit(input, &mut cap);
             data["metadata"] = json!({ "input": input });
         }
         // "Allow always" is offered only when the same picker would find an option for it.
