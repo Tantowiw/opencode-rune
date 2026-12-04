@@ -223,8 +223,13 @@ pub fn key(m: &Value) -> (i64, String) {
     (m["time"]["created"].as_i64().unwrap_or(0), m["id"].as_str().unwrap_or("").to_owned())
 }
 
-/// One `GET …/message` page: newest first, `limit` long, after `cursor` (opaque to the app).
-/// A cursor the bridge didn't make, or one past the end, gives an empty page.
+/// Bytes one page may carry: well under the app's 32 MiB read limit
+/// (`crates/opencode-kit/src/client/http.rs:26`), however many tool inputs its messages hold.
+const PAGE_BYTES: usize = 16 * 1024 * 1024;
+
+/// One `GET …/message` page: newest first, at most `limit` messages and [`PAGE_BYTES`] (always at
+/// least one message), after `cursor` (opaque to the app). A cursor the bridge didn't make, or
+/// one past the end, gives an empty page.
 pub fn page(messages: &[Value], limit: usize, cursor: Option<&str>) -> Value {
     use base64::Engine;
     let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -238,7 +243,16 @@ pub fn page(messages: &[Value], limit: usize, cursor: Option<&str>) -> Value {
         },
     };
     let rest: Vec<&Value> = sorted.into_iter().filter(|m| after.as_ref().is_none_or(|a| key(m) < *a)).collect();
-    let data: Vec<Value> = rest.iter().take(limit).map(|m| (*m).clone()).collect();
+    let mut bytes = 0;
+    let data: Vec<Value> = rest
+        .iter()
+        .take(limit)
+        .take_while(|m| {
+            bytes += m.to_string().len();
+            bytes <= PAGE_BYTES || bytes == m.to_string().len()
+        })
+        .map(|m| (*m).clone())
+        .collect();
     let encode = |m: &Value| {
         let (t, id) = key(m);
         engine.encode(json!({ "t": t, "id": id }).to_string())
@@ -247,7 +261,7 @@ pub fn page(messages: &[Value], limit: usize, cursor: Option<&str>) -> Value {
     if let Some(first) = data.first() {
         cursor["previous"] = encode(first).into();
     }
-    if rest.len() > limit
+    if rest.len() > data.len()
         && let Some(last) = data.last()
     {
         cursor["next"] = encode(last).into();

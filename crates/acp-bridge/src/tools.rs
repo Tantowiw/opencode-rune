@@ -191,7 +191,7 @@ impl Tool {
                 let command = input["command"].as_str().or_else(|| raw["preview"].as_str()).unwrap_or("");
                 ("shell", json!({ "command": clip(command, PART_LIMIT), "description": raw["title"] }))
             }
-            ("grep" | "glob" | "search", _) | (_, "search") => ("grep", json!({ "pattern": input["pattern"].as_str().or_else(|| input["query"].as_str()).unwrap_or(""), "path": input["path"] })),
+            ("grep" | "glob" | "search", _) | (_, "search") => ("grep", json!({ "pattern": input["pattern"].as_str().or_else(|| input["query"].as_str()).unwrap_or(""), "path": input["path"].as_str().map(rel) })),
             ("fetch" | "web_fetch", _) | (_, "fetch") => ("webfetch", json!({ "url": input["url"] })),
             ("todo_write", _) => ("todowrite", json!({ "todos": input["todos"] })),
             (other, _) => return vec![(other.to_owned(), if input.is_null() { json!({}) } else { input.clone() })],

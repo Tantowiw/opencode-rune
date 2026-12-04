@@ -138,7 +138,7 @@ impl Bridge {
         let parts = tool.map(|t| t.describe(&dirs)).unwrap_or_default();
         let action = parts.first().map_or_else(|| "other".to_owned(), |(name, _)| name.clone());
         // What it touches, from every part: paths, URLs, patterns, commands.
-        let mut resources: Vec<String> = parts.iter().filter_map(|(_, input)| ["command", "path", "url", "pattern"].iter().find_map(|k| input[*k].as_str()).filter(|r| !r.is_empty()).map(str::to_owned)).collect();
+        let mut resources: Vec<String> = parts.iter().filter_map(|(_, input)| ["command", "url", "pattern", "path"].iter().find_map(|k| input[*k].as_str()).filter(|r| !r.is_empty()).map(str::to_owned)).collect();
         if resources.is_empty()
             && let Some(command) = params["toolCall"]["_meta"]["cognition.ai/editableCommand"].as_str().filter(|c| !c.is_empty())
         {
