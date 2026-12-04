@@ -107,6 +107,8 @@ pub struct Bridge {
     pub deletes: HashMap<u64, Result<(), String>>,
     /// The agent's models, thinking levels and modes (`config`).
     pub catalog: crate::config::CatalogState,
+    /// Session terminals (`term`): a deleted session's end with it, all end on the way out.
+    pub terms: Arc<crate::term::Terminals>,
 }
 
 pub fn run(config: crate::Config, disk: Disk, listener: TcpListener, port: u16) -> i32 {
@@ -114,7 +116,8 @@ pub fn run(config: crate::Config, disk: Disk, listener: TcpListener, port: u16) 
     // The bridge's "server location": the user's home, as a shell's would be, never the folder the
     // app happened to start in (`/` when macOS opens it from the Finder).
     let home = std::env::home_dir().or_else(|| std::env::current_dir().ok()).and_then(|p| p.to_str().map(str::to_owned)).unwrap_or_else(|| "/".into());
-    let guard = Arc::new(Guard { password: config.password.clone(), port, home: home.clone() });
+    let terms = Arc::new(crate::term::Terminals::default());
+    let guard = Arc::new(Guard { password: config.password.clone(), port, home: home.clone(), terms: terms.clone() });
     if let Err(error) = http::serve(listener, guard, tx.clone()) {
         eprintln!("acp-bridge: serve: {error}");
         return 1;
@@ -132,7 +135,7 @@ pub fn run(config: crate::Config, disk: Disk, listener: TcpListener, port: u16) 
         crate::admin::watch_stdin(tx.clone());
     }
     crate::admin::watch_signals(tx.clone());
-    let mut bridge = Bridge::new(config, disk, tx, home);
+    let mut bridge = Bridge::new(config, disk, tx, home, terms);
     bridge.start_agent();
     // The loop holds a sender itself: it ends when the bridge's life does (state machine 11).
     for event in rx {
@@ -146,7 +149,7 @@ pub fn run(config: crate::Config, disk: Disk, listener: TcpListener, port: u16) 
 }
 
 impl Bridge {
-    fn new(config: crate::Config, disk: Disk, tx: Sender<Event>, cwd: String) -> Bridge {
+    fn new(config: crate::Config, disk: Disk, tx: Sender<Event>, cwd: String, terms: Arc<crate::term::Terminals>) -> Bridge {
         let mut bridge = Bridge {
             tx,
             name: config.name,
@@ -168,6 +171,7 @@ impl Bridge {
             canon: HashMap::new(),
             cwd,
             caps: crate::admin::Caps::default(),
+            terms,
             life: crate::admin::Life::Serving,
             deletes: HashMap::new(),
             catalog: crate::config::CatalogState::Unknown,

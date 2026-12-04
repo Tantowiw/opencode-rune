@@ -96,6 +96,8 @@ pub struct Guard {
     pub port: u16,
     /// The bridge's home folder (`/api/fs/list` is served on the connection thread from it).
     pub home: String,
+    /// Session terminals, served on the connection thread too (`term`).
+    pub terms: Arc<crate::term::Terminals>,
 }
 
 /// Starts accepting on `listener`.
@@ -147,6 +149,30 @@ fn connection(stream: TcpStream, guard: &Guard, tx: &Sender<Event>) {
             write(&mut out, Response::error(403, "Host not allowed"), true).ok();
             return;
         }
+        // A terminal's socket carries no Authorization: its single-use ticket, minted behind the
+        // password, is its pass (`crates/opencode-kit/src/persistent_pty.rs:168-191`).
+        if let Some(pty) = crate::term_ws::target(&parsed.method, &parsed.segments) {
+            let upgrade = parsed.header("upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket"));
+            let Some(key) = parsed.header("sec-websocket-key").filter(|_| upgrade).map(str::to_owned) else {
+                write(&mut out, Response::error(400, "Expected a WebSocket upgrade"), true).ok();
+                return;
+            };
+            let q = |k: &str| parsed.query.iter().find(|(name, _)| name == k).map(|(_, v)| v.as_str());
+            if !guard.terms.redeem(q("ticket").unwrap_or(""), &pty) {
+                write(&mut out, Response::error(401, "Unauthorized"), true).ok();
+                return;
+            }
+            let attachment = q("attachment_id").filter(|a| !a.is_empty()).map_or_else(|| crate::ids::ascending("att"), str::to_owned);
+            let connect = crate::term_ws::Connect {
+                pty,
+                cursor: q("cursor").and_then(|c| c.parse().ok()).unwrap_or(0),
+                attachment,
+                observer: q("role") == Some("observer"),
+                takeover: q("takeover") == Some("true"),
+            };
+            crate::term_ws::serve(reader, out, &key, &guard.terms, &connect);
+            return;
+        }
         // The body (if any) is never read for an unauthorized request: the connection closes.
         if !authorized(parsed.header("authorization"), &guard.password) {
             write(&mut out, Response::error(401, "Unauthorized"), true).ok();
@@ -163,7 +189,7 @@ fn connection(stream: TcpStream, guard: &Guard, tx: &Sender<Event>) {
         let close = parsed.close;
         let request = Request { method: parsed.method, segments: parsed.segments, query: parsed.query, body, capabilities: parsed.capabilities };
         // Disk and git reads that touch no session state stay off the event loop (`files`).
-        if let Some(response) = crate::files::serve(&guard.home, &request) {
+        if let Some(response) = crate::files::serve(&guard.home, &request).or_else(|| guard.terms.serve(&guard.home, &request)) {
             if write(&mut out, response, close).is_err() || close {
                 return;
             }

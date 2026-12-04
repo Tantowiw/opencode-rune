@@ -18,7 +18,8 @@ impl Bridge {
             "pid": std::process::id(),
             "urls": [],
             "paths": {},
-            "capabilities": {},
+            // Session terminals (`term`), as the official server says it has them.
+            "capabilities": { "persistentPty": true },
             "acp": { "agent": self.name, "bridge": env!("CARGO_PKG_VERSION") },
         })
     }

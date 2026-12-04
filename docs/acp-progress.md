@@ -508,3 +508,36 @@ Regresi lolos (fase2, fase21, fase3, fixes4, files25, alur UI Add project → ch
 - `dev` di fork disamakan dengan `upstream/dev`, lalu `feat/acp-client` digabung ke `dev` lewat PR.
 
 **Sinkron rutin berikutnya:** `git fetch upstream && git checkout dev && git merge upstream/dev && git push origin dev`. Perubahan fork ini sebagian besar file baru (`crates/acp-bridge`, `plugins/acp`, `docs/acp-*`) ditambah 3 edit kecil (`apps/desktop/src/lib.rs`, `launch/acp_bridge.rs` + `launch/mod.rs`, `plugin_host/services/process.rs`), jadi konflik jarang. Setelah merge, periksa endpoint baru yang dipakai app (`git diff <lama>..upstream/dev | grep '"/api/'`) dan jalankan uji regresi.
+
+## Fase 5 — Terminal session (4 Des 2026, branch `feat/acp-terminal`)
+
+**Isi:**
+- Tab Terminal di session Devin, lewat `crates/acp-bridge/src/term.rs` (daftar terminal, PTY, rute HTTP, tiket) dan `term_ws.rs` (WebSocket).
+- `http.rs` melayani rute terminal di thread koneksi, dan socket diautentikasi oleh tiket.
+- Session yang dihapus mengakhiri terminalnya (`admin.rs forget`), dan `shutdown` mengakhiri semuanya.
+- `/api/info` mengiklankan `persistentPty`.
+- Kontrak ada di `docs/acp-contract.md` §13.
+
+**Verifikasi:**
+- `cargo clippy -p acp-bridge --all-targets -D warnings` bersih, `scripts/guardrails.sh` 11/11, build `dev-fast` berhasil.
+- **Uji protokol** (klien Bun meniru app) lolos:
+  - kapabilitas;
+  - buat (cwd, ukuran, `/bin/zsh`) dan daftar;
+  - `attached` sebagai controller dengan `inputProtocol` 1, lalu `replay_complete`;
+  - echo, dan resize → `resized` dengan `stty size` 40×120;
+  - observer menerima replay dan inputnya dibuang;
+  - tiket kedua kali atau tanpa tiket → ditolak;
+  - ganti nama (`title_changed`) dan kembali ke judul awal;
+  - snapshot dengan `head 0`;
+  - takeover → `controller_changed`;
+  - `exit 3` → `exited` (3) dan close 1000 ke kedua socket, status `exited`, sambungan baru ke terminal itu → 4404;
+  - DELETE → 204, socket 4404, shell mati, snapshot 404;
+  - HTTP tanpa auth → 401;
+  - jembatan keluar → shell mati.
+- **Uji UI** (Drive, app sungguhan): session Devin → ⌃\` membuka "Terminal 1" → `echo hi-$((6*7)); stty size; pwd` menampilkan `hi-42`, `39 96` (mengikuti panel) dan folder proyek. Saat app ditutup, `zsh -l` ikut mati.
+- 3 session uji Devin dihapus (filter cwd scratchpad sesi ini saja), sehingga riwayat kembali berisi 50 session.
+
+**Batasan yang diketahui:**
+- Terminal tidak bertahan setelah app di-restart, karena jembatan hidup bersama app.
+- Tanpa emulator VT, judul dari shell (OSC) tidak dibaca; tab memakai "Terminal N" atau nama dari pengguna.
+- Checkpoint saat resize atau buffer terpotong berupa output mentah, jadi bisa terlihat sedikit berbeda sampai shell menggambar ulang.

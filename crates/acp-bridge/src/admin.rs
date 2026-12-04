@@ -186,6 +186,7 @@ impl Bridge {
     /// The last of it: the map on disk, the agent stopped.
     pub fn shutdown(&mut self) {
         self.save_map_now();
+        self.terms.end_all();
         if let AgentEffect::Unusable { stop: Some(mut process) } = agent::step(&mut self.agent, AgentEvent::Gone { reason: "the bridge closed".into() }) {
             process.stop();
         }
@@ -347,6 +348,7 @@ impl Bridge {
             self.deleted.insert(acp);
         }
         self.disk.remove_transcript(sid);
+        self.terms.end_session(sid);
         self.save_map_now();
         self.emit_as(ids::ascending("evt"), "session.deleted", sid, false, json!({ "sessionID": sid }));
         self.pump_loads();

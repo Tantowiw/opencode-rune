@@ -33,6 +33,8 @@ mod session;
 mod sse;
 mod store;
 mod stream;
+mod term;
+mod term_ws;
 mod tools;
 mod turn;
 

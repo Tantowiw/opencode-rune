@@ -52,7 +52,7 @@ Teks panjang dipotong (`…`).
 - **Auth:** `Authorization: Basic base64("opencode:<password>")`; tanpa/salah → `401`.
 - **`GET /api/info`** dipanggil berkala (±10 s) sebagai cek hidup. Bentuk:
   `{"version":"2.3.2","pid":N,"hostname":"…","urls":["http://127.0.0.1:N"],"paths":{"tmp":"…"},"capabilities":{"persistentPty":true}}`.
-  Untuk jembatan: `capabilities: {}` (tanpa `persistentPty`, tidak ada PTY).
+  Untuk jembatan: `capabilities: {"persistentPty": true}` sejak Fase 5 (§13).
 - **`GET /api/event`** (global, tanpa query). Header respons server:
   `content-type: text/event-stream`, `cache-control: no-cache, no-transform`, `x-accel-buffering: no`, `connection: keep-alive`.
 - **Format kawat:** hanya baris `data:`; tiap frame diakhiri baris kosong. Tidak ada `event:`/`id:` SSE.
@@ -566,3 +566,35 @@ satu tool baru tiap update `plan` (yang dibaca app hanya yang Completed, `featur
   yang sama untuk id pesan `idle` dan id event penutup eksekusi; tidak merugikan. *(dikoreksi review Fase 1)*
 - **Fase 2 (catat saja):** Stop + antrean — setelah cancel, steer yang menunggu dikirim sebagai eksekusi baru, queue tetap di
   inbox; cancel di tengah eksekusi panjang belum diuji.
+
+## 13. Terminal session (Fase 5)
+
+Tab Terminal di session jembatan. Bentuk kawat diambil dari klien app karena sumber server resmi tidak ada di mesin ini: `crates/opencode-kit/src/persistent_pty.rs` (HTTP), `crates/terminal/src/persistent_pty.rs` dan `connection.rs` (WebSocket). Implementasinya ada di `crates/acp-bridge/src/term.rs` dan `term_ws.rs`.
+
+- **Kapabilitas:** `/api/info` → `capabilities: {"persistentPty": true}`. App tidak membaca kapabilitas ini (tab Terminal muncul untuk setiap server live), tapi nilainya disamakan dengan server resmi. Ini menggantikan catatan §2 "`capabilities: {}`".
+- **Endpoint** (semua dengan Basic auth, kecuali socket):
+
+| Rute | Jawaban |
+|---|---|
+| `GET /api/experimental/session/:sid/terminal` | `{data:[Info]}` |
+| `POST /api/experimental/session/:sid/terminal` `{title, cwd?, command?, args, env, size?}` | `{data:Info}`. Tanpa `command`: `$SHELL -l` (Windows: `%COMSPEC%`). Ada `TERM=xterm-256color` dan `COLORTERM=truecolor`. Maksimal 64 terminal. |
+| `PUT /api/experimental/persistent-pty/:id` `{title: str\|null}` | `{data:Info}`. `null` mengembalikan judul awal. Event socket `title_changed`. |
+| `DELETE /api/experimental/persistent-pty/:id` | 204. Shell dimatikan, socket ditutup 4404. |
+| `GET …/:id/snapshot` | `{data:{info, checkpoint}}`. `checkpoint` berisi `""` selama `head == 0`. |
+| `POST …/:id/connect-token` | `{data:{ticket}}`: 128 bit, sekali pakai, berlaku 60 detik, terikat ke satu terminal. |
+| `GET …/:id/connect?ticket&cursor&attachment_id&role=observer\|takeover=true&input_protocol=1` (upgrade) | Socket. Tanpa `Authorization`, karena tiket adalah satu-satunya kredensial. Tiket salah atau terpakai → 401 sebelum upgrade. |
+
+- **Info:** `{id:"pty_…", sessionID, title, userTitle, cwd, status:"running"|"exited", exitCode, size:{cols,rows}, output:{head,tail}, command}`.
+- **Output:** disimpan mentah hingga 4 MB. `head` adalah jumlah byte yang sudah dibuang, `tail = head + panjang`. Tanpa emulator VT, replay berasal dari byte mentah. Setelah ada byte yang dibuang, `checkpoint` berisi sisa output yang dipotong di batas baris.
+- **Socket keluar:**
+  - urutannya `attached {role, inputProtocol:1, info}`, lalu replay biner dari `cursor`, lalu `replay_complete`, lalu output live;
+  - pesan kendali: `resized {cols, rows, checkpoint}` (≤ 256 KB terakhir, karena klien mereset layar), `controller_changed {attachmentID|null}`, `title_changed`, dan `exited {exitCode}` yang diikuti close 1000;
+  - terminal yang tidak ada atau sudah keluar ditutup 4404 sebelum `attached`.
+- **Socket masuk:** frame biner `flag u8 | cols u16be | rows u16be | input`. Aturannya:
+  - frame ukuran saja (`flag 0`) mengambil alih kendali;
+  - input dari selain pengendali dibuang, dan observer tidak pernah mengendalikan;
+  - ukuran baru dari pengendali → PTY di-resize, lalu `resized` disiarkan.
+- **Pengendali:** `takeover=true`, atau attachment pertama, menjadi pengendali. Saat pengendali lepas, `controller_changed null` dikirim.
+- **Umur terminal:** shell hidup bersama jembatan. Session dihapus → terminalnya diakhiri. Jembatan keluar → semua shell diakhiri. Terminal tidak bertahan setelah app di-restart, berbeda dengan server resmi yang hidup terpisah.
+- **Event SSE** `persistent-pty.*` tidak dikirim: app sudah menambah tab dari jawaban POST (`features/terminal-surface/src/calls.rs:255-272`).
+- **Crate:** `portable-pty 0.9` (PTY Unix dan ConPTY Windows, dengan `unsafe` di dalam crate itu, sehingga jembatan tetap `forbid(unsafe_code)`) dan `tungstenite 0.28` (handshake ditulis sendiri lewat `derive_accept_key`).
