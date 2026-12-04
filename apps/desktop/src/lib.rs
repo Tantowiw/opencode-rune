@@ -355,6 +355,8 @@ pub fn run_native() {
     askpass::run_if_asked();
     // `--acp-bridge`: the ACP bridge process (`docs/acp-plan.md`), before storage and windows.
     launch::acp_bridge::run_if_asked();
+    // `--acp-mcp`: the MCP server that delegates to the bridges (`docs/acp-delegate-plan.md`), same place.
+    launch::acp_mcp::run_if_asked();
     init_features();
     #[cfg(windows)]
     updater::apply::run_if_asked();
