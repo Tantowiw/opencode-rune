@@ -483,7 +483,9 @@ impl Bridge {
             meta.outcome = entry["outcome"].as_str().map(str::to_owned);
             let transcript = if entry["owned"] == true { Transcript::Stored } else { Transcript::Absent };
             self.by_acp.insert(acp.to_owned(), id.to_owned());
-            self.sessions.insert(id.to_owned(), Session::new(id.to_owned(), meta, Link::Unloaded { acp: acp.to_owned() }, transcript));
+            let mut session = Session::new(id.to_owned(), meta, Link::Unloaded { acp: acp.to_owned() }, transcript);
+            session.config.current = crate::config::Picks::from_json(&entry["picks"]);
+            self.sessions.insert(id.to_owned(), session);
         }
         for p in map["projects"].as_array().into_iter().flatten() {
             if let Some(dir) = p["canonical"].as_str() {
@@ -528,7 +530,7 @@ impl Bridge {
                 Some(json!({
                     "id": s.id, "acp": s.acp()?, "directory": m.directory, "title": m.title,
                     "created": m.created, "updated": m.updated, "busy": m.busy, "idle": m.idle,
-                    "viewed": m.viewed, "outcome": m.outcome, "archived": m.archived, "owned": s.transcript.owned(),
+                    "viewed": m.viewed, "outcome": m.outcome, "archived": m.archived, "owned": s.transcript.owned(), "picks": s.config.current.to_json(),
                 }))
             })
             .collect();
