@@ -142,6 +142,13 @@ impl Bridge {
     pub fn on_permission(&mut self, request: &Value, params: &Value) -> Option<Value> {
         let cancelled = || Some(rpc::result(request, json!({ "outcome": { "outcome": "cancelled" } })));
         let Some(sid) = params["sessionId"].as_str().and_then(|a| self.by_acp.get(a)).cloned() else { return cancelled() };
+        // A request with no way to say no (every option allows: a pi extension's list of choices,
+        // pi-acp's `select`) isn't a permission: the dock's Allow would pick its first choice for the
+        // user. Cancelled (decision D8; the extension hears "cancelled").
+        let options = params["options"].as_array();
+        if options.is_some_and(|o| !o.is_empty() && !o.iter().any(|x| x["kind"].as_str().is_some_and(|k| k.starts_with("reject")))) {
+            return cancelled();
+        }
         let acp_call = params["toolCall"]["toolCallId"].as_str().unwrap_or("").to_owned();
         // A call the turn hasn't seen yet (omp asks first) is made from the request, when the
         // request describes it (Devin's carries only the id: no call is made from that).

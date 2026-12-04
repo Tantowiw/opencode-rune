@@ -614,8 +614,7 @@ omp dengan konfigurasi izin selain bawaan (lihat batasan nama part).
   Plan rev 2 (di luar repo) direview Mythos 5.2 High (rev 1: rework; rev 2 memasukkan semua temuan). Keputusan D1–D8 ikut
   rekomendasi: D1 `pi-acp` dari PATH (`npm i -g pi-acp`, tidak terpasang → `absent`, macOS/Linux); D2 kuota pi untuk uji dengan
   model termurah; D3 keterangan netral; D4 startup info disaring; D5 satu session aktif, turn lain diakhiri dengan pesan; D6 tanpa
-  kredensial = kegagalan biasa + petunjuk; D7 daftar penuh pertama, penyegaran per folder; D8 `select` ekstensi → dibatalkan
-  (tidak ada perubahan kode: opsi `allow_once` pertama tidak dipilih karena dock jarang muncul; lihat batasan).
+  kredensial = kegagalan biasa + petunjuk; D7 daftar penuh pertama, penyegaran per folder; D8 `select` ekstensi → dibatalkan.
 - **Kontrak:** `docs/acp-contract.md` §14 (P1–P15), dari rekaman pi-acp 0.0.35 + kode sumbernya.
 
 ### Yang dibangun
@@ -629,6 +628,7 @@ omp dengan konfigurasi izin selain bawaan (lihat batasan nama part).
 | Tool pi (P7) | Nama tool dari judul satu kata (`read`/`edit`/`write`; bukan untuk kind `execute`); perintah dari `title` bila tanpa `rawInput`; output dari `_meta.terminal_output.data` (bertahap, batas 256 KB); snippet dari `edits` tunggal |
 | Startup info (P9, D4) | Teks `_meta.piAcp.startupInfo` dari jawaban `session/new` disimpan (`Bridge::preludes`); chunk pertama yang sama persis dibuang |
 | Daftar (P12, D7) | `list.rs`: `Refreshing { cwd, rest }`; penyegaran agent satu-session membaca tiap folder session yang dikenal; tombstone hanya dibuang setelah baca pertama |
+| Pilihan ekstensi (P5, D8) | Request izin tanpa opsi menolak (pi-acp `select`: semua opsi `allow_once`) dijawab `cancelled` tanpa dock (`permission.rs`); `confirm` (ya/tidak) lewat dock biasa |
 | Plugin | `agents.js` + `{ id: "pi", command: ["pi-acp"], oneSession: true }`; 63 locale (`agent.pi` "Pi", `row.detail.pi`) |
 
 ### Verifikasi
@@ -667,6 +667,6 @@ over the Agent Client Protocol"); omp tak terpasang di PATH uji → diam; Add pr
 - Kode keluar perintah yang gagal selalu 1 (pi-acp); kode asli ada di teks output.
 - Error pi (kuota, token) tampil sebagai balasan biasa yang "berhasil" (pi-acp memetakan error ke `end_turn`).
 - Replay session lama: baris bash tanpa perintah ("bash"), edit tanpa path, tanpa waktu asli.
-- `select` dari ekstensi pi: dock memilih opsi pertama untuk "Allow once" (semua opsi ber-kind `allow_once`).
+- `select` dari ekstensi pi (daftar pilihan) dibatalkan: ekstensi yang membutuhkannya tidak bisa dipakai lewat app.
 - Tanpa MCP; login hanya di terminal (`pi`); prompt berawalan `/` dicegat pi-acp; Windows tidak didukung.
 - Daftar: session yang dibuat di CLI pi pada folder yang belum dikenal app muncul setelah app dibuka ulang.
