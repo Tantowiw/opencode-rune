@@ -83,7 +83,12 @@ impl Bridge {
         match &s.link {
             Link::Creating(_) | Link::Loading { .. } => {}
             Link::Unloaded { .. } if reachable => self.request_load(sid),
-            Link::Active { .. } if self.agent.ready() => self.deliver(sid, true),
+            // The user's model, thinking level and mode reach the agent before the prompt does.
+            Link::Active { .. } if self.agent.ready() => {
+                if self.sync_config(sid) {
+                    self.deliver(sid, true);
+                }
+            }
             Link::Active { .. } if reachable => {}
             Link::Failed { message, .. } => {
                 let message = message.clone();
@@ -120,7 +125,8 @@ impl Bridge {
             }
         }
         let assistant = ids::ascending("msg");
-        let model = json!({ "id": agent, "providerID": agent, "variant": "default" });
+        // The mode and model the agent runs this turn with (`config`).
+        let (agent, model) = s.config.shown(&agent, crate::config::known(&self.catalog));
         // The reply starts after the prompt, as the server's does, so the two never tie on time.
         let reply = json!({ "id": assistant, "type": "assistant", "agent": agent, "model": model, "time": { "created": now + 1 }, "content": [] });
         if let Some(messages) = s.messages_mut() {

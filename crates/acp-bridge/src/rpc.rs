@@ -28,6 +28,12 @@ pub enum Purpose {
     Authenticate,
     /// `session/delete` for an app delete (R9).
     Delete { sid: String },
+    /// `session/new` that only reads the agent's choices (`config`).
+    Probe,
+    /// `session/set_config_option` for a session's pick.
+    Config { sid: String, id: String },
+    /// A request whose answer changes nothing (deleting the probe session).
+    Forget,
 }
 
 #[derive(Clone, Debug)]

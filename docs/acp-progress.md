@@ -459,3 +459,31 @@ Tetap terbuka: locale plugin hanya \`en\` (fallback aman, isi sebelum PR); tombs
 - App (Drive, terisolasi): plugin menjalankan jembatan; quit normal dan crash → bersih; Add project → chat ("pong from devin.") → restart → session lama + riwayat tampil.
 - Jembatan di-kill saat app jalan → plugin mencatat "the bridge ended, starting it again" dan menjalankan jembatan baru.
 - \`cargo clippy -p acp-bridge --all-targets -- -D warnings\` bersih; guardrails 11/11.
+
+## Fase 2.5 — Review changes dan file viewer — 4 Des 2026
+
+Dikerjakan langsung oleh Claude atas permintaan pengguna. Commit `a91570c7` (dan perbaikan di commit Fase 4).
+
+- **`crates/acp-bridge/src/files.rs`** (baru): semua dilayani di thread koneksi HTTP, tidak pernah di event loop, dengan `git` dan disk pengguna, bentuk sesuai rekaman `opencode serve` 2.3.2 pada repo uji:
+  - `GET /api/fs/read/<path>` → isi file (`application/octet-stream`), `FileNotFoundError` 404, batas 256 MiB.
+  - `GET /api/fs/find` → file (dan folder kecuali `type=file`) dari `git ls-files` (atau walk terbatas di luar git), peringkat: awalan nama, nama, path, huruf berurutan.
+  - `GET /api/fs/list` → kini **relatif terhadap lokasi** seperti server asli (pohon file membutuhkannya); entri di luar lokasi tetap absolut (pemilih folder).
+  - `GET /api/vcs` → `{provider: "git", branch: {current, default}}`; `vcs/status`; `vcs/diff` (`mode=working|branch`, `untracked=folders`); `vcs/branch`.
+  - `GET /api/session/:id/diff?from=` → diff per turn dari part `edit`/`write` yang tersimpan (`git diff --no-index` di thread sendiri).
+  - `/api/location` → `project.vcs = "git"` untuk folder git (Review membacanya).
+- **Verifikasi:** respons jembatan dibandingkan dengan rekaman server asli (vcs, status, diff 3 mode, branch, read relatif/absolut/404, find, location); diff per turn dengan edit Devin asli (`calc.py` modified, `notes.md` added). UI (Drive): setelah Devin mengedit `hello.py` di proyek git, panel **Review** menampilkan "Files Changed 1", Git changes +1 −1 dan diff split; **Open file** menampilkan pohon proyek (`.git`, `hello.py` bertanda M) dan isi file dengan syntax highlight; composer menampilkan branch `main`.
+
+## Fase 4 — Model, thinking dan mode Devin — 4 Des 2026
+
+- **`crates/acp-bridge/src/config.rs`** (baru):
+  - Katalog dari `configOptions` ACP (kategori `model`, `thought_level`, `mode`): mesin `CatalogState::{Unknown, Probing{rpc}, Known}`. Dipelajari dari setiap `session/new` dan probe sekali (`session/new` di home lalu `session/delete` seketika), disimpan di peta (beserta default) agar start berikutnya langsung tersedia.
+  - `/api/model` → 122 model Devin, tiap tingkat thinking sebagai *variant*; `/api/agent` → mode Devin sebagai agent dengan id dari namanya (`code`, `smart`, `ask`, `plan`, `bypass-permissions`; dipetakan balik ke `accept-edits` dst.). Keduanya, dan `/api/config`, menunggu katalog ≤ 8 s.
+  - **Default Devin:** `/api/config` memberi satu dokumen `{info: {model: "devin/<default>"}}` dan default diletakkan pertama, sehingga composer yang tidak disentuh memakai model default Devin pengguna (bukan model pertama di daftar).
+  - Pilihan per session: `SessionConfig { current, wanted, sync }`, mesin `Sync::{Synced, Sending}`. `POST …/model` dan `…/agent` (dan `POST /api/session`) menyimpan pilihan; sebelum prompt dikirim, pilihan yang berbeda dikirim **satu per satu** (model → thinking → mode) dengan `session/set_config_option`, dan balasan HTTP menunggu agent selesai, jadi prompt berikutnya pasti memakainya. Nilai yang ditolak agent (thinking yang tak didukung model) dibatalkan hanya untuk opsi itu.
+  - `config_option_update`/`current_mode_update` (live maupun replay) memperbarui pilihan session; `/api/session/:id`, `step.started` dan halaman memakai mode/model yang benar-benar dipakai.
+- **Verifikasi (log RPC):** urutan `session/new → set model → set thought_level (ditolak untuk SWE-2 Flash, dibatalkan) → set mode=ask → session/prompt`; turn berjalan sebagai `ask swe-2-flash-medium`; ganti di session aktif (SWE-2.1 / high / code) terkirim sebelum prompt berikutnya; probe dihapus dari Devin. UI: pemilih model menampilkan grup Devin + submenu Thinking (Default…Max); pemilih agent menampilkan Code/Smart/Ask/Plan/Bypass Permissions; draft baru memakai **Fusion (GPT-6.2 Sol High Thinking + SWE-2 Medium)** (default Devin pengguna) dan Devin menjawab.
+- **Temuan saat uji:** versi pertama memilih model pertama di daftar ("Adaptive") untuk session baru — itu memakai kuota Devin, bukan paket ChatGPT pengguna, dan **kuota mingguan Devin pengguna habis** (pesan error Devin tampil rapi di timeline). Diperbaiki dengan default dari `/api/config`. Versi pertama juga mengirim set config bersamaan sehingga snapshot basi menimpa mode; diperbaiki dengan pengiriman berurutan.
+
+**Regresi setelah Fase 2.5/4:** keamanan + izin + Stop (fase2), Allow always / Stop+reply 404 / Halted (fase21), hapus di Devin / quit lewat stdin / login agent palsu (fase3), mode dev / SIGTERM di tengah turn (fixes4), file+git (files25), alur UI Add project → chat → restart → riwayat — semuanya lolos. `cargo clippy -p acp-bridge --all-targets -- -D warnings` bersih; guardrails 11/11.
+
+**Terbuka:** opsi `speed` Devin tidak ditampilkan; locale plugin hanya `en`; tombstone hapus terus tumbuh; Windows tanpa penanganan sinyal.

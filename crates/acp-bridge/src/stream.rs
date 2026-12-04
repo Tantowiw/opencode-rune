@@ -13,6 +13,20 @@ use crate::turn::{self, Kind, TurnEffect, TurnEvent};
 impl Bridge {
     /// A `session/update` from the agent for `sid`.
     pub fn on_update(&mut self, sid: &str, update: &Value) {
+        // What the session runs with, live or replayed (`config`).
+        match update["sessionUpdate"].as_str() {
+            Some("config_option_update") => {
+                self.learn_catalog(&update["configOptions"], false);
+                self.config_seen(sid, crate::config::Picks::read(&update["configOptions"]));
+                return;
+            }
+            Some("current_mode_update") => {
+                let mode = update["currentModeId"].as_str().map(str::to_owned);
+                self.config_seen(sid, crate::config::Picks { mode, ..Default::default() });
+                return;
+            }
+            _ => {}
+        }
         if matches!(self.sessions.get(sid).map(|s| &s.link), Some(Link::Loading { phase: Loading::Requested { .. }, .. })) {
             self.replay_update(sid, update);
             return;

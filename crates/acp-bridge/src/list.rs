@@ -208,7 +208,7 @@ impl Bridge {
             .filter(|s| query.search.as_ref().is_none_or(|q| s.meta.title.to_lowercase().contains(q.as_str())))
             .collect();
         list.sort_by_key(|s| std::cmp::Reverse(s.meta.updated));
-        let data: Vec<Value> = list.into_iter().take(query.limit).map(|s| s.info(&self.name)).collect();
+        let data: Vec<Value> = list.into_iter().take(query.limit).map(|s| s.info(&self.name, crate::config::known(&self.catalog))).collect();
         Response::ok(json!({ "data": data, "cursor": {} }))
     }
 }

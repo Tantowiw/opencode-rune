@@ -63,6 +63,10 @@ impl Bridge {
     }
 
     pub fn on_created(&mut self, sid: &str, rpc: u64, outcome: Outcome) {
+        if let Outcome::Answered(Ok(v)) = &outcome {
+            self.learn_catalog(&v["configOptions"], true);
+            self.config_seen(sid, crate::config::Picks::read(&v["configOptions"]));
+        }
         let result = match outcome {
             Outcome::Answered(Ok(v)) => v["sessionId"].as_str().map(str::to_owned).ok_or_else(|| "no sessionId in session/new".to_owned()),
             Outcome::Answered(Err(e)) => {
@@ -88,9 +92,10 @@ impl Bridge {
         }
         self.save_map_now();
         let Some(s) = self.sessions.get(sid) else { return };
+        let (agent, model) = s.config.shown(&self.name, crate::config::known(&self.catalog));
         let data = json!({
             "sessionID": sid, "projectID": s.meta.project, "location": { "directory": s.meta.directory },
-            "agent": self.name, "model": { "id": self.name, "providerID": self.name },
+            "agent": agent, "model": model,
         });
         self.emit("session.created", sid, true, data);
         self.pump(sid);
@@ -133,6 +138,9 @@ impl Bridge {
     }
 
     pub fn on_loaded(&mut self, sid: &str, rpc: u64, outcome: Outcome) {
+        if let Outcome::Answered(Ok(v)) = &outcome {
+            self.config_seen(sid, crate::config::Picks::read(&v["configOptions"]));
+        }
         let result = match outcome {
             Outcome::Answered(Ok(_)) => Ok(()),
             Outcome::Answered(Err(e)) => {

@@ -7,7 +7,7 @@ use crate::bridge::Bridge;
 use crate::ids;
 
 /// Devin's context window, from its `usage_update.size` (`docs/acp-contract.md` §8.2).
-const CONTEXT: u64 = 262_144;
+pub const CONTEXT: u64 = 262_144;
 
 impl Bridge {
     /// `GET /api/info`. `version` is the OpenCode API version the bridge mirrors (2.3.2); the app
@@ -25,32 +25,6 @@ impl Bridge {
 
     fn located(&self, dir: Option<&str>, data: Value) -> Value {
         json!({ "location": { "directory": dir.unwrap_or(&self.cwd) }, "data": data })
-    }
-
-    pub fn agents(&self, dir: Option<&str>) -> Value {
-        self.located(
-            dir,
-            json!([{
-                "id": self.name, "name": self.title,
-                "description": format!("{} over the Agent Client Protocol", self.title),
-                "mode": "primary", "hidden": false, "permissions": [],
-                "request": { "settings": {}, "headers": {}, "body": {} },
-            }]),
-        )
-    }
-
-    pub fn models(&self, dir: Option<&str>) -> Value {
-        self.located(
-            dir,
-            json!([{
-                "id": self.name, "modelID": self.name, "providerID": self.name, "type": "chat", "name": self.title,
-                "compatibility": {}, "package": "acp", "settings": {},
-                "capabilities": { "tools": true, "input": ["text"], "output": ["text"], "temperature": false },
-                "variants": [], "time": { "released": 0 },
-                "cost": [{ "input": 0, "output": 0, "cache": { "read": 0, "write": 0 } }],
-                "status": "active", "enabled": true, "limit": { "context": CONTEXT, "output": 32_768 },
-            }]),
-        )
     }
 
     pub fn providers(&self, dir: Option<&str>) -> Value {

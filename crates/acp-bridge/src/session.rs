@@ -141,11 +141,13 @@ pub struct Session {
     pub inbox: Vec<Value>,
     pub gate: Gate,
     pub revert: Revert,
+    /// The model, thinking level and mode it runs with, and the user's picks (`config`).
+    pub config: crate::config::SessionConfig,
 }
 
 impl Session {
     pub fn new(id: String, meta: Meta, link: Link, transcript: Transcript) -> Session {
-        Session { id, meta, link, turn: Turn::Idle, transcript, inbox: Vec::new(), gate: Gate::Open, revert: Revert::None }
+        Session { id, meta, link, turn: Turn::Idle, transcript, inbox: Vec::new(), gate: Gate::Open, revert: Revert::None, config: crate::config::SessionConfig::default() }
     }
 
     /// The agent's session id (from the link), once the agent has made the session.
@@ -194,7 +196,7 @@ impl Session {
     }
 
     /// `SessionInfo` (`crates/opencode-kit/src/model/parse.rs:17-38`).
-    pub fn info(&self, agent: &str) -> Value {
+    pub fn info(&self, agent: &str, catalog: Option<&crate::config::Catalog>) -> Value {
         let m = &self.meta;
         let mut time = json!({ "created": m.created, "updated": m.updated });
         for (key, value) in [("busy", m.busy), ("idle", m.idle), ("viewed", m.viewed)] {
@@ -202,11 +204,12 @@ impl Session {
                 time[key] = v.into();
             }
         }
+        let (shown_agent, model) = self.config.shown(agent, catalog);
         let mut info = json!({
             "id": self.id,
             "projectID": m.project,
-            "agent": agent,
-            "model": { "id": agent, "providerID": agent, "variant": "default" },
+            "agent": shown_agent,
+            "model": model,
             "cost": 0,
             "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
             "time": time,

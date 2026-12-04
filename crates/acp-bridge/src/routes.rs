@@ -35,11 +35,11 @@ impl Bridge {
             ("GET", ["api", "event"]) => Response::Sse(self.hub.subscribe(Instant::now())),
             ("GET", ["api", "project"]) => Response::ok(self.project_list()),
             ("GET", ["api", "location"]) => Response::ok(self.location(dir)),
-            ("GET", ["api", "agent"]) => Response::ok(self.agents(dir)),
-            ("GET", ["api", "model"]) => Response::ok(self.models(dir)),
+            ("GET", ["api", "agent"]) => return self.catalog_route(crate::config::CatalogView::Agents, dir.map(str::to_owned), reply),
+            ("GET", ["api", "model"]) => return self.catalog_route(crate::config::CatalogView::Models, dir.map(str::to_owned), reply),
             ("GET", ["api", "provider"]) => Response::ok(self.providers(dir)),
             // Never the user's OpenCode config: it can hold credentials (Fase 0 report).
-            ("GET", ["api", "config"]) => Response::ok(json!([])),
+            ("GET", ["api", "config"]) => return self.catalog_route(crate::config::CatalogView::Config, dir.map(str::to_owned), reply),
             ("GET", ["api", "session"]) => return self.list_sessions(&req, reply),
             ("POST", ["api", "session"]) => return self.create(&req, reply),
             ("GET", ["api", "session", "active"]) => {
@@ -47,7 +47,7 @@ impl Bridge {
                 Response::ok(json!({ "data": running }))
             }
             ("GET", ["api", "session", sid]) => match self.sessions.get(*sid) {
-                Some(s) => Response::ok(json!({ "data": s.info(&self.name) })),
+                Some(s) => Response::ok(json!({ "data": s.info(&self.name, crate::config::known(&self.catalog)) })),
                 None => Response::error(404, "Session not found"),
             },
             ("PATCH", ["api", "session", sid]) => self.patch(sid, &req.json()),
@@ -64,9 +64,10 @@ impl Bridge {
             }
             ("POST", ["api", "session", sid, "prompt"]) => self.admit(sid, &req.json()),
             ("POST", ["api", "session", sid, "interrupt"]) => self.interrupt(sid, req.q("resume") == Some("true")),
-            // One agent and one model: switching is a no-op that must still succeed
-            // (`crates/opencode-kit/src/client.rs:428-454`).
-            ("POST", ["api", "session", sid, "agent" | "model" | "background"]) => self.known(sid, Response::Empty(204)),
+            // The user's mode (agent) and model + thinking level (variant): sent to the agent before
+            // the prompt the app sends next (`crates/opencode-kit/src/client.rs:428-454`, `config`).
+            ("POST", ["api", "session", sid, "agent" | "model"]) => return self.choose(sid, &req.json(), reply),
+            ("POST", ["api", "session", sid, "background"]) => self.known(sid, Response::Empty(204)),
             ("POST", ["api", "session", sid, "view"]) => self.view(sid, &req.json()),
             ("GET", ["api", "session", sid, "permission"]) => self.permissions(sid),
             ("GET", ["api", "session", sid, "diff"]) => return self.turn_diffs(sid, req.q("from"), reply),
@@ -155,6 +156,8 @@ impl Bridge {
         if self.add_project(&directory) {
             self.save_map_now();
         }
+        // The model and mode the app made it with, sent once the agent has made it (`config`).
+        self.want(&sid, &body);
         self.send_new_session(&sid);
         self.defer(Wait::Create { sid }, reply, AGENT_WAIT);
     }
@@ -195,7 +198,7 @@ impl Bridge {
         if let Some(title) = body["title"].as_str() {
             self.rename(sid, title);
         }
-        self.sessions.get(sid).map_or_else(|| Response::error(404, "Session not found"), |s| Response::ok(json!({ "data": s.info(&self.name) })))
+        self.sessions.get(sid).map_or_else(|| Response::error(404, "Session not found"), |s| Response::ok(json!({ "data": s.info(&self.name, crate::config::known(&self.catalog)) })))
     }
 
     /// `POST …/view {idle}`: read up to `idle` (`crates/opencode-kit/src/session_ops.rs:44-47`).

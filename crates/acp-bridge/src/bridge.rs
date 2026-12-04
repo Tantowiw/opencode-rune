@@ -57,6 +57,10 @@ pub enum Wait {
     Auth,
     /// `DELETE /api/session/:id`: until the agent's `session/delete` (request `rpc`) answers.
     Delete { sid: String, rpc: u64 },
+    /// `POST …/model` / `…/agent`: until the session's picks are with the agent.
+    Sync { sid: String },
+    /// `GET /api/model` / `/api/agent`: until the agent's choices are known.
+    Catalog { view: crate::config::CatalogView, dir: Option<String> },
 }
 
 struct Waiting {
@@ -96,6 +100,8 @@ pub struct Bridge {
     pub life: crate::admin::Life,
     /// `session/delete` answers waiting for their deferred reply, by request id.
     pub deletes: HashMap<u64, Result<(), String>>,
+    /// The agent's models, thinking levels and modes (`config`).
+    pub catalog: crate::config::CatalogState,
 }
 
 pub fn run(config: crate::Config, disk: Disk, listener: TcpListener, port: u16) -> i32 {
@@ -158,6 +164,7 @@ impl Bridge {
             caps: crate::admin::Caps::default(),
             life: crate::admin::Life::Serving,
             deletes: HashMap::new(),
+            catalog: crate::config::CatalogState::Unknown,
         };
         bridge.restore_map();
         bridge
@@ -289,6 +296,9 @@ impl Bridge {
             Purpose::Close => self.closed_one(),
             Purpose::Authenticate => self.on_authenticated(outcome),
             Purpose::Delete { sid } => self.on_deleted(id, &sid, outcome),
+            Purpose::Probe => self.on_probed(id, outcome),
+            Purpose::Config { sid, id } => self.on_config_set(&sid, &id, outcome),
+            Purpose::Forget => {}
         }
     }
 
@@ -298,6 +308,7 @@ impl Bridge {
             AgentEffect::Authenticate => self.send_authenticate(),
             AgentEffect::Ready => {
                 self.want_list(Instant::now());
+                self.probe_catalog();
                 let creating: Vec<String> = self.sessions.values().filter(|s| matches!(s.link, Link::Creating(_))).map(|s| s.id.clone()).collect();
                 for sid in creating {
                     self.send_new_session(&sid);
@@ -349,7 +360,7 @@ impl Bridge {
     fn answer_wait(&mut self, wait: &Wait, late: bool) -> Option<Response> {
         match wait {
             Wait::Create { sid } => match self.sessions.get(sid) {
-                Some(s) if matches!(s.link, Link::Active { .. }) => Some(Response::ok(json!({ "data": s.info(&self.name) }))),
+                Some(s) if matches!(s.link, Link::Active { .. }) => Some(Response::ok(json!({ "data": s.info(&self.name, crate::config::known(&self.catalog)) }))),
                 Some(_) if late => Some(Response::error(503, &format!("{} did not create the session in time", self.title))),
                 Some(_) => None,
                 // Dropped because `session/new` failed (`create_failed`): say why when the agent can't
@@ -373,6 +384,11 @@ impl Bridge {
             Wait::Idle { sid } => (late || self.sessions.get(sid).is_none_or(|s| !s.running())).then_some(Response::Empty(204)),
             Wait::Auth => self.auth_answer(late),
             Wait::Delete { sid, rpc } => self.delete_answer(sid, *rpc, late),
+            Wait::Sync { sid } => self.sync_answer(sid, late),
+            Wait::Catalog { view, dir } => {
+                let known = matches!(self.catalog, crate::config::CatalogState::Known(_)) || !(self.agent.ready() || self.agent.pending());
+                (known || late).then(|| Response::ok(self.catalog_answer(*view, dir.as_deref())))
+            }
         }
     }
 
@@ -452,6 +468,12 @@ impl Bridge {
             }
         }
         self.deleted = map["deleted"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+        // The agent's choices as last seen: the app's pickers have them before the agent answers.
+        self.learn_catalog(&map["catalog"]["options"].clone(), true);
+        if let (crate::config::CatalogState::Known(c), Some(defaults)) = (&mut self.catalog, map["catalog"]["defaults"].as_object()) {
+            let get = |k: &str| defaults.get(k).and_then(Value::as_str).map(str::to_owned);
+            c.defaults = crate::config::Picks { model: get("model"), effort: get("effort"), mode: get("mode") };
+        }
     }
 
     /// Marks the map due for the next tick's write: for changes a lost write only makes stale
@@ -481,7 +503,11 @@ impl Bridge {
             })
             .collect();
         let projects: Vec<Value> = self.projects.iter().map(|(dir, p)| json!({ "canonical": dir, "added": p.added })).collect();
-        let map = json!({ "version": 1, "sessions": sessions, "projects": projects, "deleted": self.deleted });
+        let catalog = match &self.catalog {
+            crate::config::CatalogState::Known(c) => json!({ "options": c.raw, "defaults": { "model": c.defaults.model, "effort": c.defaults.effort, "mode": c.defaults.mode } }),
+            _ => Value::Null,
+        };
+        let map = json!({ "version": 1, "sessions": sessions, "projects": projects, "deleted": self.deleted, "catalog": catalog });
         if let Err(error) = self.disk.save_map(&map) {
             eprintln!("acp-bridge: saving the session map: {error}");
         }
