@@ -21,11 +21,23 @@ impl Bridge {
                 return;
             }
             Some("current_mode_update") => {
+                if !self.follows_modes() {
+                    return;
+                }
                 let mode = update["currentModeId"].as_str().map(str::to_owned);
                 self.config_seen(sid, crate::config::Picks { mode, ..Default::default() });
                 return;
             }
             _ => {}
+        }
+        // The startup text the agent announced in its `session/new` answer (pi-acp): sent once
+        // after it, outside any turn, but it can reach a prompt the app sent at once.
+        if update["sessionUpdate"] == "agent_message_chunk"
+            && let Some(acp) = self.sessions.get(sid).and_then(crate::session::Session::acp)
+            && self.preludes.get(&acp).is_some_and(|t| update["content"]["text"].as_str() == Some(t.as_str()))
+        {
+            self.preludes.remove(&acp);
+            return;
         }
         if matches!(self.sessions.get(sid).map(|s| &s.link), Some(Link::Loading { phase: Loading::Requested { .. }, .. })) {
             self.replay_update(sid, update);

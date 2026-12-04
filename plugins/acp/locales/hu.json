@@ -7,6 +7,8 @@
   "error.settleTimeout": "{{name}} nem indult el {{timeout}} mp alatt",
   "agent.devin": "Devin",
   "agent.omp": "omp",
+  "agent.pi": "Pi",
   "row.detail.devin": "Devin CLI az Agent Client Protocolon keresztül",
-  "row.detail.omp": "omp az Agent Client Protocolon keresztül"
+  "row.detail.omp": "omp az Agent Client Protocolon keresztül",
+  "row.detail.pi": "Pi az Agent Client Protocolon keresztül"
 }

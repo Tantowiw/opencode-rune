@@ -7,6 +7,8 @@
   "error.settleTimeout": "N'eo ket loc'het {{name}} e-pad {{timeout}} s",
   "agent.devin": "Devin",
   "agent.omp": "omp",
+  "agent.pi": "Pi",
   "row.detail.devin": "Devin CLI dre an Agent Client Protocol",
-  "row.detail.omp": "omp dre an Agent Client Protocol"
+  "row.detail.omp": "omp dre an Agent Client Protocol",
+  "row.detail.pi": "Pi dre an Agent Client Protocol"
 }

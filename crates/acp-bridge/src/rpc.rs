@@ -143,6 +143,12 @@ impl Rpc {
         ended.into_iter().filter_map(|(id, outcome)| self.pending.remove(&id).map(|call| (id, call.purpose, outcome))).collect()
     }
 
+    /// Gives up on call `id`: an answer to it, should one come, is ignored (a one-session agent's
+    /// prompt in a session it stopped, `single`).
+    pub fn abandon(&mut self, id: u64) {
+        self.pending.remove(&id);
+    }
+
     /// Every pending call, when the agent is gone.
     pub fn gone(&mut self) -> Vec<(u64, Purpose, Outcome)> {
         let ids: Vec<u64> = self.pending.keys().copied().collect();

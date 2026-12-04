@@ -101,7 +101,7 @@ module.exports = plugin.defineApp((ctx) => {
             side = s;
             const process = Process.Spawn({
                 program: "opencode-desktop",
-                args: ["--acp-bridge", "--title", name, "--", ...agent.command],
+                args: ["--acp-bridge", "--name", agent.id, "--title", name, ...(agent.oneSession ? ["--one-session"] : []), "--", ...agent.command],
                 stdin: `${password}\n`,
                 keepStdin: true,
             });

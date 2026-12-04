@@ -75,6 +75,11 @@ pub struct Bridge {
     pub tx: Sender<Event>,
     pub name: String,
     pub title: String,
+    /// The agent keeps one session live at a time (`single`).
+    pub one_session: bool,
+    /// The startup text an agent said it will send after a `session/new` answer, by its session
+    /// id (pi-acp's `_meta.piAcp.startupInfo`): not part of any reply, dropped when it comes.
+    pub preludes: HashMap<String, String>,
     command: Vec<String>,
     pub disk: Disk,
     pub agent: AgentState,
@@ -154,6 +159,8 @@ impl Bridge {
             tx,
             name: config.name,
             title: config.title,
+            one_session: config.one_session,
+            preludes: HashMap::new(),
             command: config.agent,
             disk,
             agent: AgentState::Spawning,
@@ -375,6 +382,17 @@ impl Bridge {
                 }
                 None => self.waiting.push(w),
             }
+        }
+    }
+
+    /// `session/new` for `sid` failed: its waiting create hears why, in the agent's words (pi's
+    /// "Authentication required: …", "Could not start pi: …"), not only that it failed.
+    pub fn create_failed_reply(&mut self, sid: &str, message: &str) {
+        let (mine, rest): (Vec<Waiting>, Vec<Waiting>) = std::mem::take(&mut self.waiting).into_iter().partition(|w| matches!(&w.wait, Wait::Create { sid: s } if s == sid));
+        self.waiting = rest;
+        let why = format!("{} could not create the session: {message}", self.title);
+        for w in mine {
+            w.reply.send(Response::error(503, &why)).ok();
         }
     }
 

@@ -136,7 +136,10 @@ impl Tool {
                 self.raw[key] = update[key].clone();
             }
         }
-        if let Some(name) = update["_meta"]["cognition.ai/inferenceToolName"].as_str().or_else(|| update["name"].as_str()) {
+        // Devin names its tool in `_meta`, omp in `name`; pi in a one-word title (`read`, `write`),
+        // except a command's, whose title is the command.
+        let titled = update["title"].as_str().filter(|t| self.raw["kind"] != "execute" && !t.is_empty() && t.chars().all(|c| c.is_ascii_lowercase() || c == '_'));
+        if let Some(name) = update["_meta"]["cognition.ai/inferenceToolName"].as_str().or_else(|| update["name"].as_str()).or(titled.filter(|_| self.raw["tool"].is_null())) {
             self.raw["tool"] = name.into();
         }
         if let Some(content) = update["content"].as_array() {
@@ -149,6 +152,18 @@ impl Tool {
             }
             if let Some(command) = content.iter().find_map(|c| c["content"]["resource"]["text"].as_str().filter(|_| c["content"]["resource"]["mimeType"] == "text/x-shellscript")) {
                 self.raw["preview"] = clip(command, NAME_LIMIT).into();
+            }
+        }
+        // pi streams a command's output as pieces in `_meta.terminal_output.data` (its content only
+        // names the terminal): kept whole up to the last [`OUTPUT_LIMIT`] bytes.
+        if let Some(data) = update["_meta"]["terminal_output"]["data"].as_str() {
+            self.output.push_str(data);
+            if self.output.len() > OUTPUT_LIMIT {
+                let mut start = self.output.len() - OUTPUT_LIMIT;
+                while !self.output.is_char_boundary(start) {
+                    start += 1;
+                }
+                self.output.drain(..start);
             }
         }
         let mut events = Vec::new();
@@ -207,7 +222,11 @@ impl Tool {
         let rel = |p: &str| relative(p, dirs);
         let path = || input["file_path"].as_str().or_else(|| input["path"].as_str()).or_else(|| raw["locations"][0]["path"].as_str()).map(rel).unwrap_or_default();
         let fits = |s: &str| s.len() <= PART_LIMIT;
-        let snippet = || input["old_string"].as_str().zip(input["new_string"].as_str()).filter(|(o, n)| fits(o) && fits(n));
+        // Devin's snippet, or pi's one edit (`edits: [{oldText, newText}]`).
+        let one = input["edits"].as_array().filter(|e| e.len() == 1).map(|e| &e[0]);
+        let snippet = || {
+            input["old_string"].as_str().zip(input["new_string"].as_str()).or_else(|| one.and_then(|e| e["oldText"].as_str().zip(e["newText"].as_str()))).filter(|(o, n)| fits(o) && fits(n))
+        };
         let diffs = raw["diffs"].as_array().map(Vec::as_slice).unwrap_or_default();
         if !diffs.is_empty() && (kind == "edit" || matches!(tool, "edit" | "write" | "multi_edit")) {
             let single = diffs.len() == 1;
@@ -235,7 +254,8 @@ impl Tool {
             ("edit" | "multi_edit", _) | (_, "edit") => ("edit", snippet().map_or_else(|| json!({ "path": path() }), |(o, n)| json!({ "path": path(), "oldString": o, "newString": n }))),
             ("read", _) | (_, "read") => ("read", json!({ "path": path() })),
             ("exec", _) | (_, "execute") => {
-                let command = input["command"].as_str().or_else(|| raw["preview"].as_str()).unwrap_or("");
+                // pi sends no input for a command: its title is the command.
+                let command = input["command"].as_str().or_else(|| raw["preview"].as_str()).or_else(|| input.is_null().then(|| raw["title"].as_str()).flatten()).unwrap_or("");
                 ("shell", json!({ "command": clip(command, PART_LIMIT), "description": raw["title"] }))
             }
             ("grep" | "glob" | "search", _) | (_, "search") => ("grep", json!({ "pattern": input["pattern"].as_str().or_else(|| input["query"].as_str()).unwrap_or(""), "path": input["path"].as_str().map(rel) })),

@@ -7,6 +7,8 @@
   "error.settleTimeout": "{{name}} nepalaidās {{timeout}} s laikā",
   "agent.devin": "Devin",
   "agent.omp": "omp",
+  "agent.pi": "Pi",
   "row.detail.devin": "Devin CLI caur Agent Client Protocol",
-  "row.detail.omp": "omp caur Agent Client Protocol"
+  "row.detail.omp": "omp caur Agent Client Protocol",
+  "row.detail.pi": "Pi caur Agent Client Protocol"
 }

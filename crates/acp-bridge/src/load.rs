@@ -19,11 +19,13 @@ impl Bridge {
         match effect {
             LinkEffect::None => {}
             LinkEffect::SendNew { rpc } => {
+                self.one_session_for(sid);
                 let Some(s) = self.sessions.get(sid) else { return };
                 let params = json!({ "cwd": s.meta.directory, "mcpServers": [] });
                 self.request_as(rpc, "session/new", params, Purpose::NewSession { sid: sid.to_owned() }, Some(Duration::from_secs(60)));
             }
             LinkEffect::SendLoad { rpc, acp } => {
+                self.one_session_for(sid);
                 let Some(s) = self.sessions.get(sid) else { return };
                 let params = json!({ "sessionId": acp, "cwd": s.meta.directory, "mcpServers": [] });
                 self.request_as(rpc, "session/load", params, Purpose::Load { sid: sid.to_owned() }, Some(Duration::from_secs(120)));
@@ -64,6 +66,9 @@ impl Bridge {
 
     pub fn on_created(&mut self, sid: &str, rpc: u64, outcome: Outcome) {
         if let Outcome::Answered(Ok(v)) = &outcome {
+            if let (Some(acp), Some(text)) = (v["sessionId"].as_str(), v["_meta"]["piAcp"]["startupInfo"].as_str().filter(|t| !t.is_empty())) {
+                self.preludes.insert(acp.to_owned(), text.to_owned());
+            }
             self.learn_catalog(&v["configOptions"], true);
             self.config_seen(sid, crate::config::Picks::read(&v["configOptions"]));
         }
@@ -73,7 +78,7 @@ impl Bridge {
                 if e.auth_required() {
                     self.auth_needed();
                 }
-                Err(e.message)
+                Err(self.agent_error(&e))
             }
             Outcome::AgentGone => Err(self.agent.why(&self.title)),
             Outcome::TimedOut => Err("session/new timed out".into()),
@@ -105,6 +110,7 @@ impl Bridge {
     /// ([`crate::bridge::Wait::Create`]) and the same id can be created again.
     fn create_failed(&mut self, sid: &str, message: &str) {
         eprintln!("acp-bridge: creating a session failed: {message}");
+        self.create_failed_reply(sid, message);
         self.sessions.remove(sid);
         self.disk.remove_transcript(sid);
     }
@@ -148,7 +154,7 @@ impl Bridge {
                 if e.auth_required() {
                     self.auth_needed();
                 }
-                Err(e.message)
+                Err(self.agent_error(&e))
             }
             Outcome::AgentGone => Err(self.agent.why(&self.title)),
             Outcome::TimedOut => Err("session/load timed out".into()),

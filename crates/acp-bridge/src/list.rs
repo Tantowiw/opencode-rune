@@ -4,6 +4,11 @@
 //! NotFetched --Want--> Fetching --last page--> Fetched{at} --Want (≥ 30 s later)--> Refreshing --last page--> Fetched
 //! ```
 //!
+//! A one-session agent (pi-acp, `single`) answers a `session/list` without `cwd` with the last
+//! opened session's folder only, once any is open (decision D7): its first read is whole (before any
+//! session is open), and a refresh reads each known folder in turn (`cwd`). Tombstones go only after
+//! a whole read.
+//!
 //! Each page request carries an id reserved by the loop, so the machine records it in the same
 //! transition; an answer only counts for the page in flight. `GET /api/session` waits only for the
 //! first read; a refresh answers from the list it already has.
@@ -29,13 +34,15 @@ pub enum ListState {
     /// The first read: page request `rpc` in flight, `found` sessions merged so far.
     Fetching { rpc: u64, found: usize },
     Fetched { at: Instant },
-    /// A re-read while the last list stands.
-    Refreshing { rpc: u64, found: usize },
+    /// A re-read while the last list stands: of folder `cwd` (every folder when `None`), with
+    /// `rest` still to read.
+    Refreshing { rpc: u64, found: usize, cwd: Option<String>, rest: Vec<String> },
 }
 
 pub enum ListEvent {
-    /// A list is wanted at `now`; `rpc` is free for its first page.
-    Want { now: Instant, rpc: u64 },
+    /// A list is wanted at `now`; `rpc` is free for its first page. A refresh reads `dirs` one by
+    /// one (all at once when empty).
+    Want { now: Instant, rpc: u64, dirs: Vec<String> },
     /// A page merged `merged` sessions; `next` names the next page and `rpc` is free for it.
     Page { rpc: u64, answered: u64, next: Option<String>, merged: usize, now: Instant },
     Failed { answered: u64, now: Instant },
@@ -44,24 +51,36 @@ pub enum ListEvent {
 #[derive(Debug, PartialEq, Eq)]
 pub enum ListEffect {
     None,
-    /// Send page request `rpc` (`cursor`: the agent's `nextCursor`).
-    Request { rpc: u64, cursor: Option<String> },
+    /// Send page request `rpc` (`cursor`: the agent's `nextCursor`) for folder `cwd` (all when `None`).
+    Request { rpc: u64, cursor: Option<String>, cwd: Option<String> },
     /// The list is complete: save the map.
     Done,
 }
 
 pub fn step(state: &mut ListState, event: ListEvent) -> ListEffect {
     let (next, effect) = match (&*state, event) {
-        (ListState::NotFetched, ListEvent::Want { rpc, .. }) => (ListState::Fetching { rpc, found: 0 }, ListEffect::Request { rpc, cursor: None }),
-        (ListState::Fetched { at }, ListEvent::Want { now, rpc }) if now.duration_since(*at) >= LIST_FRESH => {
-            (ListState::Refreshing { rpc, found: 0 }, ListEffect::Request { rpc, cursor: None })
+        (ListState::NotFetched, ListEvent::Want { rpc, .. }) => (ListState::Fetching { rpc, found: 0 }, ListEffect::Request { rpc, cursor: None, cwd: None }),
+        (ListState::Fetched { at }, ListEvent::Want { now, rpc, mut dirs }) if now.duration_since(*at) >= LIST_FRESH => {
+            let cwd = (!dirs.is_empty()).then(|| dirs.remove(0));
+            (ListState::Refreshing { rpc, found: 0, cwd: cwd.clone(), rest: dirs }, ListEffect::Request { rpc, cursor: None, cwd })
         }
-        (ListState::Fetching { rpc: sent, found } | ListState::Refreshing { rpc: sent, found }, ListEvent::Page { rpc, answered, next, merged, now }) if *sent == answered => {
+        (ListState::Fetching { rpc: sent, found }, ListEvent::Page { rpc, answered, next, merged, now }) if *sent == answered => {
             let found = found + merged;
-            let first = matches!(state, ListState::Fetching { .. });
             match next.filter(|_| found < LIST_LIMIT) {
-                Some(cursor) if first => (ListState::Fetching { rpc, found }, ListEffect::Request { rpc, cursor: Some(cursor) }),
-                Some(cursor) => (ListState::Refreshing { rpc, found }, ListEffect::Request { rpc, cursor: Some(cursor) }),
+                Some(cursor) => (ListState::Fetching { rpc, found }, ListEffect::Request { rpc, cursor: Some(cursor), cwd: None }),
+                None => (ListState::Fetched { at: now }, ListEffect::Done),
+            }
+        }
+        (ListState::Refreshing { rpc: sent, found, cwd, rest }, ListEvent::Page { rpc, answered, next, merged, now }) if *sent == answered => {
+            let found = found + merged;
+            let (cwd, mut rest) = (cwd.clone(), rest.clone());
+            match next.filter(|_| found < LIST_LIMIT) {
+                Some(cursor) => (ListState::Refreshing { rpc, found, cwd: cwd.clone(), rest }, ListEffect::Request { rpc, cursor: Some(cursor), cwd }),
+                // The next folder, while the limit has room.
+                None if !rest.is_empty() && found < LIST_LIMIT => {
+                    let cwd = Some(rest.remove(0));
+                    (ListState::Refreshing { rpc, found, cwd: cwd.clone(), rest }, ListEffect::Request { rpc, cursor: None, cwd })
+                }
                 None => (ListState::Fetched { at: now }, ListEffect::Done),
             }
         }
@@ -116,18 +135,28 @@ impl Bridge {
             return;
         }
         let rpc = self.rpc.reserve();
-        let effect = step(&mut self.list, ListEvent::Want { now, rpc });
+        // A one-session agent's refresh: each folder its sessions are in, as the agent recorded it.
+        let dirs: Vec<String> = if self.one_session {
+            let set: std::collections::BTreeSet<&str> = self.sessions.values().map(|s| s.meta.directory.as_str()).filter(|d| !d.is_empty()).collect();
+            set.into_iter().map(str::to_owned).collect()
+        } else {
+            Vec::new()
+        };
+        let effect = step(&mut self.list, ListEvent::Want { now, rpc, dirs });
         self.list_effect(effect);
     }
 
     fn list_effect(&mut self, effect: ListEffect) {
         match effect {
             ListEffect::None => {}
-            ListEffect::Request { rpc, cursor } => {
-                if cursor.is_none() {
+            ListEffect::Request { rpc, cursor, cwd } => {
+                if cursor.is_none() && cwd.is_none() {
                     self.list_seen.clear();
                 }
-                let params = cursor.map_or_else(|| json!({}), |c| json!({ "cursor": c }));
+                let mut params = cursor.map_or_else(|| json!({}), |c| json!({ "cursor": c }));
+                if let Some(cwd) = cwd {
+                    params["cwd"] = cwd.into();
+                }
                 self.request_as(rpc, "session/list", params, Purpose::List, Some(Duration::from_secs(30)));
             }
             ListEffect::Done => self.save_map(),
@@ -166,7 +195,13 @@ impl Bridge {
         let next = page["nextCursor"].as_str().map(str::to_owned);
         // The agent's whole history was read (its last page, nothing cut at the limit): a
         // tombstone for a session it no longer has can go.
-        let complete = next.is_none() && merged < room;
+        // Only a read of every folder counts (a one-session agent's first read only: `single`).
+        let whole = match &self.list {
+            ListState::Fetching { .. } => true,
+            ListState::Refreshing { cwd: None, .. } => !self.one_session,
+            _ => false,
+        };
+        let complete = whole && next.is_none() && merged < room;
         let rpc = self.rpc.reserve();
         let effect = step(&mut self.list, ListEvent::Page { rpc, answered, next, merged, now });
         if complete && effect == ListEffect::Done {

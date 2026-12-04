@@ -222,6 +222,12 @@ impl SessionConfig {
 }
 
 impl Bridge {
+    /// Whether the agent's modes are followed: unknown yet, or its options have some. pi has none
+    /// and still sends `current_mode_update` (its thinking level) after every pick.
+    pub fn follows_modes(&self) -> bool {
+        self.catalog().is_none_or(|c| !c.modes.is_empty())
+    }
+
     fn catalog(&self) -> Option<&Catalog> {
         known(&self.catalog)
     }
@@ -244,7 +250,8 @@ impl Bridge {
 
     /// The agent is Ready and no catalog is known: a throwaway session tells it.
     pub fn probe_catalog(&mut self) {
-        if matches!(self.catalog, CatalogState::Unknown) {
+        // A one-session agent's probe would stop the session the user is in (`single`).
+        if matches!(self.catalog, CatalogState::Unknown) && !self.one_session {
             let rpc = self.request("session/new", json!({ "cwd": self.cwd, "mcpServers": [] }), Purpose::Probe, Some(std::time::Duration::from_secs(30)));
             self.catalog = CatalogState::Probing { rpc };
         }
@@ -377,7 +384,10 @@ impl Bridge {
             CatalogView::Models => false,
         };
         let data = match (self.catalog(), agents) {
+            // No catalog yet, or one without modes (pi): the agent itself, so the app's picker has
+            // one to show rather than falling back to OpenCode's `build`.
             (None, true) => json!([agent_entry(&self.name, &self.title, &format!("{} over the Agent Client Protocol", self.title))]),
+            (Some(c), true) if c.modes.is_empty() => json!([agent_entry(&self.name, &self.title, &format!("{} over the Agent Client Protocol", self.title))]),
             (None, false) => json!([model_entry(&self.name, &self.name, &self.title, true, &[])]),
             // The default first: what an untouched picker shows.
             (Some(c), true) => {

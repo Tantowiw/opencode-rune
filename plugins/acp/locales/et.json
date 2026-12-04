@@ -7,6 +7,8 @@
   "error.settleTimeout": "{{name}} ei käivitunud {{timeout}} s jooksul",
   "agent.devin": "Devin",
   "agent.omp": "omp",
+  "agent.pi": "Pi",
   "row.detail.devin": "Devin CLI Agent Client Protocoli kaudu",
-  "row.detail.omp": "omp Agent Client Protocoli kaudu"
+  "row.detail.omp": "omp Agent Client Protocoli kaudu",
+  "row.detail.pi": "Pi Agent Client Protocoli kaudu"
 }
