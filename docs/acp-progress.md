@@ -371,3 +371,54 @@ saat Renew menghapus session kosong itu tanpa menggagalkan prompt yang menunggu 
 - \`GET …/message?limit=2\` → 2 pesan + \`cursor.next\`.
 - \`cargo clippy -p acp-bridge --all-targets -- -D warnings\` bersih, build \`dev-fast\` lolos, \`scripts/guardrails.sh\` 11/11; tidak ada
   \`devin acp\` tersisa.
+
+## Fase 3 — 4 Des 2026
+
+- **Status:** selesai. Dikerjakan langsung oleh Claude (reviewer) atas permintaan pengguna ("eksekusi disini").
+- **File baru:** `crates/acp-bridge/src/admin.rs`, `plugins/acp/{plugin.toml, app.js, machine.js, init.js, locales/en.json}`.
+  **Diubah:** `crates/acp-bridge/src/{agent,bridge,lib,list,load,payload,routes,rpc}.rs`,
+  `apps/desktop/src/plugin_host/services/process.rs`. Crate 4 774 baris, file terbesar 512.
+
+### Yang dibangun
+
+| Bagian | Isi |
+|---|---|
+| Plugin `plugins/acp` | Bagian app: sumber server **"Agents (ACP)"** dengan entri **Devin**; menjalankan `opencode-desktop --acp-bridge` lewat `Process.Spawn` (password di baris pertama stdin, `keepStdin`), membaca port dari stdout, menunggu `/api/info` lalu `/acp/status`, memantau status tiap 10 s. `connect(id)` (Authenticate di Home / Sign in di tab) menyalakan ulang jembatan yang gagal atau menjalankan login. State machine eksplisit di `machine.js` (`stopped → starting → ready / auth → signingIn → ready`, `→ failed`), tiap kejadian membawa `attempt`. Bagian window: baris di Settings › Servers (indikator kesehatan, nama, badge ACP, keterangan) |
+| Alias program | `resolve_program`: `"opencode-desktop"` → `std::env::current_exe()` dengan environment login shell (agar `devin` ditemukan) plus `RUNE_DIRS_ROOT` milik app (agar data jembatan ikut folder data app, termasuk run Drive) |
+| Keluar bersama app (mesin 11) | `admin::watch_stdin`: stdin jembatan tertutup → `Event::Quit` → `Life::Closing { deadline }`: turn berjalan dibatalkan, session aktif `session/close`, peta ditulis; loop berakhir saat semua close terjawab atau 2 s; agent dihentikan. Stdin tertutup juga saat app crash / di-kill, jadi tidak ada proses yatim |
+| Login | `AgentState::Authenticating`; `GET /acp/status` (`starting / ready / auth / authenticating / failed` + pesan); `POST /acp/authenticate` → ACP `authenticate {methodId}` (metode pertama bertipe agent, Devin: `devin-browser`), dijawab saat selesai (≤ 300 s). `auth_required` (`-32000`) dari `session/new` **dan** `session/list` memindahkan agent ke `AuthRequired` |
+| Hapus (R9) | Spike Devin: `session/delete` ≤ 14 ms, idempoten (hapus ulang / id tak dikenal → `{}`), bisa untuk session aktif, `session/load` sesudahnya → `-32016`. Implementasi: session terkunci → 409; turn berjalan dibatalkan dulu (izin tertunda `cancelled`); belum dibuat di agent → dilupakan (204); agent tanpa `sessionCapabilities.delete` → 501; agent tidak Ready → 503; selain itu `session/delete` (10 s), dijawab 204 setelah agent menjawab (`-32002` dihitung sukses), error → 502 / waktu habis → 504 dan session **tetap** (app mengembalikannya dengan toast) |
+| Pemilih folder | `GET /api/fs/list` (dipindah dari Fase 1): isi folder (maks 5 000), path absolut, folder berakhiran `/`, `~` dan `~/…` diekspansi ke HOME |
+| Validasi | `POST /api/session` di folder yang tidak ada → 400 (Devin menerima `cwd` apa pun) |
+
+### Verifikasi
+
+**Jembatan (uji HTTP langsung, data terisolasi):**
+- `/acp/status` Devin asli → `ready`, `signIn: true`.
+- Hapus session uji di Devin asli → 204 dalam 15 ms; `GET` sesudahnya 404; hilang dari peta; **tidak lagi ada di `session/list` milik Devin sendiri**.
+- Stdin jembatan ditutup → keluar kode 0 dalam 152 ms, tidak ada `devin acp` tersisa.
+- Login dengan agent ACP palsu (agar login Devin pengguna tidak terganggu): status `auth`, create 503 dengan pesan sign-in, `POST /acp/authenticate` → 204 (802 ms), status `ready`, create 200.
+- `fs/list`: `~` (140 entri), `~/Documents`, path absolut → 200; folder tak ada → 404; create di folder tak ada → 400.
+
+**App ujung ke ujung (mode Drive, `RUNE_DIRS_ROOT` terisolasi, tanpa `--server`):**
+- Saat app dibuka plugin otomatis menjalankan jembatan + `devin acp`; app tersambung (6 koneksi TCP ke jembatan); data jembatan ada di folder data app yang terisolasi.
+- Home menampilkan server **Devin [ACP]** bertitik hijau beserta daftar session Devin; Settings › Servers menampilkan barisnya.
+- **Add project** di server Devin membuka dialog "Open project · Devin" yang menelusuri folder lewat jembatan; proyek uji ditambahkan.
+- Session baru di proyek itu: composer menampilkan agent/model "Devin"; prompt → Devin menjawab "pong from devin." di timeline; judul session dan hitungan token tampil.
+- Tutup app (SIGTERM) → jembatan dan `devin acp` hilang. Kill paksa app (SIGKILL) → juga hilang.
+- Buka app lagi → session lama ada di daftar Devin; dibuka → riwayat tampil ("pong from devin.", "Devin · 2s · 28.7 tok/s").
+- Log app: tidak ada error dari plugin ACP.
+- `cargo clippy -p acp-bridge --all-targets -- -D warnings` bersih; nol diagnostik clippy di `plugin_host/services/process.rs`;
+  `scripts/guardrails.sh` 11/11; build `dev-fast` lolos.
+
+### Catatan dan masalah terbuka
+
+- **Riwayat Devin pengguna:** uji Fase 1–3 membuat beberapa session uji di riwayat Devin CLI pengguna (judul seperti
+  "Reply with exactly: pong…", "Create always-test.txt…", folder `proj*` di scratchpad). Session uji Fase 3 untuk hapus sudah
+  dihapus; sisanya bisa dihapus dari app (menu session › Delete, yang kini juga menghapus di Devin).
+- Login Devin asli (logout → Sign in lewat app) tidak diuji agar login pengguna tidak terputus; jalurnya diuji dengan agent palsu.
+- Session terkunci (Devin.app membuka session yang sama) belum diuji langsung; kodenya menolak prompt (409) dan hapus (409).
+- Entri plugin tidak menampilkan pesan kegagalan di barisnya (ditulis ke log `[acp]`); menu "Retry" belum ada — Authenticate/Sign in
+  memanggil `connect`, yang menyalakan ulang jembatan yang gagal.
+- Hanya Devin; preset agent lain dan pemilihan model/mode (`config_option`) tetap Fase 4.
+- Ditunda dari review sebelumnya: m6 (keluaran tool belum masuk anggaran), m8 (salinan berat di event loop), beberapa nit.

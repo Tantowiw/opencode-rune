@@ -551,6 +551,12 @@ satu tool baru tiap update `plan` (yang dibaca app hanya yang Completed, `featur
   yang fail-closed; digantikan dock izin Fase 2. Bukan jaminan keamanan: edit/tulis file dan perintah "aman" tetap jalan
   tanpa izin (K11/R6); jangan sampai ke pengguna sebelum Fase 2.
 
+- **R9 diimplementasikan (Fase 3):** spike Devin `session/delete` (cepat, idempoten, `-32016` saat load sesudahnya);
+  detail perilaku di `docs/acp-progress.md` Fase 3 dan `crates/acp-bridge/src/admin.rs`.
+- **Fase 3 — endpoint jembatan sendiri (bukan API OpenCode):** `GET /acp/status` →
+  `{state: starting|ready|auth|authenticating|failed, message, signIn}`; `POST /acp/authenticate` → 204 / 409 / 504.
+  `GET /api/fs/list` diimplementasikan (path absolut, `~` diekspansi). Jembatan keluar saat stdin-nya tertutup.
+
 ## 12. Catatan tambahan dari review
 
 - `--dirs-root=` hanya dihormati build debug (`apps/desktop/src/lib.rs:343-349`); untuk verifikasi pakai env `RUNE_DIRS_ROOT`.

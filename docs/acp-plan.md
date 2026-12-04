@@ -1,6 +1,6 @@
 # Plan: Integrasi agent ACP (Devin CLI) ke OpenCode (Rune)
 
-Status: **rev 2 — sudah memasukkan review Mythos 5.2 High, menunggu persetujuan** · Branch: `feat/acp-client` · Belum ada kode yang ditulis.
+Status: **rev 2 — Fase 0–3 selesai (lihat `docs/acp-progress.md`); Fase 2.5 dan 4 opsional** · Branch: `feat/acp-client` · Belum ada kode yang ditulis.
 
 ## 1. Tujuan
 
