@@ -64,6 +64,8 @@ impl Request {
 pub enum Response {
     Json(u16, Value),
     Empty(u16),
+    /// A file's bytes (`GET /api/fs/read`), as `application/octet-stream`.
+    Bytes(Vec<u8>),
     Sse(Receiver<Vec<u8>>),
 }
 
@@ -160,9 +162,8 @@ fn connection(stream: TcpStream, guard: &Guard, tx: &Sender<Event>) {
         };
         let close = parsed.close;
         let request = Request { method: parsed.method, segments: parsed.segments, query: parsed.query, body, capabilities: parsed.capabilities };
-        // Disk reads that touch no session state stay off the event loop.
-        if request.method == "GET" && request.segments == ["api", "fs", "list"] {
-            let response = crate::payload::fs_list(&guard.home, request.directory(), request.q("path"));
+        // Disk and git reads that touch no session state stay off the event loop (`files`).
+        if let Some(response) = crate::files::serve(&guard.home, &request) {
             if write(&mut out, response, close).is_err() || close {
                 return;
             }
@@ -376,12 +377,12 @@ fn reason(status: u16) -> &'static str {
 
 fn write(out: &mut TcpStream, response: Response, close: bool) -> std::io::Result<()> {
     let connection = if close { "close" } else { "keep-alive" };
-    let (status, body) = match response {
-        Response::Json(status, v) => (status, serde_json::to_vec(&v).unwrap_or_default()),
-        Response::Empty(status) => (status, Vec::new()),
-        Response::Sse(_) => (500, Vec::new()),
+    let (status, body, kind) = match response {
+        Response::Json(status, v) => (status, serde_json::to_vec(&v).unwrap_or_default(), "content-type: application/json\r\n"),
+        Response::Empty(status) => (status, Vec::new(), ""),
+        Response::Bytes(bytes) => (200, bytes, "content-type: application/octet-stream\r\n"),
+        Response::Sse(_) => (500, Vec::new(), ""),
     };
-    let kind = if body.is_empty() { "" } else { "content-type: application/json\r\n" };
     let head = format!("HTTP/1.1 {status} {}\r\n{kind}content-length: {}\r\nconnection: {connection}\r\n\r\n", reason(status), body.len());
     out.write_all(head.as_bytes())?;
     out.write_all(&body)?;

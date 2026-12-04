@@ -16,6 +16,7 @@
 mod admin;
 mod agent;
 mod bridge;
+mod files;
 mod http;
 mod ids;
 mod link;

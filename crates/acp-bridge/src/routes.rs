@@ -69,6 +69,7 @@ impl Bridge {
             ("POST", ["api", "session", sid, "agent" | "model" | "background"]) => self.known(sid, Response::Empty(204)),
             ("POST", ["api", "session", sid, "view"]) => self.view(sid, &req.json()),
             ("GET", ["api", "session", sid, "permission"]) => self.permissions(sid),
+            ("GET", ["api", "session", sid, "diff"]) => return self.turn_diffs(sid, req.q("from"), reply),
             ("GET", ["api", "session", sid, "form"]) => self.known(sid, Response::ok(json!({ "data": [] }))),
             ("POST", ["api", "session", sid, "permission", per, "reply"]) => self.reply_permission(sid, per, &req.json()),
             ("GET", ["api", "session", sid, "inbox"]) => match self.sessions.get(*sid) {
@@ -85,8 +86,6 @@ impl Bridge {
             ("POST", ["api", "session", sid, "revert", "commit"]) => self.revert_commit(sid),
             ("DELETE", ["api", "session", sid, "revert"]) => self.revert_clear(sid),
             ("GET", ["api", "form" | "command" | "shell" | "mcp"]) => located(self, json!([])),
-            ("GET", ["api", "fs", "find"]) => located(self, json!([])),
-            ("GET", ["api", "vcs"]) => located(self, json!({ "branch": {} })),
             ("GET", ["api", "experimental", "usage", "limits"]) => located(self, Value::Null),
             ("GET", ["api", "worktree"]) => Response::ok(json!([])),
             ("POST", ["api", "worktree", "refresh"]) => Response::Empty(204),

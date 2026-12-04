@@ -88,45 +88,13 @@ impl Bridge {
         if asked.is_some() && self.add_project(&dir) {
             self.save_map();
         }
-        json!({ "directory": dir, "project": { "id": ids::project_id(&real), "directory": real, "canonical": real } })
+        let mut project = json!({ "id": ids::project_id(&real), "directory": real, "canonical": real });
+        // Review asks `project.vcs` whether the folder has version control
+        // (`crates/opencode-code-view/src/data/review.rs:458-466`).
+        if self.projects.get(&real).is_some_and(|p| p.git) {
+            project["vcs"] = "git".into();
+        }
+        json!({ "directory": dir, "project": project })
     }
 }
 
-/// Most entries one `GET /api/fs/list` answers with.
-const FS_LIST_LIMIT: usize = 5000;
-
-/// `GET /api/fs/list[?location[directory]=…]&path=…`: one folder's entries, for the app's folder
-/// picker on a server it doesn't share a disk with (`features/projects/src/remote_picker/mod.rs:
-/// 366-388`; contract §3). `path` is absolute, `~`/`~/…` (the picker sends what is typed), or
-/// relative to the location (default: `home`); entries come back absolute (the picker resolves
-/// either, `crates/opencode-kit/src/servers/fs.rs:87`), folders (and links to folders) ending in
-/// `/`. Served on the connection's own thread, never the event loop: a dead network mount must not
-/// stall every session. The bridge runs on the user's own machine, so this lists what the user's
-/// own file manager would, behind the bridge's password like the rest.
-pub fn fs_list(home: &str, location: Option<&str>, path: Option<&str>) -> crate::http::Response {
-    let base = location.unwrap_or(home).to_owned();
-    let path = path.map(|p| match p.strip_prefix('~') {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') => format!("{home}{rest}"),
-        _ => p.to_owned(),
-    });
-    let target = match path.as_deref().filter(|p| !p.is_empty()) {
-        Some(p) if std::path::Path::new(p).is_absolute() => std::path::PathBuf::from(p),
-        Some(p) => std::path::Path::new(&base).join(p),
-        None => std::path::PathBuf::from(&base),
-    };
-    let Ok(read) = std::fs::read_dir(&target) else { return crate::http::Response::error(404, "Not a folder") };
-    let data: Vec<Value> = read
-        .flatten()
-        .take(FS_LIST_LIMIT)
-        .filter_map(|entry| {
-            let kind = entry.file_type().ok()?;
-            let dir = kind.is_dir() || (kind.is_symlink() && std::fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()));
-            let mut path = entry.path().to_str()?.to_owned();
-            if dir {
-                path.push('/');
-            }
-            Some(json!({ "path": path, "type": if dir { "directory" } else { "file" } }))
-        })
-        .collect();
-    crate::http::Response::ok(json!({ "location": { "directory": base }, "data": data }))
-}
