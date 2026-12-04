@@ -19,6 +19,8 @@ pub const PART_LIMIT: usize = 256 * 1024;
 pub const MESSAGE_BUDGET: usize = 4 * 1024 * 1024;
 /// Largest tool output kept.
 const OUTPUT_LIMIT: usize = 256 * 1024;
+/// What a finished call keeps of its output once the message's budget can't hold all of it.
+const OUTPUT_TAIL: usize = 4 * 1024;
 /// Longest naming string a slimmed part keeps.
 const NAME_LIMIT: usize = 1024;
 
@@ -111,14 +113,14 @@ pub struct Tool {
     /// Parts already in the transcript.
     pub parts: Vec<Part>,
     pub output: String,
-    /// The output last reported as progress.
-    pub shown: String,
+    /// A digest of the output last reported as progress (not a copy: output runs to 256 KB).
+    pub shown: u64,
     pub state: ToolState,
 }
 
 impl Tool {
     pub fn new(acp: &str, call: String) -> Tool {
-        Tool { acp: acp.to_owned(), call, raw: json!({}), parts: Vec::new(), output: String::new(), shown: String::new(), state: ToolState::Pending }
+        Tool { acp: acp.to_owned(), call, raw: json!({}), parts: Vec::new(), output: String::new(), shown: 0, state: ToolState::Pending }
     }
 
     /// Takes in a `tool_call` or `tool_call_update`; the state events it carries.
@@ -154,6 +156,29 @@ impl Tool {
             _ => {}
         }
         events
+    }
+
+    /// Charges the finished call's output to the message's `budget`: once per part that shows it
+    /// (a shell part carries it twice, as its content and its `metadata.output`). What the budget
+    /// can't hold is cut to its last [`OUTPUT_TAIL`] bytes (a command's end says the most).
+    pub fn spend_output(&mut self, budget: &mut usize) {
+        let copies = self.parts.len().max(1) + self.parts.iter().filter(|p| p.name == "shell").count();
+        let cost = self.output.len() * copies;
+        if cost <= *budget {
+            *budget -= cost;
+            return;
+        }
+        let mut start = self.output.len().saturating_sub(OUTPUT_TAIL);
+        while !self.output.is_char_boundary(start) {
+            start += 1;
+        }
+        self.output = format!("…{}", &self.output[start..]);
+        *budget = budget.saturating_sub(self.output.len() * copies);
+    }
+
+    /// A digest of the output, to tell new progress from the same again.
+    pub fn output_digest(&self) -> u64 {
+        self.output.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
     }
 
     /// Frees what a finished call no longer needs (whole files).

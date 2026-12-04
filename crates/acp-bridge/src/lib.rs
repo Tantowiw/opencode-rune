@@ -51,7 +51,11 @@ pub struct Config {
     pub name: String,
     /// The agent's display name, e.g. `Devin`.
     pub title: String,
+    /// Whether a parent holds the bridge's stdin (it ends when stdin closes).
+    pub parent: admin::Parent,
 }
+
+pub use admin::Parent;
 
 /// Runs the bridge until its event loop ends; the process exit code.
 ///

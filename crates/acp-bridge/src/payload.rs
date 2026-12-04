@@ -95,39 +95,38 @@ impl Bridge {
 /// Most entries one `GET /api/fs/list` answers with.
 const FS_LIST_LIMIT: usize = 5000;
 
-impl Bridge {
-    /// `GET /api/fs/list[?location[directory]=…]&path=…`: one folder's entries, for the app's
-    /// folder picker on a server it doesn't share a disk with (`features/projects/src/remote_picker/
-    /// mod.rs:366-388`; contract §3). `path` is absolute, or relative to the location's folder;
-    /// entries come back absolute (the picker resolves either, `crates/opencode-kit/src/servers/
-    /// fs.rs:87`), folders ending in `/`. The bridge runs on the user's own machine, so this lists
-    /// what the user's own file manager would; it is behind the bridge's password like the rest.
-    pub fn fs_list(&self, location: Option<&str>, path: Option<&str>) -> crate::http::Response {
-        let base = location.unwrap_or(&self.cwd).to_owned();
-        // The picker sends `~` and `~/…` as typed (`Search folders or enter ~/path…`).
-        let home = std::env::var_os("HOME").and_then(|h| h.into_string().ok()).unwrap_or_default();
-        let path = path.map(|p| match p.strip_prefix('~') {
-            Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{home}{rest}"),
-            _ => p.to_owned(),
-        });
-        let target = match path.as_deref().filter(|p| !p.is_empty()) {
-            Some(p) if std::path::Path::new(p).is_absolute() => std::path::PathBuf::from(p),
-            Some(p) => std::path::Path::new(&base).join(p),
-            None => std::path::PathBuf::from(&base),
-        };
-        let Ok(read) = std::fs::read_dir(&target) else { return crate::http::Response::error(404, "Not a folder") };
-        let data: Vec<Value> = read
-            .flatten()
-            .take(FS_LIST_LIMIT)
-            .filter_map(|entry| {
-                let dir = entry.file_type().ok()?.is_dir();
-                let mut path = entry.path().to_str()?.to_owned();
-                if dir {
-                    path.push('/');
-                }
-                Some(json!({ "path": path, "type": if dir { "directory" } else { "file" } }))
-            })
-            .collect();
-        crate::http::Response::ok(json!({ "location": { "directory": base }, "data": data }))
-    }
+/// `GET /api/fs/list[?location[directory]=…]&path=…`: one folder's entries, for the app's folder
+/// picker on a server it doesn't share a disk with (`features/projects/src/remote_picker/mod.rs:
+/// 366-388`; contract §3). `path` is absolute, `~`/`~/…` (the picker sends what is typed), or
+/// relative to the location (default: `home`); entries come back absolute (the picker resolves
+/// either, `crates/opencode-kit/src/servers/fs.rs:87`), folders (and links to folders) ending in
+/// `/`. Served on the connection's own thread, never the event loop: a dead network mount must not
+/// stall every session. The bridge runs on the user's own machine, so this lists what the user's
+/// own file manager would, behind the bridge's password like the rest.
+pub fn fs_list(home: &str, location: Option<&str>, path: Option<&str>) -> crate::http::Response {
+    let base = location.unwrap_or(home).to_owned();
+    let path = path.map(|p| match p.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') => format!("{home}{rest}"),
+        _ => p.to_owned(),
+    });
+    let target = match path.as_deref().filter(|p| !p.is_empty()) {
+        Some(p) if std::path::Path::new(p).is_absolute() => std::path::PathBuf::from(p),
+        Some(p) => std::path::Path::new(&base).join(p),
+        None => std::path::PathBuf::from(&base),
+    };
+    let Ok(read) = std::fs::read_dir(&target) else { return crate::http::Response::error(404, "Not a folder") };
+    let data: Vec<Value> = read
+        .flatten()
+        .take(FS_LIST_LIMIT)
+        .filter_map(|entry| {
+            let kind = entry.file_type().ok()?;
+            let dir = kind.is_dir() || (kind.is_symlink() && std::fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()));
+            let mut path = entry.path().to_str()?.to_owned();
+            if dir {
+                path.push('/');
+            }
+            Some(json!({ "path": path, "type": if dir { "directory" } else { "file" } }))
+        })
+        .collect();
+    crate::http::Response::ok(json!({ "location": { "directory": base }, "data": data }))
 }

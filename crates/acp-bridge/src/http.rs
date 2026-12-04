@@ -92,6 +92,8 @@ pub type Reply = Sender<Response>;
 pub struct Guard {
     pub password: String,
     pub port: u16,
+    /// The bridge's home folder (`/api/fs/list` is served on the connection thread from it).
+    pub home: String,
 }
 
 /// Starts accepting on `listener`.
@@ -158,6 +160,14 @@ fn connection(stream: TcpStream, guard: &Guard, tx: &Sender<Event>) {
         };
         let close = parsed.close;
         let request = Request { method: parsed.method, segments: parsed.segments, query: parsed.query, body, capabilities: parsed.capabilities };
+        // Disk reads that touch no session state stay off the event loop.
+        if request.method == "GET" && request.segments == ["api", "fs", "list"] {
+            let response = crate::payload::fs_list(&guard.home, request.directory(), request.q("path"));
+            if write(&mut out, response, close).is_err() || close {
+                return;
+            }
+            continue;
+        }
         let (reply, answer) = mpsc::channel();
         if tx.send(Event::Http(request, reply)).is_err() {
             return;
@@ -353,6 +363,9 @@ fn reason(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        504 => "Gateway Timeout",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",

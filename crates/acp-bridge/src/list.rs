@@ -65,9 +65,10 @@ pub fn step(state: &mut ListState, event: ListEvent) -> ListEffect {
                 None => (ListState::Fetched { at: now }, ListEffect::Done),
             }
         }
-        (ListState::Fetching { rpc: sent, .. } | ListState::Refreshing { rpc: sent, .. }, ListEvent::Failed { answered, now }) if *sent == answered => {
-            (ListState::Fetched { at: now }, ListEffect::Done)
-        }
+        // A first list that failed (the agent asked for a sign-in, say) isn't a list: the next
+        // want (after the sign-in) fetches again at once.
+        (ListState::Fetching { rpc: sent, .. }, ListEvent::Failed { answered, .. }) if *sent == answered => (ListState::NotFetched, ListEffect::Done),
+        (ListState::Refreshing { rpc: sent, .. }, ListEvent::Failed { answered, now }) if *sent == answered => (ListState::Fetched { at: now }, ListEffect::Done),
         _ => return ListEffect::None,
     };
     *state = next;

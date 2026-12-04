@@ -100,7 +100,10 @@ pub struct Bridge {
 
 pub fn run(config: crate::Config, disk: Disk, listener: TcpListener, port: u16) -> i32 {
     let (tx, rx) = mpsc::channel();
-    let guard = Arc::new(Guard { password: config.password.clone(), port });
+    // The bridge's "server location": the user's home, as a shell's would be, never the folder the
+    // app happened to start in (`/` when macOS opens it from the Finder).
+    let home = std::env::home_dir().or_else(|| std::env::current_dir().ok()).and_then(|p| p.to_str().map(str::to_owned)).unwrap_or_else(|| "/".into());
+    let guard = Arc::new(Guard { password: config.password.clone(), port, home: home.clone() });
     if let Err(error) = http::serve(listener, guard, tx.clone()) {
         eprintln!("acp-bridge: serve: {error}");
         return 1;
@@ -114,14 +117,16 @@ pub fn run(config: crate::Config, disk: Disk, listener: TcpListener, port: u16) 
             }
         })
         .ok();
-    crate::admin::watch_stdin(tx.clone());
-    let mut bridge = Bridge::new(config, disk, tx);
+    if config.parent == crate::admin::Parent::Stdin {
+        crate::admin::watch_stdin(tx.clone());
+    }
+    crate::admin::watch_signals(tx.clone());
+    let mut bridge = Bridge::new(config, disk, tx, home);
     bridge.start_agent();
-    // The loop holds a sender itself: it ends when the bridge has closed (stdin EOF, then its
-    // sessions closed or their time up), not when the channel empties.
+    // The loop holds a sender itself: it ends when the bridge's life does (state machine 11).
     for event in rx {
         bridge.handle(event);
-        if bridge.finished(Instant::now()) {
+        if bridge.finished() {
             break;
         }
     }
@@ -130,8 +135,7 @@ pub fn run(config: crate::Config, disk: Disk, listener: TcpListener, port: u16) 
 }
 
 impl Bridge {
-    fn new(config: crate::Config, disk: Disk, tx: Sender<Event>) -> Bridge {
-        let cwd = std::env::current_dir().ok().and_then(|p| p.to_str().map(str::to_owned)).unwrap_or_else(|| "/".into());
+    fn new(config: crate::Config, disk: Disk, tx: Sender<Event>, cwd: String) -> Bridge {
         let mut bridge = Bridge {
             tx,
             name: config.name,
@@ -201,6 +205,7 @@ impl Bridge {
                 if self.map == MapSave::Due {
                     self.write_map();
                 }
+                self.life_tick(now);
             }
         }
         self.resolve_waits();
@@ -281,7 +286,7 @@ impl Bridge {
             Purpose::Load { sid } => self.on_loaded(&sid, id, outcome),
             Purpose::Prompt { sid } => self.on_prompt_done(&sid, id, outcome),
             Purpose::List => self.on_list(id, outcome),
-            Purpose::Close => {}
+            Purpose::Close => self.closed_one(),
             Purpose::Authenticate => self.on_authenticated(outcome),
             Purpose::Delete { sid } => self.on_deleted(id, &sid, outcome),
         }
@@ -347,8 +352,10 @@ impl Bridge {
                 Some(s) if matches!(s.link, Link::Active { .. }) => Some(Response::ok(json!({ "data": s.info(&self.name) }))),
                 Some(_) if late => Some(Response::error(503, &format!("{} did not create the session in time", self.title))),
                 Some(_) => None,
-                // Dropped because `session/new` failed (`create_failed`).
-                None => Some(Response::error(503, &format!("{} could not create the session", self.title))),
+                // Dropped because `session/new` failed (`create_failed`): say why when the agent can't
+                // take work (a sign-in it wants, say).
+                None if self.agent.ready() => Some(Response::error(503, &format!("{} could not create the session", self.title))),
+                None => Some(Response::error(503, &self.agent.why(&self.title))),
             },
             Wait::Page { sid, limit, cursor } => {
                 let Some(s) = self.sessions.get(sid) else { return Some(Response::error(404, "Session not found")) };

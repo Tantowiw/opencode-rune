@@ -19,6 +19,8 @@ const WATCH_EVERY = 10;
 // The host gives `connect` 120 s (`crates/opencode-servers/src/plugin_server.rs`).
 const CONNECT_TIMEOUT = 115;
 const TAIL = 8;
+// How long a bridge whose stdin was closed may take to close its sessions before it is killed.
+const LET_GO = 4;
 
 // The agents this plugin runs: Devin only for now (decision 2 in `docs/acp-plan.md` §10).
 const AGENT = { id: "devin", name: "Devin" };
@@ -54,6 +56,12 @@ module.exports = plugin.defineApp((ctx) => {
             }
             if (state.kind === "failed" && before !== "failed" && state.message) {
                 Console.Error(`[acp] ${AGENT.name}: ${state.message}`);
+            } else if (state.kind === "absent" && before !== "absent") {
+                Console.Log(`[acp] ${AGENT.name} is not installed: ${state.message}`);
+            } else if (state.kind === "auth" && before === "signingIn" && state.message) {
+                Console.Error(`[acp] ${AGENT.name}: ${state.message}`);
+            } else if (state.kind === "starting" && (before === "ready" || before === "auth" || before === "signingIn")) {
+                Console.Error(`[acp] ${AGENT.name}: the bridge ended, starting it again: ${state.message}`);
             }
         }
         draining = false;
@@ -71,9 +79,15 @@ module.exports = plugin.defineApp((ctx) => {
 
     // Starts the bridge, learns its port from its first stdout line, waits for `/api/info`, then
     // for its agent to settle.
-    async function spawn(attempt) {
+    async function spawn(attempt, delay) {
+        if (delay > 0) {
+            await task.wait(delay);
+            if (state.attempt !== attempt || state.kind !== "starting") {
+                return;
+            }
+        }
         const password = System.RandomId();
-        const s = { attempt, password, process: null, url: "", tail: [] };
+        const s = { attempt, password, process: null, url: "", tail: [], rest: { stdout: "", stderr: "" } };
         side = s;
         const process = Process.Spawn({
             program: "opencode-desktop",
@@ -83,7 +97,10 @@ module.exports = plugin.defineApp((ctx) => {
         });
         s.process = process;
         process.Output.Connect((stream, text) => {
-            for (const line of text.split(/[\r\n]+/)) {
+            // A chunk may end mid-line: the rest waits for the next one.
+            const lines = (s.rest[stream] + text).split(/\r?\n/);
+            s.rest[stream] = lines.pop();
+            for (const line of lines) {
                 if (!/\S/.test(line)) {
                     continue;
                 }
@@ -171,7 +188,7 @@ module.exports = plugin.defineApp((ctx) => {
         const t = effect.type;
         if (t === "spawn") {
             task.spawn(async () => {
-                await spawn(effect.attempt);
+                await spawn(effect.attempt, effect.delay || 0);
             });
         } else if (t === "watch") {
             task.spawn(async () => {
@@ -182,9 +199,18 @@ module.exports = plugin.defineApp((ctx) => {
                 await authenticate(effect.attempt);
             });
         } else if (t === "kill") {
+            // Closing stdin lets the bridge close its sessions and save its map (it ends on its own);
+            // a bridge still running after that is killed.
             const s = side;
             if (s && s.attempt === effect.attempt && s.process) {
-                s.process.Kill();
+                const process = s.process;
+                process.Write("", true);
+                task.spawn(async () => {
+                    await task.wait(LET_GO);
+                    if (process.Running()) {
+                        process.Kill();
+                    }
+                });
             }
         }
     }
@@ -215,6 +241,13 @@ module.exports = plugin.defineApp((ctx) => {
         title: I18n.T("source.title"),
         order: 3,
         connect: (id) => (id === AGENT.id ? connect() : false),
+    });
+
+    // The plugin going away (quit, reload, disable): the bridge is let go first (stdin closed);
+    // the host kills what is left as the half disposes.
+    ctx.Disposing.Connect(() => {
+        dispatch({ type: "dispose" });
+        source.Withdraw();
     });
 
     publish();

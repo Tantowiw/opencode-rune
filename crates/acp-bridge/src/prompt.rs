@@ -170,6 +170,9 @@ impl Bridge {
             Outcome::AgentGone => Finish::Failed(self.agent.why(&self.title)),
             Outcome::TimedOut => Finish::Failed(format!("{} timed out", self.title)),
         };
+        if matches!(&outcome, Outcome::Answered(Err(e)) if e.auth_required()) {
+            self.auth_needed();
+        }
         if let Outcome::Answered(Ok(v)) = &outcome
             && let Some(assistant) = self.sessions.get(sid).and_then(|s| s.turn.live().filter(|l| l.rpc == rpc).map(|l| l.assistant.clone()))
             && let Some(m) = self.sessions.get_mut(sid).and_then(|s| s.message_mut(&assistant))

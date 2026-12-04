@@ -9,7 +9,8 @@ module.exports = plugin.defineWindow((ctx) => {
     const I18n = ctx.GetService("I18n");
 
     function row(v, props) {
-        const version = props.health ? "up" : "down";
+        const h = props.health;
+        const version = h ? `${h.healthy}|${h.checking}|${h.incompatible}|${h.version}` : "none";
         return v.Memo(`acp-row-${props.id}`, version, () => {
             const name = ui.row({ gap: 4, align: "center", minW: 0 }, [
                 ui.text(I18n.T(`agent.${props.id}`), { size: 13, weight: "medium", lineHeight: 16, color: "text-chrome", truncate: true, shrink: true }),

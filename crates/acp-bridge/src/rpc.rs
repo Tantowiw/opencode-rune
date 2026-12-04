@@ -118,11 +118,6 @@ impl Rpc {
         ended.into_iter().filter_map(|(id, outcome)| self.pending.remove(&id).map(|call| (id, call.purpose, outcome))).collect()
     }
 
-    /// Whether a call matching `f` is still pending.
-    pub fn waiting_for(&self, f: impl Fn(&Purpose) -> bool) -> bool {
-        self.pending.values().any(|call| f(&call.purpose))
-    }
-
     /// Every pending call, when the agent is gone.
     pub fn gone(&mut self) -> Vec<(u64, Purpose, Outcome)> {
         let ids: Vec<u64> = self.pending.keys().copied().collect();

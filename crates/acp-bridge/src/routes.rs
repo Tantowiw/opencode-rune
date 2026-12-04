@@ -25,6 +25,11 @@ impl Bridge {
         let dir = req.directory().map(str::to_owned);
         let dir = dir.as_deref();
         let located = |b: &Bridge, data: Value| Response::ok(json!({ "location": { "directory": dir.unwrap_or(&b.cwd) }, "data": data }));
+        // On the way out (state machine 11) nothing new starts; reads still answer.
+        if self.life != crate::admin::Life::Serving && req.method != "GET" {
+            reply.send(Response::error(503, &format!("The {} bridge is closing", self.title))).ok();
+            return;
+        }
         let response = match (req.method.as_str(), segs.as_slice()) {
             ("GET", ["api", "info"]) => Response::ok(self.info()),
             ("GET", ["api", "event"]) => Response::Sse(self.hub.subscribe(Instant::now())),
@@ -81,7 +86,6 @@ impl Bridge {
             ("DELETE", ["api", "session", sid, "revert"]) => self.revert_clear(sid),
             ("GET", ["api", "form" | "command" | "shell" | "mcp"]) => located(self, json!([])),
             ("GET", ["api", "fs", "find"]) => located(self, json!([])),
-            ("GET", ["api", "fs", "list"]) => self.fs_list(dir, req.q("path")),
             ("GET", ["api", "vcs"]) => located(self, json!({ "branch": {} })),
             ("GET", ["api", "experimental", "usage", "limits"]) => located(self, Value::Null),
             ("GET", ["api", "worktree"]) => Response::ok(json!([])),
@@ -138,8 +142,9 @@ impl Bridge {
             return;
         }
         let directory = body["location"]["directory"].as_str().filter(|d| !d.is_empty()).map_or_else(|| self.cwd.clone(), str::to_owned);
-        // The agent takes any `cwd` (Devin made a session in a folder that didn't exist): refuse it here.
-        if !std::path::Path::new(&directory).is_dir() {
+        // The agent takes any `cwd` (Devin made a session in a folder that didn't exist): refuse it
+        // here, and a relative one, which would only mean the bridge's own folder.
+        if !std::path::Path::new(&directory).is_absolute() || !std::path::Path::new(&directory).is_dir() {
             reply.send(Response::error(400, &format!("No folder at {directory}"))).ok();
             return;
         }

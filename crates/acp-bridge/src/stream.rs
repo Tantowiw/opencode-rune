@@ -108,13 +108,17 @@ impl Bridge {
                 Some(_) => {}
             }
         }
+        // A finishing call's output is charged to the message before it is written (m6).
+        if events.iter().any(|e| matches!(e, tools::ToolEvent::Complete | tools::ToolEvent::Fail { .. })) {
+            tool.spend_output(&mut budget);
+        }
         for event in events {
             let effects = tools::step(&mut tool.state, event);
             self.tool_effects(sid, &assistant, &tool, effects);
         }
         // Live output of a running shell.
-        if matches!(tool.state, ToolState::Running { .. }) && tool.output != tool.shown {
-            tool.shown = tool.output.clone();
+        if matches!(tool.state, ToolState::Running { .. }) && tool.output_digest() != tool.shown {
+            tool.shown = tool.output_digest();
             let shells: Vec<String> = tool.parts.iter().filter(|p| p.name == "shell").map(|p| p.id.clone()).collect();
             for id in shells {
                 let metadata = tool.metadata("shell");

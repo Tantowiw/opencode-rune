@@ -135,7 +135,12 @@ impl Bridge {
     pub fn on_loaded(&mut self, sid: &str, rpc: u64, outcome: Outcome) {
         let result = match outcome {
             Outcome::Answered(Ok(_)) => Ok(()),
-            Outcome::Answered(Err(e)) => Err(e.message),
+            Outcome::Answered(Err(e)) => {
+                if e.auth_required() {
+                    self.auth_needed();
+                }
+                Err(e.message)
+            }
             Outcome::AgentGone => Err(self.agent.why(&self.title)),
             Outcome::TimedOut => Err("session/load timed out".into()),
         };

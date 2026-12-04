@@ -422,3 +422,40 @@ saat Renew menghapus session kosong itu tanpa menggagalkan prompt yang menunggu 
   memanggil `connect`, yang menyalakan ulang jembatan yang gagal.
 - Hanya Devin; preset agent lain dan pemilihan model/mode (`config_option`) tetap Fase 4.
 - Ditunda dari review sebelumnya: m6 (keluaran tool belum masuk anggaran), m8 (salinan berat di event loop), beberapa nit.
+
+### Perbaikan setelah review Fase 3 — 4 Des 2026
+
+Review Mythos 5.2 High atas kode Fase 3 (5 Major, 11 Minor) dan dua item tertunda dari review sebelumnya; diperbaiki langsung.
+
+| Temuan | Perbaikan |
+|---|---|
+| M1 quit normal / disable / `kill` plugin memakai SIGTERM, jalur keluar rapi tak jalan | \`admin::watch_signals\` (\`signal-hook\`, Unix): SIGTERM/SIGINT/SIGHUP → \`Event::Quit\`. Plugin: efek \`kill\` menutup stdin dulu, \`Kill()\` hanya bila masih jalan setelah 4 s; \`ctx.Disposing\` → \`dispose\` + \`source.Withdraw()\`. Windows (\`TerminateProcess\`) tetap hanya rapi lewat stdin |
+| M2 turn dibatalkan tapi keluar sebelum selesai; prompt baru saat closing | \`quit()\`: gate \`Stopped{resume:false}\`, \`Cancel{deadline: now}\` lalu \`Tick(now)\` seketika (turn selesai, balasan parsial + \`idle\` tersimpan); route menolak non-GET dengan 503 selama closing |
+| M3 \`watch_stdin\` selalu aktif (run dev dengan stdin \`/dev/null\` langsung keluar) | \`Config.parent: Parent::{Stdin, Detached}\`; stdin diawasi hanya bila password datang dari stdin |
+| M4 cwd jembatan jadi "lokasi server" (\`/\` dari Finder; \`HOME\` kosong di Windows) | Lokasi = \`std::env::home_dir()\` (fallback cwd), dipakai \`/api/location\`, \`fs/list\` dan \`~\` |
+| M5 \`fs_list\` memblok event loop | Dilayani di thread koneksi HTTP (\`http::connection\`, setelah auth), fungsi bebas \`payload::fs_list\` |
+| m1 \`Life\` bukan mesin eksplisit | \`Life::{Serving, Closing{deadline, open}, Ended}\` + \`step_life\`/\`LifeEvent\`/\`LifeEffect\`; \`session/close\` terjawab → \`Closed\`; dispatch status agent lewat \`match\`, bukan string |
+| m2 \`AuthStart\` dari Ready | Hanya dari \`AuthRequired\`; \`POST /acp/authenticate\` saat Ready → 204 |
+| m3 \`auth_required\` dari load/prompt; list gagal mengunci 30 s | \`auth_needed()\` di \`on_loaded\` dan \`on_prompt_done\`; list pertama gagal → \`NotFetched\` |
+| m4 pesan gagal sign-in hilang | \`AuthRequired { reason: AuthReason::{Asked, Failed(String)} }\` dipakai \`why()\`; plugin mencatat gagal sign-in |
+| m5 delete | Cek \`caps\`/ready dulu baru cancel; inbox ditarik (\`session.inbox.cancelled\`) dan gate dihentikan; \`forget\` membuang dari antrean load + \`pump_loads\`; keputusan R9 (tanpa baca ulang \`isLocked\` / \`session/close\`) dicatat di kode |
+| m6 symlink ke folder | Dilaporkan sebagai folder |
+| m7 plugin tanpa restart; Devin tak terpasang → error tiap launch | Jembatan yang pernah up lalu mati dinyalakan ulang (maks 2× berturut, jeda 2/4 s); "could not start" → state \`absent\` (tidak di-list, log biasa) |
+| m8 Memo baris | Kunci memuat \`healthy/checking/incompatible/version\` |
+| m9 baris port terpotong antar chunk | Sisa baris per stream disimpan |
+| m10 direktori relatif | 400 |
+| m11 create gagal karena sign-in | Pesan \`why()\` agent |
+| Nit | \`reason()\` 501/502/504; komentar batas proses untuk \`var_os("RUNE_DIRS_ROOT")\` |
+| m6 lama (keluaran tool) | \`Tool::spend_output\`: keluaran yang selesai dihitung ke anggaran pesan (shell dua kali); lewat anggaran → 4 KB terakhir |
+| m8 lama (salinan keluaran) | Progres shell dibandingkan dengan digest, bukan salinan 256 KB |
+
+Tetap terbuka: locale plugin hanya \`en\` (fallback aman, isi sebelum PR); tombstone \`deleted\` terus tumbuh; Windows tanpa penanganan sinyal.
+
+**Verifikasi:**
+- Run dev (password env, stdin \`/dev/null\`) tetap hidup; \`/api/location\` = \`~\`; direktori relatif → 400.
+- SIGTERM saat turn streaming → keluar 0 dalam 172 ms; store berisi \`user\`, \`assistant:error\`, \`idle:interrupted\`; peta \`idle ≥ busy\`; tidak ada \`devin acp\` tersisa.
+- \`fs/list\` saat turn streaming → 200 dalam 0 ms.
+- Regresi Fase 2 (keamanan, izin, Stop) dan Fase 3 (status, hapus di Devin, quit lewat stdin, login dengan agent palsu) lolos.
+- App (Drive, terisolasi): plugin menjalankan jembatan; quit normal dan crash → bersih; Add project → chat ("pong from devin.") → restart → session lama + riwayat tampil.
+- Jembatan di-kill saat app jalan → plugin mencatat "the bridge ended, starting it again" dan menjalankan jembatan baru.
+- \`cargo clippy -p acp-bridge --all-targets -- -D warnings\` bersih; guardrails 11/11.

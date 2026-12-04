@@ -49,12 +49,57 @@ impl Caps {
     }
 }
 
-/// The bridge's life (state machine 11): serving until its stdin closes, then closing until its
-/// sessions are closed or [`CLOSE_DEADLINE`] passes.
+/// The bridge's life (state machine 11):
+///
+/// ```text
+/// Serving --Quit(closes: n)--> Closing { deadline, open: n }   (n = 0 → Ended at once)
+/// Closing --Closed (open → 0)--> Ended;  Closing --Tick past deadline--> Ended
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Life {
     Serving,
-    Closing { deadline: Instant },
+    /// Waiting for the agent to close `open` sessions, until `deadline`.
+    Closing { deadline: Instant, open: usize },
+    Ended,
+}
+
+pub enum LifeEvent {
+    /// Stdin closed or a stop signal came: `closes` sessions to close, now.
+    Quit { now: Instant, closes: usize },
+    /// One `session/close` answered (or gave up).
+    Closed,
+    Tick(Instant),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum LifeEffect {
+    None,
+    /// Stop turns, close live sessions in the agent, save the map.
+    Close,
+    /// The loop ends.
+    End,
+}
+
+pub fn step_life(life: &mut Life, event: LifeEvent) -> LifeEffect {
+    let (next, effect) = match (*life, event) {
+        (Life::Serving, LifeEvent::Quit { closes: 0, .. }) => (Life::Ended, LifeEffect::Close),
+        (Life::Serving, LifeEvent::Quit { now, closes }) => (Life::Closing { deadline: now + CLOSE_DEADLINE, open: closes }, LifeEffect::Close),
+        (Life::Closing { open: 1, .. }, LifeEvent::Closed) => (Life::Ended, LifeEffect::End),
+        (Life::Closing { deadline, open }, LifeEvent::Closed) => (Life::Closing { deadline, open: open - 1 }, LifeEffect::None),
+        (Life::Closing { deadline, .. }, LifeEvent::Tick(now)) if now >= deadline => (Life::Ended, LifeEffect::End),
+        (life, _) => (life, LifeEffect::None),
+    };
+    *life = next;
+    effect
+}
+
+/// Who the bridge belongs to: the plugin that keeps its stdin open (it ends when stdin closes),
+/// or nobody (a development run with the password in the environment: stdin may be a terminal
+/// or `/dev/null` and says nothing about a parent).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Parent {
+    Stdin,
+    Detached,
 }
 
 /// Reads stdin to its end on a thread of its own, then asks the loop to quit. The plugin keeps
@@ -73,35 +118,69 @@ pub fn watch_stdin(tx: Sender<Event>) {
         .ok();
 }
 
+/// A stop signal (the host's `Kill` on quit or disable sends SIGTERM,
+/// `crates/opencode-plugin-runtime/src/process/mod.rs`) asks the loop to quit, as a closed stdin
+/// does, so sessions close and the map is saved. Windows ends a child with `TerminateProcess`,
+/// which no handler sees: there only a closed stdin (the plugin closes it first) is graceful.
+#[cfg(unix)]
+pub fn watch_signals(tx: Sender<Event>) {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    let Ok(mut signals) = signal_hook::iterator::Signals::new([SIGTERM, SIGINT, SIGHUP]) else { return };
+    std::thread::Builder::new()
+        .name("acp-signal".into())
+        .spawn(move || {
+            for _ in signals.forever() {
+                if tx.send(Event::Quit).is_err() {
+                    return;
+                }
+            }
+        })
+        .ok();
+}
+
+#[cfg(not(unix))]
+pub fn watch_signals(_tx: Sender<Event>) {}
+
 impl Bridge {
     // ---- Leaving --------------------------------------------------------------------------------
 
-    /// Stdin closed: stop running turns, close live sessions in the agent, save the map.
+    /// Stdin closed or a stop signal: no new work (`route` answers 503), running turns end now
+    /// (cancelled and finished, so their partial replies and idle notices are kept), live sessions
+    /// close in the agent, the map is saved.
     pub fn quit(&mut self) {
-        if self.life != Life::Serving {
+        let now = Instant::now();
+        let live: Vec<String> =
+            if self.agent.ready() { self.sessions.values().filter_map(|s| matches!(s.link, Link::Active { .. }).then(|| s.acp()).flatten()).collect() } else { Vec::new() };
+        if step_life(&mut self.life, LifeEvent::Quit { now, closes: live.len() }) != LifeEffect::Close {
             return;
         }
-        let now = Instant::now();
-        let running: Vec<String> = self.sessions.values().filter(|s| s.turn.stoppable()).map(|s| s.id.clone()).collect();
+        let running: Vec<String> = self.sessions.values().filter(|s| !s.turn.idle()).map(|s| s.id.clone()).collect();
         for sid in running {
-            self.turn_event(&sid, TurnEvent::Cancel { deadline: now });
-        }
-        if self.agent.ready() {
-            let live: Vec<String> = self.sessions.values().filter_map(|s| matches!(s.link, Link::Active { .. }).then(|| s.acp()).flatten()).collect();
-            for acp in live {
-                self.request("session/close", json!({ "sessionId": acp }), Purpose::Close, Some(CLOSE_DEADLINE));
+            if let Some(s) = self.sessions.get_mut(&sid) {
+                crate::session::step_gate(&mut s.gate, crate::session::GateEvent::Stopped { resume: false });
             }
+            self.turn_event(&sid, TurnEvent::Cancel { deadline: now });
+            // The cancel's deadline is now: this tick finishes the turn at once.
+            self.turn_event(&sid, TurnEvent::Tick(now));
+        }
+        for acp in live {
+            self.request("session/close", json!({ "sessionId": acp }), Purpose::Close, Some(CLOSE_DEADLINE));
         }
         self.save_map_now();
-        self.life = Life::Closing { deadline: now + CLOSE_DEADLINE };
     }
 
-    /// Whether the loop can end: closing, and the agent closed its sessions or the time is up.
-    pub fn finished(&self, now: Instant) -> bool {
-        match self.life {
-            Life::Serving => false,
-            Life::Closing { deadline } => now >= deadline || !self.rpc.waiting_for(|p| matches!(p, Purpose::Close)),
-        }
+    /// A `session/close` sent on the way out was answered or gave up.
+    pub fn closed_one(&mut self) {
+        step_life(&mut self.life, LifeEvent::Closed);
+    }
+
+    pub fn life_tick(&mut self, now: Instant) {
+        step_life(&mut self.life, LifeEvent::Tick(now));
+    }
+
+    /// Whether the loop can end.
+    pub fn finished(&self) -> bool {
+        self.life == Life::Ended
     }
 
     /// The last of it: the map on disk, the agent stopped.
@@ -127,7 +206,12 @@ impl Bridge {
             reply.send(Response::error(400, &format!("{} has no sign-in it runs itself", self.title))).ok();
             return;
         }
-        if self.agent.status() != "authenticating" {
+        if self.agent.ready() {
+            // Already signed in (the plugin's status was a few seconds old).
+            reply.send(Response::Empty(204)).ok();
+            return;
+        }
+        if !self.agent.authenticating() {
             let effect = agent::step(&mut self.agent, AgentEvent::AuthStart);
             if matches!(effect, AgentEffect::None) {
                 reply.send(Response::error(409, &self.agent.why(&self.title))).ok();
@@ -150,19 +234,18 @@ impl Bridge {
             Outcome::AgentGone => Err(self.agent.why(&self.title)),
             Outcome::TimedOut => Err("the sign-in timed out".into()),
         };
-        if let Err(message) = &result {
-            eprintln!("acp-bridge: sign-in failed: {message}");
-        }
         let effect = agent::step(&mut self.agent, AgentEvent::Authenticated(result));
         self.agent_effect(effect);
     }
 
     pub fn auth_answer(&self, late: bool) -> Option<Response> {
-        match self.agent.status() {
-            "ready" => Some(Response::Empty(204)),
-            "authenticating" if late => Some(Response::error(504, "The sign-in took too long")),
-            "authenticating" => None,
-            _ => Some(Response::error(409, &self.agent.why(&self.title))),
+        if self.agent.ready() {
+            Some(Response::Empty(204))
+        } else if self.agent.authenticating() {
+            late.then(|| Response::error(504, "The sign-in took too long"))
+        } else {
+            // Why it failed, as the agent said (`AuthReason::Failed`), or why the agent is gone.
+            Some(Response::error(409, &self.agent.why(&self.title)))
         }
     }
 
@@ -188,12 +271,7 @@ impl Bridge {
             reply.send(Response::error(409, &format!("The session is open in another {} window; close it there first", self.title))).ok();
             return;
         }
-        // A running turn is cancelled first: the agent stops, waiting permissions are answered
-        // `cancelled`.
-        if s.turn.stoppable() {
-            self.turn_event(sid, TurnEvent::Cancel { deadline: Instant::now() });
-        }
-        let Some(acp) = self.sessions.get(sid).and_then(crate::session::Session::acp) else {
+        let Some(acp) = s.acp() else {
             // Never made in the agent (still being created): nothing to delete there.
             self.forget(sid);
             reply.send(Response::Empty(204)).ok();
@@ -206,6 +284,21 @@ impl Bridge {
         if !self.agent.ready() {
             reply.send(Response::error(503, &self.agent.why(&self.title))).ok();
             return;
+        }
+        // The delete goes ahead: nothing more runs in the session. Waiting prompts are withdrawn and
+        // a running turn is cancelled (the agent stops, waiting permissions are answered
+        // `cancelled`). R9 also asked for a fresh `isLocked` read and a `session/close` first;
+        // the Fase 3 spike showed Devin deletes a live session as it is, and a lock taken in the
+        // last 30 s is the agent's to refuse (an error answers 502 and the session stays).
+        let withdrawn: Vec<String> = self.sessions.get_mut(sid).map(|s| {
+            crate::session::step_gate(&mut s.gate, crate::session::GateEvent::Stopped { resume: false });
+            s.inbox.drain(..).filter_map(|i| i["id"].as_str().map(str::to_owned)).collect()
+        }).unwrap_or_default();
+        for id in withdrawn {
+            self.emit("session.inbox.cancelled", sid, true, json!({ "sessionID": sid, "inboxID": id }));
+        }
+        if self.sessions.get(sid).is_some_and(|s| s.turn.stoppable()) {
+            self.turn_event(sid, TurnEvent::Cancel { deadline: Instant::now() });
         }
         let rpc = self.request("session/delete", json!({ "sessionId": acp }), Purpose::Delete { sid: sid.to_owned() }, Some(DELETE_DEADLINE));
         self.defer(Wait::Delete { sid: sid.to_owned(), rpc }, reply, DELETE_WAIT);
@@ -242,6 +335,8 @@ impl Bridge {
     /// `session.deleted`. Its agent id stays as a tombstone so a listing can't bring it back.
     fn forget(&mut self, sid: &str) {
         let Some(s) = self.sessions.remove(sid) else { return };
+        // A session waiting its turn to load (or loading) no longer holds up the queue.
+        self.loads.retain(|q| q != sid);
         if let Some(acp) = s.acp() {
             self.by_acp.remove(&acp);
             self.deleted.insert(acp);
@@ -249,5 +344,6 @@ impl Bridge {
         self.disk.remove_transcript(sid);
         self.save_map_now();
         self.emit_as(ids::ascending("evt"), "session.deleted", sid, false, json!({ "sessionID": sid }));
+        self.pump_loads();
     }
 }

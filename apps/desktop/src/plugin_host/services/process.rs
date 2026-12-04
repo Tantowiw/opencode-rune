@@ -44,6 +44,8 @@ fn resolve_program(program: &str) -> Option<opencode_plugin_runtime::process::Re
         // The app's own data root (`RUNE_DIRS_ROOT`, a Drive run's or `--dirs-root`) goes with it, so
         // the bridge keeps its files in this app's data folder, not the login shell's default.
         let mut env = crate::servers::sidecar::login_env();
+        // The process boundary: the one variable read from this process's environment to hand to
+        // the child (`clippy.toml` bans ad-hoc `std::env::var` reads for app settings, not this).
         if let (Some(env), Some(root)) = (env.as_mut(), std::env::var_os("RUNE_DIRS_ROOT").and_then(|r| r.into_string().ok())) {
             env.insert("RUNE_DIRS_ROOT".to_owned(), root);
         }

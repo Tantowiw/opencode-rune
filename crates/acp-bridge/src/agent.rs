@@ -41,12 +41,19 @@ pub enum AgentState {
     Initializing { process: Process },
     /// Initialized: sessions can be made, loaded and prompted.
     Ready { process: Process },
-    /// The agent says it needs a sign-in before it makes sessions.
-    AuthRequired { process: Process },
+    /// The agent says it needs a sign-in before it makes sessions; `reason` says why it stands here.
+    AuthRequired { process: Process, reason: AuthReason },
     /// `authenticate` sent (the agent's own login flow, Devin's opens the browser).
     Authenticating { process: Process },
     /// Gone (or never started), with why.
     Exited { reason: String },
+}
+
+/// Why a sign-in is wanted: the agent asked, or the last sign-in failed (with the agent's words).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthReason {
+    Asked,
+    Failed(String),
 }
 
 pub enum AgentEvent {
@@ -81,13 +88,13 @@ pub fn step(state: &mut AgentState, event: AgentEvent) -> AgentEffect {
         (AgentState::Initializing { process }, AgentEvent::Initialized(Err(e))) => {
             (AgentState::Exited { reason: format!("initialize failed: {}", e.message) }, AgentEffect::Unusable { stop: Some(process) })
         }
-        (AgentState::Ready { process }, AgentEvent::AuthNeeded) => (AgentState::AuthRequired { process }, AgentEffect::Unusable { stop: None }),
-        // Signing in is offered when the agent asked for it, and also when it is Ready (a sign-in
-        // the agent hasn't asked for yet, or a second account): either way the agent runs its flow.
-        (AgentState::AuthRequired { process } | AgentState::Ready { process }, AgentEvent::AuthStart) => (AgentState::Authenticating { process }, AgentEffect::Authenticate),
+        (AgentState::Ready { process }, AgentEvent::AuthNeeded) => (AgentState::AuthRequired { process, reason: AuthReason::Asked }, AgentEffect::Unusable { stop: None }),
+        // Signing in only when the agent wants it: a Ready agent stays Ready (a failed sign-in
+        // there would turn a healthy agent into one that asks for a sign-in).
+        (AgentState::AuthRequired { process, .. }, AgentEvent::AuthStart) => (AgentState::Authenticating { process }, AgentEffect::Authenticate),
         (AgentState::Authenticating { process }, AgentEvent::Authenticated(Ok(()))) => (AgentState::Ready { process }, AgentEffect::Ready),
-        (AgentState::Authenticating { process }, AgentEvent::Authenticated(Err(_))) => (AgentState::AuthRequired { process }, AgentEffect::None),
-        (AgentState::Initializing { process } | AgentState::Ready { process } | AgentState::AuthRequired { process } | AgentState::Authenticating { process }, AgentEvent::Gone { reason }) => {
+        (AgentState::Authenticating { process }, AgentEvent::Authenticated(Err(why))) => (AgentState::AuthRequired { process, reason: AuthReason::Failed(why) }, AgentEffect::None),
+        (AgentState::Initializing { process } | AgentState::Ready { process } | AgentState::AuthRequired { process, .. } | AgentState::Authenticating { process }, AgentEvent::Gone { reason }) => {
             (AgentState::Exited { reason }, AgentEffect::Unusable { stop: Some(process) })
         }
         (AgentState::Spawning, AgentEvent::Gone { reason }) => (AgentState::Exited { reason }, AgentEffect::Unusable { stop: None }),
@@ -107,6 +114,10 @@ impl AgentState {
         matches!(self, AgentState::Spawning | AgentState::Initializing { .. } | AgentState::Authenticating { .. })
     }
 
+    pub fn authenticating(&self) -> bool {
+        matches!(self, AgentState::Authenticating { .. })
+    }
+
     /// Where it stands, for `GET /acp/status` (the plugin's server entry follows it).
     pub fn status(&self) -> &'static str {
         match self {
@@ -121,7 +132,7 @@ impl AgentState {
     /// The running process, in the states that have one.
     pub fn process(&self) -> Option<&Process> {
         match self {
-            AgentState::Initializing { process } | AgentState::Ready { process } | AgentState::AuthRequired { process } | AgentState::Authenticating { process } => Some(process),
+            AgentState::Initializing { process } | AgentState::Ready { process } | AgentState::AuthRequired { process, .. } | AgentState::Authenticating { process } => Some(process),
             AgentState::Spawning | AgentState::Exited { .. } => None,
         }
     }
@@ -131,7 +142,8 @@ impl AgentState {
         match self {
             AgentState::Spawning | AgentState::Initializing { .. } => format!("{title} is starting"),
             AgentState::Ready { .. } => format!("{title} is unavailable"),
-            AgentState::AuthRequired { .. } => format!("{title} needs you to sign in (Sign in on its server)"),
+            AgentState::AuthRequired { reason: AuthReason::Asked, .. } => format!("{title} needs you to sign in (Sign in on its server)"),
+            AgentState::AuthRequired { reason: AuthReason::Failed(why), .. } => format!("Signing in to {title} failed: {why}"),
             AgentState::Authenticating { .. } => format!("{title} is signing in"),
             AgentState::Exited { reason } => format!("{title} stopped ({reason})"),
         }
