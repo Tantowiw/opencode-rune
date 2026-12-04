@@ -1,4 +1,4 @@
-// The ACP plugin's app half: once per process. It runs each agent in `agents.js` (Devin CLI, omp)
+// The ACP plugin's app half: once per process. It runs each agent in `agents.js` (Devin CLI, omp, Pi)
 // behind the app's own ACP bridge (`opencode-desktop --acp-bridge`, `crates/acp-bridge`,
 // `docs/acp-plan.md`) and lists them as the `acp` server source, so each shows as a server the app
 // talks to as it does to OpenCode's. Fork-only: the official app has no ACP.

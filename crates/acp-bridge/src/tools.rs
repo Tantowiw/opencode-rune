@@ -156,7 +156,12 @@ impl Tool {
         }
         // pi streams a command's output as pieces in `_meta.terminal_output.data` (its content only
         // names the terminal): kept whole up to the last [`OUTPUT_LIMIT`] bytes.
-        if let Some(data) = update["_meta"]["terminal_output"]["data"].as_str() {
+        if let Some(content) = update["content"].as_array()
+            && content.iter().any(|c| c["type"] == "terminal")
+        {
+            self.raw["terminal"] = true.into();
+        }
+        if let Some(data) = update["_meta"]["terminal_output"]["data"].as_str().filter(|_| self.raw["terminal"] == true) {
             self.output.push_str(data);
             if self.output.len() > OUTPUT_LIMIT {
                 let mut start = self.output.len() - OUTPUT_LIMIT;

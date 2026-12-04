@@ -31,7 +31,11 @@ pub fn run_if_asked() {
     let own = &args[..split.unwrap_or(args.len())];
     let flag = |flag: &str| own.iter().position(|a| a == flag).and_then(|i| own.get(i + 1)).filter(|v| !v.trim().is_empty() && !v.starts_with("--"));
     // An id goes into a path and the API: lowercase letters, digits and dashes only.
-    let named = flag("--name").filter(|n| n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')).cloned();
+    let named = flag("--name").cloned();
+    if named.as_ref().is_some_and(|n| !n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')) {
+        eprintln!("acp-bridge: --name takes lowercase letters, digits and dashes");
+        std::process::exit(2);
+    }
     let name = named.unwrap_or_else(|| std::path::Path::new(&agent[0]).file_stem().and_then(|s| s.to_str()).unwrap_or("agent").to_ascii_lowercase());
     let one_session = own.iter().any(|a| a == "--one-session");
     let title = match flag("--title") {

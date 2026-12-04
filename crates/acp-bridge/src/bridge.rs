@@ -427,7 +427,7 @@ impl Bridge {
             Wait::Sync { sid } => self.sync_answer(sid, late),
             Wait::DeleteWhenReady { .. } => None,
             Wait::Catalog { view, dir } => {
-                let known = matches!(self.catalog, crate::config::CatalogState::Known(_)) || !(self.agent.ready() || self.agent.pending());
+                let known = matches!(self.catalog, crate::config::CatalogState::Known(_) | crate::config::CatalogState::Unprobed) || !(self.agent.ready() || self.agent.pending());
                 (known || late).then(|| Response::ok(self.catalog_answer(*view, dir.as_deref())))
             }
         }

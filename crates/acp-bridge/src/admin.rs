@@ -360,6 +360,7 @@ impl Bridge {
         self.loads.retain(|q| q != sid);
         if let Some(acp) = s.acp() {
             self.by_acp.remove(&acp);
+            self.preludes.remove(&acp);
             self.deleted.insert(acp);
         }
         self.disk.remove_transcript(sid);

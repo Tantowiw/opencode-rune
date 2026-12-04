@@ -34,23 +34,31 @@ impl Bridge {
                 self.loads.push_back(sid.to_owned());
                 self.pump_loads();
             }
-            LinkEffect::Created { acp } => self.created(sid, acp),
+            LinkEffect::Created { acp } => {
+                self.created(sid, acp);
+                self.pump_opens();
+            }
             LinkEffect::Renew { old } => {
                 self.by_acp.remove(&old);
                 self.send_new_session(sid);
             }
-            LinkEffect::CreateFailed { message } => self.create_failed(sid, &message),
+            LinkEffect::CreateFailed { message } => {
+                self.create_failed(sid, &message);
+                self.pump_opens();
+            }
             LinkEffect::Ready { replay } => {
                 self.ensure_transcript(sid);
                 // Ignored for a session the bridge owns: its own record wins (R3).
                 self.transcript_event(sid, TranscriptEvent::Replayed(replay));
                 self.pump(sid);
                 self.pump_loads();
+                self.pump_opens();
             }
             LinkEffect::LoadFailed { message } => {
                 eprintln!("acp-bridge: loading {sid} failed: {message}");
                 self.pump(sid);
                 self.pump_loads();
+                self.pump_opens();
             }
         }
     }
@@ -58,7 +66,8 @@ impl Bridge {
     // ---- session/new ---------------------------------------------------------------------------
 
     pub fn send_new_session(&mut self, sid: &str) {
-        if self.agent.ready() {
+        // A one-session agent opens one thing at a time (`single`): it goes when its turn comes.
+        if self.agent.ready() && !self.opening_blocked() {
             let rpc = self.rpc.reserve();
             self.link_event(sid, LinkEvent::Send { rpc, since: 0 });
         }
@@ -125,7 +134,7 @@ impl Bridge {
     /// Starts the next queued load when the agent is Ready and no load is in flight.
     pub fn pump_loads(&mut self) {
         let in_flight = self.sessions.values().any(|s| matches!(s.link, Link::Loading { phase: Loading::Requested { .. }, .. }));
-        if !self.agent.ready() || in_flight {
+        if !self.agent.ready() || in_flight || self.opening_blocked() {
             return;
         }
         while let Some(sid) = self.loads.pop_front() {

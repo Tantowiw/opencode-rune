@@ -121,11 +121,13 @@ pub fn known(state: &CatalogState) -> Option<&Catalog> {
     }
 }
 
-/// Where the catalog stands: not known, being probed (request `rpc`), known.
+/// Where the catalog stands: not known, being probed (request `rpc`), probed in vain (a
+/// one-session agent: not probed again, the first `session/new` tells it), known.
 #[derive(Debug)]
 pub enum CatalogState {
     Unknown,
     Probing { rpc: u64 },
+    Unprobed,
     Known(Box<Catalog>),
 }
 
@@ -250,8 +252,10 @@ impl Bridge {
 
     /// The agent is Ready and no catalog is known: a throwaway session tells it.
     pub fn probe_catalog(&mut self) {
-        // A one-session agent's probe would stop the session the user is in (`single`).
-        if matches!(self.catalog, CatalogState::Unknown) && !self.one_session {
+        // A one-session agent probes when its turn to open comes (`single`): after its first list,
+        // never beside a create or a load.
+        if matches!(self.catalog, CatalogState::Unknown) && !self.opening_blocked() {
+            self.one_session_for("");
             let rpc = self.request("session/new", json!({ "cwd": self.cwd, "mcpServers": [] }), Purpose::Probe, Some(std::time::Duration::from_secs(30)));
             self.catalog = CatalogState::Probing { rpc };
         }
@@ -261,7 +265,8 @@ impl Bridge {
         if !matches!(self.catalog, CatalogState::Probing { rpc: sent } if sent == rpc) {
             return;
         }
-        self.catalog = CatalogState::Unknown;
+        // A one-session agent's probe that failed isn't tried again (each try waits its turn to open).
+        self.catalog = if self.one_session { CatalogState::Unprobed } else { CatalogState::Unknown };
         if let Outcome::Answered(Ok(v)) = outcome {
             self.learn_catalog(&v["configOptions"], true);
             // The probe was never a conversation: it goes from the agent's history at once.
@@ -279,6 +284,7 @@ impl Bridge {
                 }
             }
         }
+        self.pump_opens();
     }
 
     /// The agent says what session `sid` runs with (a `session/new` or `session/set_config_option`

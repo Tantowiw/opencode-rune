@@ -136,9 +136,15 @@ impl Bridge {
         }
         let rpc = self.rpc.reserve();
         // A one-session agent's refresh: each folder its sessions are in, as the agent recorded it.
+        // Both as given and canonical (the agent may have recorded either), and every known project.
         let dirs: Vec<String> = if self.one_session {
-            let set: std::collections::BTreeSet<&str> = self.sessions.values().map(|s| s.meta.directory.as_str()).filter(|d| !d.is_empty()).collect();
-            set.into_iter().map(str::to_owned).collect()
+            let given: Vec<String> = self.sessions.values().map(|s| s.meta.directory.clone()).filter(|d| !d.is_empty()).collect();
+            let mut set: std::collections::BTreeSet<String> = self.projects.keys().cloned().collect();
+            for dir in given {
+                set.insert(self.canonical(&dir));
+                set.insert(dir);
+            }
+            set.into_iter().collect()
         } else {
             Vec::new()
         };
@@ -159,7 +165,11 @@ impl Bridge {
                 }
                 self.request_as(rpc, "session/list", params, Purpose::List, Some(Duration::from_secs(30)));
             }
-            ListEffect::Done => self.save_map(),
+            ListEffect::Done => {
+                self.save_map();
+                // A one-session agent opens nothing until its first list is read (`single`).
+                self.pump_opens();
+            }
         }
     }
 

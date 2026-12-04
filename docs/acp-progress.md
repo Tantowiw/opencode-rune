@@ -610,7 +610,7 @@ omp dengan konfigurasi izin selain bawaan (lihat batasan nama part).
 
 ## Fase Pi — agent ACP ketiga lewat `pi-acp` — 4 Des 2026
 
-- **Status:** selesai, menunggu review. Branch `feat/acp-pi` (worktree terpisah) dari `dev` `ef8301abc` (Devin + omp).
+- **Status:** selesai dan direview (Mythos 5.2 High: approve with changes; perbaikan di bagian akhir). Branch `feat/acp-pi` (worktree terpisah) dari `dev` `ef8301abc` (Devin + omp).
   Plan rev 2 (di luar repo) direview Mythos 5.2 High (rev 1: rework; rev 2 memasukkan semua temuan). Keputusan D1–D8 ikut
   rekomendasi: D1 `pi-acp` dari PATH (`npm i -g pi-acp`, tidak terpasang → `absent`, macOS/Linux); D2 kuota pi untuk uji dengan
   model termurah; D3 keterangan netral; D4 startup info disaring; D5 satu session aktif, turn lain diakhiri dengan pesan; D6 tanpa
@@ -622,7 +622,8 @@ omp dengan konfigurasi izin selain bawaan (lihat batasan nama part).
 | Bagian | Isi |
 |---|---|
 | Nama agent (P1) | `--acp-bridge --name <id>` (huruf kecil, angka, `-`; hanya sebelum `--`): id provider/agent di API dan folder data. Plugin mengirim `--name <id> --title <nama>` untuk semua agent (Devin, omp tidak berubah) |
-| Satu session aktif (P11, D5) | `--one-session` → `Config::one_session`; `single.rs`: sebelum `session/new`/`session/load`, turn session lain berakhir `failed` "Pi runs one session at a time: opening another session stopped this one" (prompt-nya ditinggalkan, `Rpc::abandon`), session lain `Active → Unloaded` (prompt berikutnya memuat ulang); probe katalog dilewati (katalog dari `session/new` pertama) |
+| Satu session aktif (P11, D5) | `--one-session` → `Config::one_session`; `single.rs`: sebelum `session/new`/`session/load`, turn yang berjalan di session lain dibatalkan di agent (`session/cancel`), antreannya menunggu pengguna (gate seperti Stop), lalu turn berakhir `failed` "Pi runs one session at a time: opening another session stopped this one" (`interrupted` bila sedang di-Stop; prompt-nya ditinggalkan, `Rpc::abandon`). Link tidak diubah: prompt berikutnya di session itu dihidupkan lagi oleh pi-acp (`restoreSession`) tanpa menghentikan session lain |
+| Pembukaan satu per satu (D7, P13) | `opening_blocked`/`pump_opens`: agent satu-session membuka satu hal sekaligus — daftar pertama (utuh, sebelum session apa pun dibuka), probe katalog, create, load; `CatalogState::Unprobed` bila probe gagal (tidak dicoba lagi) |
 | Tanpa kredensial (P2, D6) | `auth_needed()` tidak memindah agent tanpa metode sign-in yang bisa dijalankan ke `AuthRequired`; `agent_error()` menambah "(sign in to Pi in a terminal, then try again)"; create yang gagal menjawab dengan pesan agent (`create_failed_reply`), bukan hanya "could not create the session" |
 | Thinking tanpa mode (P6) | `/api/agent` memberi agent cadangan (`pi`) bila katalog tanpa mode; `current_mode_update` diabaikan bila katalog tanpa mode (`follows_modes`) |
 | Tool pi (P7) | Nama tool dari judul satu kata (`read`/`edit`/`write`; bukan untuk kind `execute`); perintah dari `title` bila tanpa `rawInput`; output dari `_meta.terminal_output.data` (bertahap, batas 256 KB); snippet dari `edits` tunggal |
@@ -641,8 +642,12 @@ omp dengan konfigurasi izin selain bawaan (lihat batasan nama part).
 - Prompt baca + edit + tulis + bash `exit 3`: `read`, `edit {path, oldString, newString}` (diff utuh), `write {path, content}`,
   `shell {command: "echo ok && sh -c 'exit 3'"}` `completed`, output "ok … Command exited with code 3", `exit: 1` (P7); reasoning
   tampil; startup info tidak masuk balasan.
-- D5: turn A (`sleep 15`) → buat session B (1,7–1,9 s) → A `execution.failed` "Pi runs one session at a time: …" seketika; prompt
-  berikutnya di A memuat ulang A dan dijawab; hapus B → 204.
+- D5: turn A (`sleep 15`) + pesan susulan di A → buat session B (1,1 s) → A `execution.failed` "Pi runs one session at a time: …"
+  seketika, tidak ada eksekusi A lagi selama 6 s (susulan menunggu); prompt berikutnya di A dihidupkan lagi tanpa load dan dijawab
+  (susulan ikut); prompt di B sesudahnya juga dijawab; hapus B → 204.
+- Start pertama: `/api/model` 2,3 s dengan 16 model (probe setelah daftar pertama), bukan 8 s.
+- PATH tanpa pi-acp → status `failed` "could not start pi-acp …" (plugin: `absent`); pi-acp tanpa pi → create 503 "Pi could not
+  create the session: Internal error: Could not start pi: executable not found …".
 - Tanpa kredensial (`HOME` kosong): create 503 "Pi could not create the session: Authentication required: Configure an API key or
   log in with an OAuth provider. (sign in to Pi in a terminal, then try again)"; status tetap `ready`.
 - Proses yatim: rantai `node pi-acp → pi → bash → sleep 40`; keluar lewat stdin (46 ms), `kill -9` jembatan, `kill -9` pi-acp
@@ -662,11 +667,30 @@ over the Agent Client Protocol"); omp tak terpasang di PATH uji → diam; Add pr
 ### Batasan
 
 - Tool bawaan pi tidak meminta izin: tidak ada dock (pi = tanpa persetujuan).
-- Satu session Pi aktif: membuka atau membuat session Pi lain menghentikan turn yang berjalan (dengan pesan); kembali ke session
-  itu memuatnya ulang.
+- Satu session Pi aktif: membuka atau membuat session Pi lain menghentikan turn yang berjalan (dengan pesan) dan menahan antreannya
+  sampai pengguna mengirim pesan berikutnya di sana.
+- Output perintah panjang bisa berulang (pi-acp mengirim ulang seluruh teks bila pi memotongnya).
+- Replay menggabungkan dua pesan user berurutan (tanpa `messageId`).
 - Kode keluar perintah yang gagal selalu 1 (pi-acp); kode asli ada di teks output.
 - Error pi (kuota, token) tampil sebagai balasan biasa yang "berhasil" (pi-acp memetakan error ke `end_turn`).
 - Replay session lama: baris bash tanpa perintah ("bash"), edit tanpa path, tanpa waktu asli.
 - `select` dari ekstensi pi (daftar pilihan) dibatalkan: ekstensi yang membutuhkannya tidak bisa dipakai lewat app.
 - Tanpa MCP; login hanya di terminal (`pi`); prompt berawalan `/` dicegat pi-acp; Windows tidak didukung.
 - Daftar: session yang dibuat di CLI pi pada folder yang belum dikenal app muncul setelah app dibuka ulang.
+
+### Perbaikan setelah review Pi — 4 Des 2026
+
+| Temuan | Perbaikan |
+|---|---|
+| M1 susulan sebelum `new` | Turn lain: `session/cancel`, gate seperti Stop (antrean menunggu), baru `Ended`; link tidak diturunkan (restore pi-acp) |
+| M2 pembukaan bersamaan, daftar pertama | Slot pembukaan (`opening_blocked`, `pump_opens`): daftar pertama → probe → create → load, satu per satu |
+| M3 tunggu katalog 8 s | Probe saat gilirannya (setelah daftar pertama); `Unprobed` bila gagal, katalog dijawab langsung |
+| m1 turn yang di-Stop | `Interrupted`, bukan gagal |
+| m2 restore | Desain D5 memakai restore; kontrak P11 diperbarui |
+| m3 D8 terlalu lebar | Hanya ≥ 2 opsi yang semuanya `allow_once` |
+| m4 baris hantu `confirm` | Call kind `other` tidak dibuat dari request izin |
+| m5 output | `terminal_output` hanya dikumpulkan untuk call ber-`content` terminal; pengulangan dicatat sebagai batasan |
+| m6 folder penyegaran | Ditambah bentuk kanonik dan semua proyek yang dikenal |
+| m7 `preludes` | Dibuang saat session dilupakan |
+| m8 gerbang/uji | PATH tanpa pi-acp, pi-acp tanpa pi, proses yatim: diuji (di atas) |
+| Nit | `--name` tidak valid → keluar 2 dengan pesan; komentar `app.js` |
