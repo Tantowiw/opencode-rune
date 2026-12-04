@@ -1,6 +1,6 @@
 # Kontrak jembatan ACP → API OpenCode (hasil Fase 0)
 
-Status: **Fase 0 selesai, menunggu review** · Branch: `feat/acp-client` · Acuan Fase 1–3 bersama `docs/acp-plan.md` (rev 2).
+Status: **Fase 0 direview (LANJUT DENGAN PERUBAHAN), keputusan R1–R8 dan koreksi review sudah dimasukkan** · Branch: `feat/acp-client` · Acuan Fase 1–3 bersama `docs/acp-plan.md` (rev 2).
 Bila dokumen ini bertentangan dengan plan, dokumen ini yang berlaku (bagian 1 merangkum koreksinya).
 
 Semua payload di bawah adalah rekaman nyata yang disamarkan: direktori proyek uji → `<proj>`, folder sementara → `<tmp>`,
@@ -29,7 +29,7 @@ Teks panjang dipotong (`…`).
 
 | # | Plan bilang | Rekaman menunjukkan | Dampak |
 |---|---|---|---|
-| K1 | `session.prompted` saat prompt diterima (§4.3) | Server 2.3.2 **tidak** mengirim `session.prompted`. Urutannya `session.inbox.enqueued` → `session.execution.started` → `session.inbox.delivered`; pesan user masuk ke transkrip lewat `GET …/message` yang dipicu `session.step.started` | Jembatan meniru urutan inbox; pesan user wajib ada di halaman pesan. `session.prompted` boleh dikirim tambahan (app masih menanganinya, `crates/opencode-kit/src/model/transcript.rs:183`), tapi tidak wajib |
+| K1 | `session.prompted` saat prompt diterima (§4.3) | Server 2.3.2 **tidak** mengirim `session.prompted`. Pesan user masuk ke transkrip lewat **`session.inbox.delivered`**, yang mengambil item yang sebelumnya diterima lewat `session.inbox.enqueued` (`features/inbox/src/queue/mod.rs:529-538`); item tanpa `delivery` dibuang (`crates/opencode-kit/src/model/inbox.rs:62`) | Wajib: `enqueued` dengan `item:{type:"user", payload, delivery}` (`delivery` **selalu** ada) → `execution.started` → `delivered` → `step.started` (disintesis jembatan). Balasan prompt `{data: InboxItem}` dengan `data.id` = id klien. Pesan user juga ada di halaman pesan. *(dikoreksi review)* |
 | K2 | `server.heartbeat` tiap ≤15 s (§4.1) | Server mengirim **komentar SSE** `: heartbeat` segera setelah `server.connected` lalu tiap 15 s. `server.connected` tanpa `created`. App menerima keduanya (`crates/opencode-kit/src/client/sse.rs:93-100`) | Jembatan kirim `: heartbeat\n\n` |
 | K3 | `id` event "unik monoton" | `id` adalah **string** `evt_…` (app membaca `v["id"].as_str()`, `sse.rs:102`) | Pakai `evt_` + format id menaik (bagian 7) |
 | K4 | Nama tool `bash`, input `filePath` (§4.4) | API v2 memakai nama **`shell`** (input `command`, `timeout`) dan kunci **`path`** untuk read/write/edit. App menerima `bash`/`filePath` juga (`parse.rs:44-50`, `session-view/src/activity/rules.rs:43-52`) | Pakai nama/kunci v2 |
@@ -43,7 +43,7 @@ Teks panjang dipotong (`…`).
 | K12 | Tolak izin → turn berhenti | OpenCode: tolak → turn **interrupted**. Devin: tolak → tool `failed` ("Tool execution was rejected…"), turn **lanjut** sampai `end_turn` | Ikuti Devin (perilaku agent apa adanya) |
 | K13 | ID session lama = `sessionId` ACP apa adanya (§4.2) | `sessionId` Devin berupa slug dua kata (`<kata-sifat>-<kata-benda>`), tanpa `/`, **tanpa awalan `ses_`**. Beberapa fitur app mengandalkan `ses_` (pencarian Home `features/workspace-tools/src/home_search.rs:360-365`, indeks switcher `features/switcher/src/session_index.rs:17-27`, mention `features/mentions/src/lib.rs:550-555`, kunci tab `apps/desktop/src/shell/tabs/mod.rs:161`) | **Semua** session ACP (termasuk dari `session/list`) diberi ID `ses_…` sintetis di peta ID persisten. Lihat keputusan R1 |
 | K14 | `session/load` dulu lalu baca store | Replay `session/load` Devin **kehilangan diff dan input edit/tulis** (diff `newText:""`, `rawInput` hanya `file_path`), dan `plan` muncul sebagai `tool_call` `todo_write`, bukan update `plan` | Jembatan **menyimpan transkripnya sendiri di disk** untuk session yang ia jalankan; replay hanya untuk session yang belum pernah dilihat jembatan. Lihat keputusan R3 |
-| K15 | Boot cukup membaca session yang dibuka | Saat boot app **mem-prefetch** `GET /api/session/:id/message?limit=12&order=desc` untuk ±5 session terbaru | Session yang belum dimuat: jangan picu `session/load` beruntun tanpa batas (bagian 8.6) |
+| K15 | Boot cukup membaca session yang dibuka | Saat boot app **mem-prefetch** `GET /api/session/:id/message?limit=12&order=desc` untuk **6** session terbaru (WARM), tanpa header `X-OpenCode-Capabilities` | Prefetch atas session yang belum dimuat dibalas **503 tanpa efek samping** (tidak memicu `session/load`), bagian 9.6 *(dikoreksi review)* |
 | K16 | `…/view`, `…/agent`, `…/model`, `/api/session/:id/message/:id`, `/api/fs/list` dipanggil | Tidak terlihat di rekaman (`--server` lokal memakai dialog folder native; agent/model tidak diganti) | Tetap diimplementasikan murah sesuai plan (bentuk di bagian 3), diverifikasi di Fase 1 |
 | K17 | — | Beberapa respons berbentuk **array polos** (`/api/project`, `/api/config`, `/api/worktree`), lainnya `{data}` atau `{location, data}` | Ikuti bentuk per endpoint di bagian 3 persis |
 
@@ -66,8 +66,13 @@ Teks panjang dipotong (`…`).
 - **Amplop:** `{id, created, type, location?, data, durable?, metadata?}`. App hanya membaca `id`, `type`, `created`, `location`, `data`
   (`sse.rs:94-121`); `durable`/`metadata` boleh dihilangkan. `location` dikirim untuk event yang menyangkut direktori
   (hampir semua `session.*`); `session.execution.*` dan `session.usage.updated` tidak membawanya.
-- **Heartbeat:** `: heartbeat` segera setelah `server.connected`, lalu tiap 15 s (terukur 15 001–15 036 ms).
+- **Heartbeat:** komentar `: heartbeat` segera setelah `server.connected`, lalu tiap 15 s (terukur 15 001–15 036 ms).
 - **Reconnect:** tidak ada replay; app menyinkronkan ulang lewat GET.
+- **Keep-alive HTTP:** koneksi idle ditahan ≥ 5 s (jembatan: 30 s), atau respons membawa `Connection: close`.
+- **Kesiapan:** `/api/info` dijawab segera setelah bind (tidak menunggu agent). Operasi session (`POST /api/session`,
+  `POST …/prompt`, `GET /api/session`) menunggu agent Ready (`initialize` ±2,1 s); batas create/prompt 15 s.
+- **Keamanan jembatan:** bind `127.0.0.1` port 0, cetak `{"port":N}` ke stdout; password lewat env atau stdin (bukan argv);
+  Basic auth di **semua** rute termasuk `/api/info`; `Host` selain `127.0.0.1:<port>`/`localhost:<port>` ditolak; tanpa header CORS.
 
 ## 3. Endpoint
 
@@ -102,9 +107,12 @@ Gerbang boot: `/api/project` (`apps/desktop/src/workspace/lifecycle/launch/boot.
 | W | `GET /api/location` | `{L}` opsional | `{directory, project:{id, directory, canonical}}` |
 | W | `GET /api/session` | `parentID=null&archived=false&order=desc&limit=500`; `parentID=<sid>&order=desc&limit=200` (anak → `data:[]`); `cursor=` | `{data:[SessionInfo], cursor:{previous?, next?}}` |
 | W | `POST /api/session` | — | body `{id:"ses_…", location:{directory}, agent, model:{id,providerID}}` → `{data: SessionInfo}` |
-| W | `GET /api/session/:id` | — | `{data: SessionInfo}` |
+| W | `GET /api/session/:id` | — | `{data: SessionInfo}` dari **rekaman yang sama** dengan list (menimpa entri list); 404 bila tidak dikenal |
+| W | `GET /api/session/:id/message/:msg` | — | `{data: Message}` atau 404 (`features/inbox/src/send_failed/receipt.rs:15-25`) |
+| M | `POST /api/session/:id/view` | — | body `{idle}` → simpan `time.viewed = idle` → 204 |
+| M | `POST /api/session/:id/background` | — | 204 |
 | W | `GET /api/session/active` | — | `{data:{"<sid>":{type:"running"}}}`; kosong `{data:{}}` |
-| W | `GET /api/session/:id/message` | `limit=12&order=desc`, lalu `limit=68&cursor=<opaque>` | `{data:[Message…] (terbaru dulu), cursor:{previous, next}}`; halaman terakhir boleh tanpa `next` (app berhenti bila `data.len() < limit`) |
+| W | `GET /api/session/:id/message` | `limit=12&order=desc`, lalu `limit=68&cursor=<opaque>` | `{data:[Message…] (terbaru dulu), cursor:{previous, next}}`; halaman terakhir boleh tanpa `next` (app berhenti bila `data.len() < limit`); `cursor=` yang tidak dikenal/habis → halaman kosong. **Session belum dimuat:** lihat 9.6 (503 / tahan ≤ 25 s) |
 | W | `POST /api/session/:id/prompt` | — | body `{text, id:"msg_…", metadata?:{agent,model}, delivery?:"steer"/"queue", files?}` → **segera** `{data: InboxItem}` (bagian 4.3) |
 | W | `POST /api/session/:id/interrupt` | `resume=true` | body `{}` → `{interrupted:true}` |
 | W | `GET /api/session/:id/permission` | — | `{data:[PermissionRequest]}` (bagian 4.4) |
@@ -123,7 +131,7 @@ Gerbang boot: `/api/project` (`apps/desktop/src/workspace/lifecycle/launch/boot.
 | M | `GET /api/shell` | `{L}` | `{location, data:[]}` |
 | M | `GET /api/mcp` | — | `{location, data:[]}` |
 | M | `GET /api/fs/find` | `{L}&query&type=file&limit=200` | `{location, data:[{path (relatif), type:"file"}]}` (dipakai saat membuka session: mencari file yang disebut) |
-| M | `GET /api/fs/list` | `{L}&path=<abs>` atau `path=<abs>` | `{location:{directory}, data:[{path, type:"directory"\|"file"}]}`; `path` relatif ke `location.directory`, direktori diakhiri `/` (pemilih folder plugin, `features/projects/src/remote_picker/mod.rs:366-388`) |
+| Fase 3 | `GET /api/fs/list` | `{L}&path=<abs>` atau `path=<abs>` | `{location:{directory}, data:[{path, type:"directory"\|"file"}]}`; `path` relatif ke `location.directory`, direktori diakhiri `/` (pemilih folder plugin, `features/projects/src/remote_picker/mod.rs:366-388`) |
 | M | `GET /api/experimental/automation` | — | `{data:[]}` |
 | M | `GET /api/experimental/job` | `sessionID&status=running&descendants=true` | `{data:[]}` |
 | M | `GET /api/experimental/usage/limits` | `{L}` | `{location, data:null}` |
@@ -134,7 +142,7 @@ Gerbang boot: `/api/project` (`apps/desktop/src/workspace/lifecycle/launch/boot.
 | S | `GET /api/experimental/flag` | `{L}` | 404 (server asli juga 404) |
 | S | `POST /api/rpc/experimental.browser/state`, `/attach` | `{L}` | 400/404 (server asli membalas 400 untuk `state` tanpa session) |
 | S | `GET /api/experimental/client-mcp` | `{L}&name=rune` | 404 (WebSocket; tanpa hub MCP klien) |
-| — | `…/view`, `…/agent`, `…/model`, `…/message/:id`, `PATCH/DELETE /api/session/:id`, `DELETE/PATCH …/inbox/:id` | — | Tidak terlihat; implementasi sesuai plan §5 (2xx/bentuk `{data}`) |
+| — | `…/agent`, `…/model`, `PATCH/DELETE /api/session/:id`, `DELETE/PATCH …/inbox/:id` | — | Tidak terlihat; implementasi sesuai plan §5 (2xx/bentuk `{data}`) |
 
 `SessionInfo` (dari `GET /api/session`, yang dibaca app: `crates/opencode-kit/src/model/parse.rs:17-38`):
 ```json
@@ -430,9 +438,9 @@ Nama alat dipilih dari `_meta["cognition.ai/inferenceToolName"]`, fallback `kind
 | Devin | Nama OpenCode | Input | Hasil |
 |---|---|---|---|
 | `read` / kind `read` | `read` | `{path: relatif ke cwd dari rawInput.file_path / locations[0]}` | `content` teks terakhir |
-| `edit` / kind `edit` + `oldText` ada | `edit` | `{path, oldString: rawInput.old_string, newString: rawInput.new_string}` (fallback: oldText/newText penuh) | `metadata.files:[{file, patch: unified diff(oldText→newText), status:"modified", additions: linesAdded, deletions: linesRemoved}]` |
-| `write` / kind `edit` tanpa `oldText` | `write` | `{path, content: rawInput.content ?? newText}` | `metadata.files:[{…, status:"added"}]` |
-| kind `edit` dengan >1 diff | `patch` | `{}` | `metadata.files[]` satu per diff |
+| `edit` / kind `edit` + `oldText` ada | `edit` | `{path, oldString: oldText penuh, newString: newText penuh}` bila keduanya ≤ 256 KB, selain itu potongan `rawInput.old_string`/`new_string` | **tanpa** `metadata.files` (app menghitung diff dari input, `files.rs:143-148`) |
+| `write` / kind `edit` tanpa `oldText` | `write` | `{path, content: rawInput.content ?? newText}` | — |
+| kind `edit` dengan >1 diff | beberapa part `edit` (satu per diff) | seperti baris `edit` | — |
 | `exec` / kind `execute` | `shell` | `{command: rawInput.command, description: title}` | `content` = teks keluaran terakhir; `metadata:{status:"exited", exit: terminal_exit.exit_code}` (dibaca `crates/session-view/src/tools/mod.rs:191,281`) |
 | `search`/`grep`, `fetch` | `grep` (`pattern`), `webfetch` (`url`) | dari `rawInput` | — |
 | `todo_write` (replay) | `todowrite` | `{todos:[…]}` bila ada, else abaikan | — |
@@ -442,7 +450,7 @@ Urutan event: `tool_call` → `session.tool.input.started {id, name}` → `sessi
 `session.tool.called {id, input}`; `in_progress` dengan konten → `session.tool.progress` (metadata penuh);
 `completed` → kirim ulang `session.tool.called` bila input berubah → `session.tool.success {content, metadata}`;
 `failed` → `session.tool.failed {error:{type: rejected? "aborted" : "error", message: teks konten}}`.
-Patch: generator unified diff kecil di jembatan (format `--- a/<file>\n+++ b/<file>\n@@ …` sudah cukup; app mem-parse hunk).
+Tidak ada generator unified diff di jembatan *(keputusan review)*.
 
 ### 9.4 Plan
 
@@ -459,16 +467,26 @@ satu tool baru tiap update `plan` (yang dibaca app hanya yang Completed, `featur
 
 ### 9.6 Session dan ID
 
-- Peta persisten di disk: `ses_… ↔ sessionId ACP` (dua arah) + metadata (cwd, title, created, updated).
-- Session baru dari app: `ses_` dari klien. Session dari `session/list`: `ses_` sintetis **deterministik** dari
-  `_meta.createdAt` (format descending) + hash `sessionId`, disimpan di peta.
-- `GET /api/session` → `session/list` tanpa `cwd`, ikuti `nextCursor` (50/halaman), gabung dengan session yang dibuat jembatan;
-  `updatedAt` ISO → ms; `projectID` = id proyek dari cwd; `location.directory` = `cwd`.
-- `GET …/message`: dari store jembatan bila ada; bila belum: `session/load` (replay hanya ke store, tidak disiarkan),
-  serialisasi satu load sekaligus, hasil di-cache di disk. Prefetch boot (K15) bisa memicu beberapa load → antre, dan halaman
-  yang belum siap dibalas `{data:[]}` + `session.updated`-tidak-ada → app membaca ulang saat dibuka (diverifikasi Fase 3).
-- `/api/project`: satu proyek per cwd unik dari peta + session list (`id` = hash stabil dari path, `canonical` = path).
-- `/api/location?location[directory]=d` → `{directory:d, project:{id, directory:d, canonical:d}}`; tanpa query: direktori kerja jembatan.
+- **Store di disk (R3):** path dihitung di cabang `--acp-bridge` dari `apps/desktop/src/workspace/system/dirs.rs` `data()` +
+  `acp-bridge/devin/` lalu dioper ke crate (crate tidak memanggil ke atas). Folder 0700, file 0600. JSONL per session +
+  peta ID atomik (tmp + rename). Untuk session milik jembatan, store **menang** atas replay `session/load`.
+- **ID (R1):** peta persisten `ses_… ↔ sessionId ACP`. Session baru dari app: `ses_` dari klien. Session dari `session/list`:
+  `ses_` sintetis dengan format persis `crates/opencode-kit/src/client/ids.rs` (algoritma di-port ke `acp-bridge`,
+  opencode-kit tidak diubah), **deterministik**: waktu dari `_meta.createdAt`, counter + sufiks dari hash `sessionId`.
+- **Daftar (R8):** `session/list` **tanpa `cwd`**, ikuti `nextCursor` (50/halaman), hanya `hasUserMessages:true`, maks 500
+  (`SESSION_INDEX_LIMIT`), digabung dengan session buatan jembatan; `updatedAt` ISO → ms. Session `isLocked` tampil tetapi
+  prompt ditolak dengan error jelas; `session/close` saat keluar/hapus. Uji kunci di Fase 3.
+- **Mesin load per session (B1):** `Unloaded → Loading → Active` (session buatan jembatan langsung `Active`).
+  - `GET …/message` pada `Active` atau session yang ada di store: dari store (`[]` seketika untuk session baru).
+  - `Unloaded` + tidak ada di store + **tanpa** header `X-OpenCode-Capabilities` (prefetch/hover) → **503**, tanpa efek samping
+    (tidak memicu `session/load`). **Jangan pernah** `{data:[]}` untuk session yang belum dimuat.
+  - Dengan header → mulai/ikut load, tahan balasan sampai load selesai, maks ±25 s, lalu 503. Load diserialkan (satu sekaligus).
+  - `POST …/prompt` pada `Unloaded`: balas InboxItem segera → `session/load` (replay dibuang bila store ada) → `session/prompt`;
+    load gagal → `session.step.failed` + `session.execution.failed`.
+  - Replay hanya ke store (tidak disiarkan); `time.created` dari `_meta["cognition.ai/timestamp"]`, fallback sintetis monoton.
+- **Proyek (B2):** `canonical = fs::canonicalize(dir)`; `project.id = hash(canonical)`; `projectID` session dihitung dari canonical.
+  `/api/location?location[directory]=d` → `{directory: d persis seperti diminta, project:{id, directory: realpath, canonical: realpath}}`;
+  tanpa query: direktori kerja jembatan. `/api/project`: satu entri per canonical unik dari peta, session list dan lokasi yang diminta.
 
 ## 10. Spike alias exe dan titik masuk
 
@@ -488,20 +506,26 @@ satu tool baru tiap update `plan` (yang dibaca app hanya yang Completed, `featur
   klien WebSocket tanpa header `Origin`, `simulation.handshake` lalu `ui.snapshot`/`ui.focus`/`ui.type`/`ui.enter`/`ui.captureImage`.
   Untuk server plugin (Fase 3) skenario yang sama dijalankan tanpa `--server`.
 
-## 11. Keputusan untuk reviewer
+## 11. Keputusan review Fase 0
 
-- **R1 — ID session lama:** beri `ses_` sintetis ke semua session ACP (rekomendasi, K13) atau pakai slug Devin apa adanya
-  (lebih sederhana, tapi pencarian Home/switcher/mention tidak mengenalinya)?
-- **R2 — Langkah per turn:** satu pesan asisten per turn (plan) atau pecah langkah baru tiap `agent_thought_chunk` yang datang
-  setelah tool selesai (lebih mirip OpenCode, judul aktivitas per langkah)? Rekomendasi: satu per turn di Fase 1–2.
-- **R3 — Penyimpanan transkrip:** jembatan menyimpan transkrip lengkapnya sendiri di disk (rekomendasi, K14; perlu folder data
-  jembatan, mis. `<data app>/acp-bridge/`), atau terima diff hilang untuk session yang dibuka ulang?
-- **R4 — Rewind (Stop sebelum output):** app memanggil `revert/stage`+`revert/commit`. Jembatan cukup menyembunyikan pesan dari
-  store (riwayat Devin tetap memuat prompt itu) atau balas 404 supaya app tidak me-rewind? Rekomendasi: sembunyikan dari store
-  + komentar bahwa riwayat agent tidak ikut mundur.
-- **R5 — Steer:** ACP tidak bisa menyisipkan pesan di tengah turn; jembatan memperlakukan steer sebagai queue (terkirim setelah
-  `end_turn`). Devin mengiklankan `_meta["cognition.ai/midTurnPrompts"]` (ekstensi privat) — tidak dipakai di MVP. Setuju?
-- **R6 — Mode Devin:** biarkan `accept-edits` (edit tanpa izin, K11) atau set mode `ask`/lainnya lewat `session/set_mode` agar
-  edit juga lewat dock? Rekomendasi: biarkan bawaan; mode bisa jadi pilihan di Fase 4.
-- **R7 — Stub 404 vs bentuk kosong:** untuk `client-mcp` (WebSocket), `experimental/flag`, `rpc/experimental.browser/*` dipakai 404;
-  sisanya bentuk kosong. Dipastikan saat app terhubung ke jembatan di Fase 1.
+- **R1 — ID session:** semua session ACP memakai `ses_` sintetis (bagian 9.6), format persis `ids.rs`, deterministik.
+- **R2 — Langkah:** satu pesan asisten per turn.
+- **R3 — Store:** di disk, path dari `dirs::data()` + `acp-bridge/devin/` dioper dari app; 0700/0600; JSONL per session + peta
+  ID atomik; store menang atas replay untuk session milik jembatan.
+- **R4 — Rewind:** `revert/commit` menyembunyikan pesan dari store; riwayat Devin tidak ikut mundur (dikomentari di kode).
+- **R5 — Steer:** = queue, dikirim setelah `end_turn`.
+- **R6 — Mode Devin:** `accept-edits` dibiarkan.
+- **R7 — Stub 404 vs kosong:** ditentukan dari pengukuran Fase 1 (laju retry `client-mcp` terhadap 404, jeda create→prompt
+  terhadap `browser/*`); bila 404 memicu retry rapat atau jeda, balas bentuk sukses kosong.
+- **R8 — Daftar session:** `session/list` tanpa `cwd`, hanya `hasUserMessages:true`, maks 500; `isLocked` tampil, prompt ditolak
+  dengan error jelas; `session/close` saat keluar/hapus; kunci diuji di Fase 3.
+
+## 12. Catatan tambahan dari review
+
+- `--dirs-root=` hanya dihormati build debug (`apps/desktop/src/lib.rs:343-349`); untuk verifikasi pakai env `RUNE_DIRS_ROOT`.
+- Pesan `idle` masuk ke transkrip hanya lewat halaman pesan dan lewat `apply_idle`, yang membuat notice dengan id
+  `eventID` dengan `evt_` diganti `msg_` (`crates/opencode-kit/src/model/notice.rs:286-293`; event eksekusi diberi
+  `executionEventID`, `crates/opencode-kit/src/client/sse.rs:102-108`). Jembatan memakai sufiks yang sama untuk id pesan
+  `idle` di store dan id event `session.execution.*` yang menutup eksekusi itu, supaya tidak muncul ganda.
+- **Fase 2 (catat saja):** Stop + antrean — setelah cancel, steer yang menunggu dikirim sebagai eksekusi baru, queue tetap di
+  inbox; cancel di tengah eksekusi panjang belum diuji.
