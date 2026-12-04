@@ -35,10 +35,10 @@ pub fn run_if_asked() {
             Some(line.trim().to_owned()).filter(|p| !p.is_empty())
         })
         .flatten();
-    // The process boundary: the one place the bridge's secret is read from the environment.
-    #[allow(clippy::disallowed_methods)]
     // A password on stdin means a parent holds stdin (the plugin): the bridge ends when it closes.
     let parent = if from_stdin.is_some() { acp_bridge::Parent::Stdin } else { acp_bridge::Parent::Detached };
+    // The process boundary: the one place the bridge's secret is read from the environment.
+    #[allow(clippy::disallowed_methods)]
     let password = from_stdin.or_else(|| std::env::var("OPENCODE_ACP_PASSWORD").ok().filter(|p| !p.is_empty()));
     let Some(password) = password else {
         eprintln!("acp-bridge: no password (write it as the first line of stdin, or set OPENCODE_ACP_PASSWORD)");
