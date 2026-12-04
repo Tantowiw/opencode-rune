@@ -1,0 +1,10 @@
+{
+  "source.title": "ຕົວແທນ (ACP)",
+  "label": "ACP",
+  "error.exited": "ຂົວ ACP ປິດແລ້ວ (ລະຫັດ {{code}}){{output}}",
+  "error.noPort": "ຂົວ ACP ບໍ່ເລີ່ມພາຍໃນ {{timeout}} ວິນາທີ",
+  "error.healthTimeout": "ຂົວ ACP ບໍ່ຕອບພາຍໃນ {{timeout}} ວິນາທີ",
+  "error.settleTimeout": "{{name}} ບໍ່ເລີ່ມພາຍໃນ {{timeout}} ວິນາທີ",
+  "agent.devin": "Devin",
+  "row.detail": "Devin CLI ຜ່ານ Agent Client Protocol"
+}

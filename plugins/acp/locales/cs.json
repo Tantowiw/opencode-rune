@@ -1,0 +1,10 @@
+{
+  "source.title": "Agenti (ACP)",
+  "label": "ACP",
+  "error.exited": "Most ACP skončil (kód {{code}}){{output}}",
+  "error.noPort": "Most ACP se nespustil do {{timeout}} s",
+  "error.healthTimeout": "Most ACP neodpověděl do {{timeout}} s",
+  "error.settleTimeout": "{{name}} se nespustil do {{timeout}} s",
+  "agent.devin": "Devin",
+  "row.detail": "Devin CLI přes Agent Client Protocol"
+}

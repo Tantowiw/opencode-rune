@@ -1,0 +1,10 @@
+{
+  "source.title": "އޭޖެންޓުން (ACP)",
+  "label": "ACP",
+  "error.exited": "ACP ބްރިޖް ނިމުނީ (ކޯޑް {{code}}){{output}}",
+  "error.noPort": "ACP ބްރިޖް {{timeout}} ސިކުންތުގެ ތެރޭގައި ފެށިފައެއް ނުވޭ",
+  "error.healthTimeout": "ACP ބްރިޖް {{timeout}} ސިކުންތުގެ ތެރޭގައި ޖަވާބެއް ނުދޭ",
+  "error.settleTimeout": "{{name}} {{timeout}} ސިކުންތުގެ ތެރޭގައި ފެށިފައެއް ނުވޭ",
+  "agent.devin": "Devin",
+  "row.detail": "Agent Client Protocol މެދުވެރިކޮށް Devin CLI"
+}

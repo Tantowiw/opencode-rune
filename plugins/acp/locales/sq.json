@@ -1,0 +1,10 @@
+{
+  "source.title": "Agjentët (ACP)",
+  "label": "ACP",
+  "error.exited": "Ura ACP u ndal (kodi {{code}}){{output}}",
+  "error.noPort": "Ura ACP nuk nisi brenda {{timeout}} s",
+  "error.healthTimeout": "Ura ACP nuk u përgjigj brenda {{timeout}} s",
+  "error.settleTimeout": "{{name}} nuk nisi brenda {{timeout}} s",
+  "agent.devin": "Devin",
+  "row.detail": "Devin CLI përmes Agent Client Protocol"
+}

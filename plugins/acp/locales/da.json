@@ -1,0 +1,10 @@
+{
+  "source.title": "Agenter (ACP)",
+  "label": "ACP",
+  "error.exited": "ACP-broen stoppede (kode {{code}}){{output}}",
+  "error.noPort": "ACP-broen startede ikke inden for {{timeout}} s",
+  "error.healthTimeout": "ACP-broen svarede ikke inden for {{timeout}} s",
+  "error.settleTimeout": "{{name}} startede ikke inden for {{timeout}} s",
+  "agent.devin": "Devin",
+  "row.detail": "Devin CLI via Agent Client Protocol"
+}

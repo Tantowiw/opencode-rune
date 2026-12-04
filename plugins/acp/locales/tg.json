@@ -1,0 +1,10 @@
+{
+  "source.title": "Агентҳо (ACP)",
+  "label": "ACP",
+  "error.exited": "Пули ACP қатъ шуд (рамз {{code}}){{output}}",
+  "error.noPort": "Пули ACP дар {{timeout}} с оғоз нашуд",
+  "error.healthTimeout": "Пули ACP дар {{timeout}} с ҷавоб надод",
+  "error.settleTimeout": "{{name}} дар {{timeout}} с оғоз нашуд",
+  "agent.devin": "Devin",
+  "row.detail": "Devin CLI тавассути Agent Client Protocol"
+}

@@ -1,0 +1,510 @@
+# Progres integrasi ACP (Devin)
+
+Laporan per fase untuk `docs/acp-plan.md`. Kontrak hasil Fase 0: `docs/acp-contract.md`.
+
+## Fase 0 — 4 Des 2026
+
+- **Status:** selesai (dengan dua celah rekaman yang dicatat di bawah).
+- **Yang dikerjakan (commit):**
+  - `0e0d185c` docs(acp): Fase 0 contract from recorded OpenCode 2.3.2 and Devin ACP traffic
+    (juga memasukkan `docs/acp-plan.md` dan `docs/acp-agent-prompt.md` yang sebelumnya belum di-track)
+  - commit laporan ini (docs(acp): Fase 0 progress report)
+- **File baru / diubah:** `docs/acp-contract.md` (baru), `docs/acp-progress.md` (baru), `docs/acp-plan.md` dan
+  `docs/acp-agent-prompt.md` (baru di-track, isi tidak diubah). Tidak ada kode produk yang diubah.
+  Skrip spike (proxy pencatat, klien Drive, skrip ACP, analisis) ada di `$TMPDIR/acp-work/`, tidak di-commit.
+
+### Verifikasi
+
+- `scripts/guardrails.sh` → `guardrails: ok (11/11 passed in 62.9s)`. `scripts/clippy.sh` tidak dijalankan (fase ini tidak menyentuh Rust).
+- **Rekaman app ↔ OpenCode:** `opencode serve` 2.3.2 di belakang proxy pencatat Bun; app (`target/dev-fast/opencode-desktop`)
+  dijalankan dalam mode Drive (`OPENCODE_DRIVE`) dengan `--server <proxy>` dan dikendalikan skrip lewat WebSocket
+  (`ui.snapshot`/`ui.focus`/`ui.type`/`ui.enter`/`ui.captureImage`). 207 request dan 2 stream SSE terekam. Skenario dan hasilnya:
+
+  | Skenario | Hasil |
+  |---|---|
+  | Boot + buka proyek (Drive menambah proyek `--directory` lewat `projects::home::add`) | OK, urutan boot terekam |
+  | Session baru + prompt baca/edit/tulis | OK: 1 read, 1 edit, 1 write; 2 izin edit di dock (keduanya *Allow once*); file berubah |
+  | Prompt shell dengan izin → *Deny* | OK: tool gagal, turn "Interrupted" |
+  | Susulan saat sibuk | OK: dikirim `delivery:"steer"`, tampil "Pending", terkirim setelah langkah berjalan, dijawab ("Four") |
+  | Stop sebelum ada output | OK: `interrupt` + `wait` + `revert/stage` + `revert/commit`, prompt kembali ke composer |
+  | Stop di tengah stream | OK: teks terpotong, label "Interrupted" |
+  | Home → buka session dari daftar | OK |
+  | Restart app → buka session lama | OK, urutan baca halaman (`limit=12` lalu `limit=68&cursor=`) terekam |
+  | Izin tertunda + antrean `queue` (via `curl` ke proxy) | OK: bentuk `GET …/permission` dan `GET …/inbox` terekam |
+  | `/api/fs/list` (via `curl`) | OK: bentuk terekam |
+
+- **Rekaman Devin (`devin acp` 3000.16.11):** initialize, session/new, prompt baca + edit (2) + tulis, izin shell *allow_once*,
+  izin *reject_once*, update `plan`, `session/cancel` di tengah stream, cancel saat izin tertunda, `session/list` (dengan dan tanpa
+  `cwd`), `session/load` × 4 (412–508 ms). Semua turn berakhir dengan `stopReason` yang diharapkan.
+- **Proses tersisa:** setelah semua uji `pgrep -fl "devin acp"` kosong; proxy, `opencode serve` uji dan app Drive dimatikan.
+
+### Penyimpangan dari plan
+
+Dirinci di `docs/acp-contract.md` bagian 1 (K1–K17). Yang paling berpengaruh:
+- **K1** tidak ada `session.prompted` di server 2.3.2; urutannya `session.inbox.enqueued` → `execution.started` → `inbox.delivered`.
+- **K4** nama tool v2 `shell` dan kunci `path` (bukan `bash`/`filePath`).
+- **K5** halaman pesan memuat pesan `idle` per eksekusi; server membuat satu pesan asisten per langkah LLM.
+- **K7** Stop sebelum output memakai `revert/stage`+`revert/commit` dan `experimental/session/:id/wait` → wajib-minimal.
+- **K8/K14** diff Devin berisi isi file penuh; replay `session/load` kehilangan diff dan input edit → jembatan perlu store sendiri di disk.
+- **K11/K12** mode bawaan Devin tidak meminta izin untuk edit (hanya shell); penolakan tidak menghentikan turn Devin.
+- **K13** slug session Devin tanpa awalan `ses_`, padahal beberapa fitur app mengandalkannya → ID `ses_` sintetis untuk semua session.
+
+### Masalah terbuka / risiko baru
+
+- **Celah rekaman 1 — pemilih folder:** dengan `--server`, "Add project" memakai dialog folder native (tidak tampil di mode Drive),
+  jadi `GET /api/fs/list` lewat UI pemilih server plugin belum terekam dari app; bentuknya diambil dari `curl` + kode
+  `features/projects/src/remote_picker/mod.rs`. Diverifikasi di Fase 3 saat jembatan jadi server plugin.
+- **Celah rekaman 2 — endpoint yang tidak muncul:** `…/view`, `…/agent`, `…/model`, `…/message/:id`, PATCH/DELETE session dan inbox
+  tidak dipanggil di skenario ini; mengikuti plan §5.
+- **Prefetch boot** (`K15`) bisa memicu beberapa `session/load` sekaligus; perlu antrean load di jembatan.
+- **Lama `session/load` untuk session besar** belum diukur (sengaja tidak memuat session nyata milik pengguna). Session kecil ±0,5 s.
+- **Kunci session Devin:** `session/list` memuat `_meta["cognition.ai/isLocked"]`/`lockHolderPid`; perilaku saat session yang sama
+  dibuka dua proses `devin acp` belum diuji.
+- **`initialize` ±2,1 s** karena Devin menyambung ke server MCP global pengguna dulu; masuk anggaran cek `/api/info` plugin.
+- **Auth** (`devin auth logout` → login lewat app) belum diuji (dijadwalkan Fase 3; tidak ingin memutus login pengguna di Fase 0).
+- Respons `/api/config` server asli memuat konfigurasi MCP pengguna termasuk header kredensial; jembatan tidak boleh meneruskan
+  konfigurasi apa pun (cukup `[]`). Rekaman mentah di `$TMPDIR` berisi data ini dan sebaiknya dihapus setelah review.
+
+### Pertanyaan untuk reviewer
+
+Keputusan R1–R7 di `docs/acp-contract.md` bagian 11 (ringkas):
+1. R1: ID `ses_` sintetis untuk session lama Devin? (rekomendasi: ya)
+2. R2: satu pesan asisten per turn untuk Fase 1–2? (rekomendasi: ya)
+3. R3: jembatan menyimpan transkrip sendiri di disk agar diff bertahan saat dibuka ulang? (rekomendasi: ya)
+4. R4: `revert/commit` cukup menyembunyikan pesan dari store (riwayat Devin tidak ikut mundur)?
+5. R5: steer diperlakukan sebagai queue (terkirim setelah `end_turn`)?
+6. R6: biarkan mode Devin `accept-edits` (edit tanpa dock)?
+7. R7: 404 untuk `client-mcp`, `experimental/flag`, `rpc/experimental.browser/*`; bentuk kosong untuk stub lain?
+
+### Saran untuk Fase 1
+
+- Pakai mode Drive + proxy pencatat yang sama untuk verifikasi: arahkan `--server` ke jembatan, jalankan skrip skenario, bandingkan
+  urutan request dengan bagian 3.1 kontrak dan tangkap layar timeline.
+- Mulai dari store + generator ID (`ids.rs` port) + halaman pesan dengan pesan `idle`, karena hampir semua tampilan bergantung pada
+  `GET …/message` yang dipicu `session.step.started`.
+- Tangani `id` JSON-RPC sebagai `serde_json::Value` (Devin memakai UUID string) dan buang stderr Devin selain ekor 8 baris.
+
+## Fase 1 — 4 Des 2026
+
+- **Status:** selesai (chat teks). Beberapa jalur yang diimplementasikan belum diuji manual; dicatat di "Masalah terbuka".
+- **Yang dikerjakan (commit):**
+  - `4ec8ec4f` docs(acp): contract with Fase 0 review decisions R1-R8 and corrections (langkah 1)
+  - `ba2cc5f8` feat(acp): acp-bridge crate serving OpenCode's API over devin acp (Fase 1: text chat)
+  - `0e4f281d` feat(acp): --acp-bridge entry in run_native (native only)
+  - commit laporan ini (docs(acp): Fase 1 progress report, R7 decided)
+- **File baru:** `crates/acp-bridge/{Cargo.toml, src/{lib,agent,bridge,http,ids,load,payload,routes,rpc,session,sse,store,turn}.rs}`
+  (2 897 baris, file terbesar 457), `apps/desktop/src/workspace/lifecycle/launch/acp_bridge.rs`.
+- **File diubah:** `Cargo.toml` (member), `Cargo.lock`, `apps/desktop/Cargo.toml` (dep non-wasm),
+  `apps/desktop/src/lib.rs` (+2 baris setelah `askpass::run_if_asked()`), `apps/desktop/src/workspace/lifecycle/launch/mod.rs`
+  (`pub mod acp_bridge` non-wasm), `ARCHITECTURE.md` (baris tabel crate), `docs/acp-contract.md` (R1–R8, koreksi review, R7).
+
+### Cara menjalankan
+
+```sh
+OPENCODE_ACP_PASSWORD=<pw> target/dev-fast/opencode-desktop --acp-bridge [-- devin acp]
+# stdout baris pertama: {"port":N}; tanpa env, password dibaca dari baris pertama stdin.
+# lalu app: --server http://127.0.0.1:N dengan OPENCODE_SERVER_PASSWORD=<pw> (atau Settings › Servers).
+```
+Data jembatan: `<data app>/acp-bridge/devin/` (`sessions.json` + `<ses_id>.jsonl`), folder 0700, file 0600.
+
+### Desain singkat
+
+- Satu event loop (`bridge.rs`) memiliki semua state; thread HTTP per koneksi, pembaca stdout/stderr agent, dan ticker 500 ms
+  hanya mengirim `Event`. Balasan yang harus menunggu (`create`, halaman pesan saat load, daftar session, `wait`) disimpan sebagai
+  `Wait` dengan tenggat dan dijawab setelah setiap event.
+- State machine eksplisit (`enum` + `step`): proses agent (`agent.rs`: Spawning → Initializing → Ready / AuthRequired / Exited),
+  korelasi JSON-RPC (`rpc.rs`: Pending → Answered / AgentGone / TimedOut, id agent sebagai `Value`), turn + blok streaming
+  (`session.rs`: Idle → Prompting → Streaming → Cancelling → Idle; blok None / Open{kind, ordinal}), pelanggan SSE (`sse.rs`:
+  Connecting → Open → Closed, backlog 8192 → konsumen lambat diputus), link session B1 (`session.rs` `Link`: Creating / Unloaded /
+  Loading{replay} / Active / Failed), daftar session (`ListState`: NotFetched / Fetching / Fetched / Refreshing).
+- HTTP: bind 127.0.0.1:0, Basic auth di semua rute (perbandingan waktu-konstan), `Host` hanya `127.0.0.1:<port>`/`localhost:<port>`
+  (selain itu 403), tanpa CORS, keep-alive 30 s, SSE chunked dengan `: heartbeat` segera lalu tiap 15 s.
+- ID: port algoritma `ids.rs` (ascending/descending); `ses_` deterministik untuk session daftar (waktu `createdAt`, counter dan
+  sufiks dari FNV-1a `sessionId`); pesan `idle` dan event `session.execution.*` penutupnya berbagi sufiks.
+- Store: transkrip JSONL per session milik jembatan (`{"msg"}` upsert, `{"drop"}` untuk rewind), peta atomik (tmp + rename).
+
+### Verifikasi
+
+- `cargo clippy -p acp-bridge --all-targets -- -D warnings`: bersih.
+- `scripts/guardrails.sh`: `guardrails: ok (11/11 passed)`.
+- `scripts/clippy.sh`: **gagal, tetapi bukan karena perubahan ini** — 408 error di crate lain (`browser-policy`, `browser-pane`,
+  `apps/desktop/src/surfaces/browser/…`, `session/pages/machines.rs`, …), tidak satu pun di `crates/acp-bridge`,
+  `launch/acp_bridge.rs`, `launch/mod.rs` atau `lib.rs`. Dicek: `cargo clippy -p browser-policy` dengan perubahan di-stash juga
+  gagal (4 error). Kemungkinan lint baru di toolchain 1.99.1; perlu diputuskan terpisah dari fase ini.
+- `cargo check -p opencode-web --lib --target wasm32-unknown-unknown`: lolos; `acp-bridge` tidak ada di pohon dependensi wasm
+  (`pwsh` tidak terpasang, jadi `scripts/web.ps1 -Check` tidak bisa dijalankan; `web-clock.ts` tidak dijalankan).
+- **Skenario (mode Drive, `--server` → proxy pencatat → jembatan, `RUNE_DIRS_ROOT` app dan jembatan baru, tanpa data OpenCode
+  pengguna; proyek uji di `$TMPDIR`):**
+
+  | Skenario | Hasil |
+  |---|---|
+  | Boot | OK. Urutan sama dengan §3.1 kontrak (info → 7 bacaan pertama → location → SSE → bacaan per lokasi → prefetch 6 session). `GET /api/session` 354 ms (menunggu `session/list` agent), sisanya ≤ 4 ms. Composer menampilkan agent "Devin" dan model "Devin / Devin". Tidak ada toast error; log app tanpa error dari server |
+  | Prefetch WARM | 6 `GET …/message` tanpa header: 4 session Devin yang belum dimuat → 503 (tanpa `session/load`), 2 session milik jembatan → 200 dari store |
+  | Session baru + 3 giliran teks | OK: `POST /api/session` dijawab setelah `session/new` (±1,1 s), prompt langsung `{data: InboxItem}`, teks streaming tampil, judul diganti Devin (`session.renamed`), markdown list tampil. Urutan event: enqueued → execution.started → delivered → step.started → first-token → text.* → step.streamed → step.ended → usage.updated → execution.succeeded |
+  | Restart app **dan** jembatan, lanjutkan session yang sama (B1) | OK: riwayat dari store di disk, prompt ke session `Unloaded` → `session/load` (replay dibuang) → `session/prompt`; Devin menjawab pertanyaan tentang giliran pertama dengan benar (konteks agent terjaga) |
+  | Buka session lama Devin (dari pencarian sesi) | OK: hover → 503; buka eksplisit (dengan `X-OpenCode-Capabilities`) → `session/load` 490 ms → 200; pesan user + "Thought" tampil |
+  | Stop sebelum ada output (tambahan) | OK: `interrupt` → `{interrupted:true}`, `session/cancel`, `step.failed` + `execution.interrupted`, lalu app memanggil `wait` (204), `revert/stage`, `revert/commit`; prompt kembali ke composer, pesan disembunyikan dari store |
+  | Tutup semua (SIGTERM app + jembatan) | `pgrep -fl "devin acp"` kosong: Devin keluar sendiri saat stdin-nya tertutup |
+  | Keamanan | tanpa auth → 401, `Host: evil.com` → 403, `/api/info` juga butuh auth |
+
+- **R7 (C6/C7):** `client-mcp` 404 dicoba ulang sekali per ±60 s (tidak rapat); `browser/attach` 404 dijawab <1 ms dan tidak
+  menunda prompt (jeda create→prompt seluruhnya dari `session/new`). Diputuskan: 404 tetap (dicatat di kontrak §11).
+
+### Penyimpangan dari plan / kontrak
+
+- **Izin di Fase 1 ditolak otomatis:** `session/request_permission` dijawab dengan opsi `reject_once` (dock izin baru ada di Fase 2),
+  agar Devin tidak menjalankan perintah tanpa persetujuan dan turn tidak menggantung. Dicatat di `bridge.rs` `agent_request`.
+- `session_info_update` → `session.renamed` sudah diimplementasikan (plan menaruhnya di Fase 2) karena judul sidebar sebaliknya kosong.
+- `POST …/interrupt`, `revert/stage|commit`, `experimental/session/:id/wait`, `DELETE/PATCH …/inbox/:id`, `PATCH`/`DELETE /api/session/:id`
+  sudah ada dalam bentuk minimal (W/M di kontrak). Pembersihan tool/izin saat cancel tetap Fase 2.
+- `DELETE /api/session/:id` melupakan session di jembatan (tombstone di peta) dan memanggil `session/close`, **tidak** menghapus
+  riwayat Devin (`session/delete`); dipilih yang lebih aman, perlu keputusan reviewer.
+- `/api/project` berisi semua folder dari `session/list` Devin (bukan hanya yang dibuka); Home tetap hanya menampilkan proyek yang
+  dipakai (app menyaring sendiri).
+- Hanya folder daun `acp-bridge/devin/` yang 0700; induknya (`acp-bridge/`) dibuat `create_dir_all` dengan izin bawaan.
+
+### Masalah terbuka / risiko
+
+- Belum diuji manual: session `isLocked` (prompt → 409), `DELETE` session, antrean saat sibuk (steer/queue), agent mati di tengah
+  turn, `AuthRequired`, `GET …/message/:id`, `view`. Semuanya ada kodenya; uji Fase 2/3.
+- `session/close` saat jembatan keluar belum ada (keluar saat stdin EOF / parent hilang adalah Fase 3); saat ini jembatan berhenti
+  hanya bila dibunuh, dan Devin ikut keluar karena stdin-nya tertutup.
+- Agent yang mati tidak dijalankan ulang; jembatan tetap melayani bacaan, prompt gagal dengan pesan jelas.
+- Daftar session memuat session Devin nyata milik pengguna (data lokal Devin, bukan data OpenCode); tidak bisa diisolasi tanpa
+  akun Devin terpisah.
+- `scripts/clippy.sh` merah di main karena error lama di crate lain (lihat Verifikasi).
+
+### Pertanyaan untuk reviewer
+
+1. `DELETE /api/session/:id`: cukup lupakan di jembatan (sekarang) atau juga `session/delete` di Devin?
+2. Error clippy lama di crate lain: ditangani di luar branch ini, atau perlu diperbaiki sebelum lanjut?
+3. Auto-reject izin di Fase 1 dapat diterima sebagai sementara?
+
+### Saran untuk Fase 2
+
+- Simpan tool_call per session (peta `toolCallId` → `call_…`) di `Live`, karena request izin Devin hanya membawa `toolCallId`.
+- Perluas `TurnEvent::Boundary` menjadi event tool sendiri; `step` turn sudah menutup blok teks saat tool datang.
+- Skenario izin pakai perintah shell yang tidak "aman" (mis. `touch`), karena mode `accept-edits` tidak meminta izin untuk edit.
+
+### Perbaikan setelah review Fase 1 — 4 Des 2026
+
+Commit `fc5741eb` fix(acp): Fase 1 review fixes. Status per temuan:
+
+| Temuan | Perbaikan |
+|---|---|
+| M1 DoS sebelum auth | Head dibaca byte demi byte dari buffer dengan batas 64 KiB (431) dan tenggat 10 s sejak byte pertama (slowloris); `Host` + Basic auth dicek dari head **sebelum** body dibaca (401 lalu koneksi ditutup, body tak pernah dibaca); body ≤ 8 MiB (413), tenggat body 30 s; chunked dengan `checked_add`; maks 64 koneksi (lebih → 503); `set_write_timeout` 10 s (juga untuk SSE); user Basic wajib `opencode`. Diuji: tanpa auth + body 20 MB → 401, body 9 MB → 413, header 70 KB → 431, user lain → 401 |
+| M2 password ke agent | `env_remove` `OPENCODE_ACP_PASSWORD` dan `OPENCODE_SERVER_PASSWORD` saat spawn; stdin jadi jalur utama (env hanya bila stdin terminal/kosong). Diuji: `ps eww` proses `devin acp` tanpa variabel itu (kontrol: `HOME=` ada) |
+| M3 create | ID ada → `Wait::Create` (Active langsung, Creating saat selesai); `session.created` baru disiarkan setelah `session/new` berhasil; gagal → session dibuang + 503, ID yang sama bisa dibuat ulang; agent tak terjangkau → 503; `AGENT_WAIT` 12 s; ID klien divalidasi (`ses_` + ≤ 60 alfanumerik, selain itu 400) |
+| M4 state machine | `link.rs` (`Link` + `step`, `Creating::{AwaitingAgent, Requested{rpc}}`, `Loading::{Queued, Requested{rpc, replay}}`, jawaban hanya berlaku untuk rpc yang tercatat); `list.rs` (`ListState` + `step`, waktu datang sebagai data event); `rpc.rs` (`Pending` + `step` dengan `Limit::{Unbounded, Until}`, `reserve()` agar id tercatat di transisi yang sama); `Transcript::{Absent, Stored, Held{record: Bridge/Replay}}` + `step_transcript` menggantikan `meta.owned`; `TurnEffect` membawa id asisten dan `Finished{live}`; `Ended` hanya untuk rpc turn itu; `Cancelling{deadline}` diakhiri `Tick` (10 s) |
+| M5 tulis blocking | Thread penulis + channel; gagal tulis → `Incoming::WriteFailed` → agent dianggap hilang |
+| M6 filter daftar | `archived=true` → `[]`; `search=` (judul, tanpa beda huruf besar); `directory=` (proyek canonical); `limit` (≤ 500). Diuji dengan curl |
+| Minor | `Wait::Page` → 404 bila session dihapus; id pesan replay deterministik (diuji: dua kali load, id sama; satu tabrakan seed ditemukan dan diperbaiki); Stop memarkir queue (`Gate::Parked`), steer jalan sebagai eksekusi baru; interrupt saat Creating/Loading menarik steer yang menunggu (`session.inbox.cancelled`); stdout agent dibaca `read_until` + lossy, Eof → `stop()`; id `ses_` divalidasi, file transkrip hilang → `Absent` (bukan kosong); `admit` membaca transkrip dulu (prompt ulang tak terkirim dua kali); baris robek tanpa `\n` ditangani saat menambah; kunci `bridge.lock` (`File::try_lock`, diuji: bridge kedua gagal sebelum mencetak port); `canonicalize` di-cache per direktori dan awalan `\\?\` dibuang; perintah izin dan stderr agent tidak lagi ditulis ke log; `DELETE …/revert` (`session.revert.cleared`) dan `revert` di info; pesan error agent tidak pernah kosong; lampiran (`files`) dipetakan ke konten ACP (`image` / `resource` / `resource_link`) |
+| Nit | `checked_add`; user Basic; kontrak §12 diperbaiki; folder induk dibuat 0700 (`DirBuilder::mode`); asumsi token di-komentar |
+| Ditunda | Loop tak berakhir / jembatan yatim saat parent mati → Fase 3 (dikomentari di `bridge.rs`) |
+
+Kontrak diperbarui: §12 (`apply_idle`), syarat R9, gerbang R10 (nol diagnostik di path yang disentuh; cek `dev` upstream sebelum PR),
+koreksi R11 (tanpa `reject_always`).
+
+## Fase 2 — 4 Des 2026
+
+- **Status:** selesai.
+- **Commit:** `18f3fec2` feat(acp): Fase 2 tool calls, diffs, plans, permission dock, stop cleanup, queued prompts; commit laporan ini.
+- **File baru:** `crates/acp-bridge/src/{tools,permission}.rs`. **Diubah:** `stream.rs`, `prompt.rs`, `replay.rs`, `turn.rs`, `bridge.rs`,
+  `routes.rs`, `lib.rs`, `docs/acp-contract.md` (§9.5). Total crate 4 092 baris, file terbesar 449.
+
+### Yang dibangun
+
+- **Tool call** (`tools.rs`, mesin 6 `Pending → Running → Completed / Failed / Cancelled`): `tool_call`/`tool_call_update` digabung
+  per `toolCallId`; nama dari `_meta["cognition.ai/inferenceToolName"]` lalu `kind`. `read {path}`, `shell {command, description}`
+  (metadata `output`, lalu `status:"exited"`, `exit`), `grep`, `webfetch`, `todowrite`, lainnya apa adanya. Edit → `edit {path,
+  oldString, newString}` dengan isi file penuh bila ≤ 256 KB (tanpa `metadata.files`, tanpa generator diff); file baru → `write
+  {path, content}`; beberapa diff → beberapa part. Path relatif terhadap folder session (dua ejaan: `/var/…` dan `/private/var/…`).
+  Event: `input.started` → (`input.ended` + `called` saat jalan) → `progress` (keluaran shell) → `success` / `failed`
+  (`aborted` bila ditolak). Store ditulis dulu.
+- **Plan** → part `todowrite` (`called` + `success` sekaligus, satu part per update `plan`).
+- **Izin** (`permission.rs`, mesin 7 `Asked → Replied / Cancelled`): `permission.asked {id, sessionID, action, resources, save?,
+  source}` dari tool call yang tersimpan; balasan `once`/`always`/`reject` → `allow_once` / `allow_always` pertama (Devin:
+  `allow_session`) / `reject_once`, fallback `cancelled`; `permission.replied` setiap kali; `GET …/permission` otoritatif.
+  Pengganti R11 (penolakan otomatis Fase 1 dihapus).
+- **Akhir turn:** izin yang masih menunggu → `cancelled` + `permission.replied`; tool yang masih terbuka → `failed`
+  (`Step interrupted`).
+- **Antrean:** steer dan queue dikirim setelah `end_turn` dalam eksekusi yang sama; setelah Stop queue diparkir sampai sebuah run
+  selesai sendiri; `PATCH …/inbox/:id` ke steer langsung memompa.
+- **`usage_update`** → `session.usage.updated {cost: 0}` (tanpa duplikat subagent); `session_info_update` → `session.renamed` (sudah
+  dari Fase 1).
+- **Replay** menampilkan tool call (status akhir, tanpa diff karena hilang di replay Devin; edit tampil sebagai baris file).
+
+### Verifikasi (mode Drive → proxy pencatat → jembatan, data app dan jembatan baru, proyek uji di `$TMPDIR`)
+
+| Skenario | Hasil |
+|---|---|
+| Devin membaca file | OK: baris "Read hello.py" |
+| Devin mengedit file | OK: kartu `hello.py +1 −1`, dibuka menampilkan diff berwarna dengan konteks file |
+| Devin membuat file baru | OK: kartu `notes.txt +1` |
+| Daftar todo | OK: pill todo ("Run `touch allowed.txt`") tampil selama run; 3 part `todowrite` di store |
+| Izin diterima | OK: dock "Permission required · shell · <perintah>" dengan Deny / Allow always / Allow once; Allow once → file dibuat, dock tertutup |
+| Izin ditolak | OK: Deny → tool gagal, file tidak dibuat, Devin menjelaskan, turn selesai (K12) |
+| Stop di tengah tool (`sleep 40`) | OK: "Interrupted", proses `sleep` tidak tersisa |
+| Stop saat izin menunggu (via `POST …/interrupt`, yang dikirim tombol Stop) | OK: `tool.failed` → `permission.replied {reply:"reject"}` → `step.failed` → `execution.interrupted`; dock tertutup; `GET …/permission` kosong. Catatan: saat dock tampil, composer (dan tombol Stop) diganti dock, jadi uji ini memanggil endpoint langsung |
+| Kirim susulan saat sibuk | OK: "Pending", `GET …/inbox` berisi item, terkirim setelah turn selesai dan dijawab |
+| Restart jembatan + app | OK: part tool (edit/write) tetap ada dari store, dock izin baru tampil benar |
+| Tutup semua | `pgrep -fl "devin acp"` kosong |
+
+- `cargo clippy -p acp-bridge --all-targets -- -D warnings`: bersih. `scripts/guardrails.sh`: `ok (11/11)`.
+- `scripts/clippy.sh` (R10): nol diagnostik di path yang disentuh (`crates/acp-bridge`, `launch/acp_bridge.rs`, `launch/mod.rs`,
+  `lib.rs`). Total 489 error lama vs 408 di Fase 1. Selisihnya karena cargo berhenti di crate gagal pertama: titik berhentinya
+  berbeda tiap run, jadi lebih banyak crate lama yang ter-lint. Ini mendukung catatan review bahwa hitungan total adalah penjaga
+  yang lemah.
+
+### Penyimpangan
+
+- `permission.asked` tanpa `message` dan `metadata.input` (plan §4.3 menyebut `metadata.input`): rekaman OpenCode tidak memakainya,
+  dan dengan keduanya dock menampilkan perintah dua kali. Kontrak §9.5 diperbarui.
+- `session.usage.updated` hanya membawa `cost: 0` saat `usage_update` (token tetap dari `step.ended`).
+- `session.tool.progress` hanya untuk keluaran shell; tool lain tidak punya progres yang berarti dari Devin.
+
+### Masalah terbuka
+
+- Tool Devin yang tak dikenal tampil dengan nama aslinya (mis. "Used get_output").
+- Izin untuk edit/tulis file tidak pernah muncul di mode `accept-edits` (R6); jalur `action: edit` belum teruji live.
+- Saat dock izin tampil, Stop dari UI hanya lewat jalan pintas/Esc; perilaku app, bukan jembatan (belum diselidiki).
+- `metadata.exit` hanya ada bila Devin melaporkan `terminal_exit` sebelum `completed` (dua perintah pertama di uji tanpa `exit`).
+
+### Saran untuk Fase 3
+
+- Plugin `plugins/acp` + alias exe, keluar saat stdin EOF / parent hilang (loop sekarang tak berakhir), `session/close` saat keluar.
+- Spike `session/delete` (R9) dan uji session terkunci sebelum implementasi.
+
+## Fase 2.1 — 4 Des 2026
+
+- **Status:** selesai. Catatan proses dari review diterima: Fase 1.1 dan Fase 2 sebelumnya digabung tanpa berhenti; fase ini
+  hanya perbaikan, lalu berhenti.
+- **Commit:**
+  - `2f71ca69` fix(acp): permission allowlist, resources and cancel; tool input limits, per-message budget, tool states carry their data
+  - `603af449` fix(acp): stop honours resume, end_turn while cancelling is interrupted, gate has a failed-run event
+  - `c44907a7` fix(acp): link carries the agent session id, agent state carries the process; tolerant transcript reads, coalesced map writes, cached git check
+  - `adea8e33` fix(acp): cap page bytes under the app's read limit; grep permission names its pattern, relative path
+  - commit laporan ini (docs(acp): Fase 2.1 report, contract R9 note and limits)
+
+### Per temuan
+
+| # | Perbaikan |
+|---|---|
+| 1 | "Always" hanya memilih `optionId` dari allowlist berurutan `["allow_session", "allow_always"]`; `save` dihitung dari pemilih yang sama; tidak ada → tidak ditawarkan, dan balasan "always" jatuh ke `allow_once` |
+| 2 | Teks part ≤ 256 KB (`write` lebih besar → `{path}`; `edit` → potongan `rawInput` bila muat, lalu `{path}`); anggaran input 4 MiB per pesan asisten (`Live.budget`, `tools::fit`), sesudahnya hanya nama ≤ 1 KB; keluaran ≤ 256 KB; input dikirim sekali (`input.ended` tidak dikirim, app tidak membacanya); `raw.diffs` dibuang setelah tool selesai; tanpa clone di `finish`. Tambahan: halaman pesan ≤ 16 MiB |
+| 3 | `resources` dari semua part (`command`/`url`/`pattern`/`path`, kosong dibuang); aksi selain shell/file membawa `metadata.input = rawInput` |
+| 4 | Stop: setiap izin yang menunggu langsung dijawab `cancelled` + `permission.replied` (tool-nya gagal lebih dulu); `request_permission` saat Cancelling langsung `cancelled`; balasan HTTP untuk izin yang tidak lagi menunggu → 404 |
+| 5 | `tool_call_update` dengan id tak dikenal diabaikan; part baru untuk tool yang sudah selesai ditulis dengan status akhirnya (`ToolState::catch_up`) |
+| 6 | Tool terbuka saat `end_turn` → Completed; urutan saat cancel `tool.failed → permission.replied → step.failed → execution.interrupted` (terverifikasi di rekaman) |
+| 7 | `end_turn` yang datang saat Cancelling → Interrupted (gate tidak dibuka) |
+| 8 | `interrupt` membaca `resume`: dengan `resume=true` gate `Parked` (steer lanjut, queue parkir), tanpa itu `Halted` (tidak ada yang jalan sampai prompt baru, `GateEvent::Admitted`) |
+| 9 | Progress hanya untuk part `shell` |
+| 10 | Transkrip dibaca dengan `read_until` + `from_slice`; baris rusak dilewati, pembacaan lanjut; dedupe O(n) dengan indeks |
+| 11 | Peta tidak lagi ditulis (dengan `sync_all`) per perubahan: ditandai `MapSave::Due` dan ditulis sekali pada tick berikutnya (≤ 0,5 s); status `.git` per proyek di-cache saat proyek dikenal |
+| 12 | `ToolState::{Pending, Running{exit}, Completed{exit}, Failed{rejected}, Cancelled}` (field `exit`/`rejected` di samping enum dihapus); `AskState::Asked{request, options}`; `GateEvent::RunFailed` terpisah (plus `Stopped{resume}` dan `Admitted`); `Link` membawa `acp` di setiap varian kecuali `Creating` (`Session.acp` dihapus, `Session::acp()` dari link); `AgentState::{Initializing, Ready, AuthRequired}{process}` (field `Option<Process>` dihapus) |
+| 13 | Kontrak R9: hapus saat turn hidup → cancel + jawab izin tertunda dulu |
+
+Yang tetap ada dan alasannya: `Option<i64>` di dalam `Running{exit}`/`Completed{exit}` adalah data (kode keluar belum/tidak
+dilaporkan), bukan penanda state; `Ask.tool` (id tool call yang ditanyakan) adalah data; `AgentEffect::Unusable{stop: Option<Process>}`
+adalah data efek (proses yang perlu dihentikan, tidak ada bila belum pernah jalan).
+
+### Verifikasi (live, data terisolasi: `RUNE_DIRS_ROOT` app dan jembatan baru)
+
+Log RPC ke agent diambil dengan pembungkus `devin` di `$TMPDIR` yang mencatat setiap baris stdin/stdout; kasus yang tidak
+bisa dipicu dari Devin asli memakai agent ACP palsu (skrip Bun di `$TMPDIR`, tidak di-commit).
+
+| Skenario | Hasil |
+|---|---|
+| Allow always (Devin asli) | Log: `{"outcome":{"outcome":"selected","optionId":"allow_session"}}` terkirim untuk opsi Devin `allow_once, allow_session, allow_always, allow_always_global, switch_bypass, reject_once` |
+| Opsi tanpa `allow_session`/`allow_always` (palsu: `allow_once, allow_always_global, switch_bypass, reject_once`) | Dock hanya Deny dan Allow once; `permission.asked` tanpa `save` |
+| Stop saat izin menunggu, lalu `POST …/reply` | Reply → **404**; log agent: `{"outcome":{"outcome":"cancelled"}}` untuk request itu (tidak ada `selected`); event `tool.failed → permission.replied → step.failed → execution.interrupted`; dock tertutup |
+| Write 1 MB (palsu) | Part `write {path}` saja; halaman pesan 1 075 byte; session dibuka ulang setelah restart jembatan + app |
+| 25 write × 200 KB dalam satu pesan (palsu) | 20 part penuh (4,1 MB), 5 terakhir `{path}` (anggaran 4 MiB) |
+| Izin webfetch (palsu) | `action: webfetch`, `resources: ["https://example.com/docs"]`, `metadata.input` = rawInput |
+| Izin grep (palsu) | Tampil dengan resource tidak kosong (setelah perbaikan urutan: `pattern` sebelum `path`, path relatif) |
+| Ulang skenario Fase 2 (Devin asli) | Todo (3 part `todowrite`, pill tampil), edit `hello.py` (kartu diff), write `new.txt` lewat tool write, izin diterima (`allow_once` di log) dan ditolak (`reject_once`, direktori tidak dibuat), Stop di tengah `sleep 40` (proses hilang, "Interrupted"), susulan saat sibuk ("Pending", lalu terkirim setelah Stop karena app mengirim `resume=true`, dijawab "OK"). Baca file: pada sesi ini Devin memilih `cat` lewat shell, bukan tool read (dipilih agent; tool read sudah terverifikasi di Fase 2) |
+| Tutup semua | `pgrep -fl "devin acp"` kosong |
+
+- `cargo clippy -p acp-bridge --all-targets -- -D warnings`: bersih. `scripts/guardrails.sh`: `ok (11/11)`. Crate 4 339 baris,
+  file terbesar 475.
+
+### Masalah terbuka
+
+- Batas 16 MiB per halaman bisa membalas lebih sedikit dari `limit` dengan `cursor.next`; riwayat lanjut lewat cursor, tetapi
+  `window_read` app menganggap halaman yang lebih pendek dari permintaan sebagai lengkap (`apps/desktop/src/session/pages/mod.rs:583`).
+  Hanya terjadi bila 12 pesan berisi > 16 MiB input tool.
+- Uji write 1 MB dan izin webfetch/grep memakai agent palsu, karena Devin asli tidak bisa diminta menghasilkannya dengan andal.
+- `metadata.input` untuk aksi non-shell/file belum terlihat di dock untuk tool Devin asli.
+
+### Perbaikan reviewer setelah Fase 2.1 — 4 Des 2026
+
+Dikerjakan langsung oleh reviewer (Claude) atas temuan review Fase 2.1 (Mythos 5.2 High + uji langsung). Satu commit
+`fix(acp): review fixes after Fase 2.1`.
+
+| Temuan | Perbaikan |
+|---|---|
+| M1 anggaran dipotong ulang tanpa refund; part yang sudah di-slim di-fit ulang tiap update | \`tools::Part { id, name, input, source, cost }\`: \`source\` = digest input asal, \`cost\` = biaya di anggaran. Input berubah → biaya lama dikembalikan dulu, lalu di-fit; \`session.tool.called\` hanya dikirim bila yang tersimpan berubah. \`fit()\` mengembalikan \`(Value, cost)\`. Replay juga mengembalikan biaya input lama sebelum fit ulang |
+| M2 peta tertunda bisa hilang saat jembatan mati | \`save_map_now()\` untuk perubahan struktural: session dibuat (\`created\`), dihapus (\`delete\`), proyek baru (\`create\`). View/rename/waktu turn tetap digabung per tick |
+| M3 halaman pendek karena \`PAGE_BYTES\` | Batas byte halaman dihapus: halaman selalu \`limit\` pesan (lebih sedikit hanya di akhir riwayat). Halaman > 32 MiB ditangani app (\`TooLarge\` → \`shrink_limit\`, \`apps/desktop/src/session/pages/worker.rs:134-138\`); input tool sudah dibatasi per pesan |
+| m1 interrupt kedua saat Cancelling diabaikan | Gate tetap di-step (\`Stopped { resume }\`) selama turn belum Idle; cancel hanya bila \`stoppable\` |
+| m2 Halted + PATCH ke steer macet | \`inbox_delivery\` ke \`steer\` → \`GateEvent::Admitted\` |
+| m3 \`resume:false\` dari rewrite antrean membuka Halted | \`admit\` step \`Admitted\` hanya bila \`body.resume != false\` |
+| m4 resource kosong / \`metadata.input\` tanpa batas | \`find_map\` melewati string kosong; \`metadata.input\` lewat \`tools::fit\` dengan batas \`PART_LIMIT\` |
+| m5 hapus saat turn hidup | \`delete\` mengirim \`TurnEvent::Cancel\` dulu (session/cancel + izin tertunda \`cancelled\`) |
+| m7 batas per part mengukur JSON ter-escape | Batas per part mengukur teks mentah (\`text_len\`); anggaran tetap JSON terkirim |
+| n2 once/reject per kind | \`optionId\` persis dulu, lalu per kind dengan mengecualikan id \`*global*\` / \`*bypass*\` |
+| n3 fallback always → once tetap \`reply:"always"\` | Event \`permission.replied\` memakai \`"once"\` bila tidak ada opsi aman |
+| **Baru (ditemukan saat uji M2)** | Session milik jembatan yang mati **sebelum prompt pertama** tidak punya file transkrip → setelah restart dianggap \`Absent\`, \`session/load\` ke Devin gagal "Session not found" (Devin tidak menyimpan session yang belum pernah di-prompt), session tak bisa dipakai. Perbaikan: \`created()\` menulis file transkrip kosong sebelum peta; mesin \`Link\` mendapat \`LinkEvent::Renew\` (\`Unloaded\`/\`Failed\` → \`Creating(AwaitingAgent)\`, efek \`Renew { old }\`); \`pump\` memakainya untuk session milik jembatan tanpa pesan user (\`Session::never_prompted\`), jadi session dibuat ulang dengan \`session/new\` |
+
+Ditunda (tercatat): m6 keluaran tool belum masuk anggaran; m8 kerja berat di event loop (\`describe\`/\`shown\` clone);
+n1 \`Process.writer: Option\`, \`Ask.tool\` kosong, \`Replay.acp\` kosong; n4 status \`.git\` tidak disegarkan. Gagal \`session/new\`
+saat Renew menghapus session kosong itu tanpa menggagalkan prompt yang menunggu secara eksplisit (kasus tepi).
+
+**Verifikasi (live ke Devin asli, data terisolasi, log RPC lewat pembungkus \`devin\`):**
+- Allow always → \`{"outcome":"selected","optionId":"allow_session"}\`; Stop saat izin menunggu → agent menerima \`cancelled\`,
+  reply sesudahnya 404, urutan \`tool.failed → permission.replied → step.failed → execution.interrupted\`.
+- Halted (interrupt tanpa resume) → antrean tetap; prompt baru jalan lalu antrean terkirim. Halted lalu PATCH ke steer →
+  langsung jalan tanpa prompt baru (m2).
+- Create lalu \`SIGKILL\` jembatan seketika → setelah restart session ada (200) dan prompt pertama berhasil (Renew, \`session.created\`).
+- Ulang skenario Fase 2: edit (kartu \`edit {path, oldString, newString}\`), izin shell, Stop di tengah izin, keamanan
+  (401/413/431/400, password tidak ada di env agent); balasan izin kedua sekarang 404.
+- \`GET …/message?limit=2\` → 2 pesan + \`cursor.next\`.
+- \`cargo clippy -p acp-bridge --all-targets -- -D warnings\` bersih, build \`dev-fast\` lolos, \`scripts/guardrails.sh\` 11/11; tidak ada
+  \`devin acp\` tersisa.
+
+## Fase 3 — 4 Des 2026
+
+- **Status:** selesai. Dikerjakan langsung oleh Claude (reviewer) atas permintaan pengguna ("eksekusi disini").
+- **File baru:** `crates/acp-bridge/src/admin.rs`, `plugins/acp/{plugin.toml, app.js, machine.js, init.js, locales/en.json}`.
+  **Diubah:** `crates/acp-bridge/src/{agent,bridge,lib,list,load,payload,routes,rpc}.rs`,
+  `apps/desktop/src/plugin_host/services/process.rs`. Crate 4 774 baris, file terbesar 512.
+
+### Yang dibangun
+
+| Bagian | Isi |
+|---|---|
+| Plugin `plugins/acp` | Bagian app: sumber server **"Agents (ACP)"** dengan entri **Devin**; menjalankan `opencode-desktop --acp-bridge` lewat `Process.Spawn` (password di baris pertama stdin, `keepStdin`), membaca port dari stdout, menunggu `/api/info` lalu `/acp/status`, memantau status tiap 10 s. `connect(id)` (Authenticate di Home / Sign in di tab) menyalakan ulang jembatan yang gagal atau menjalankan login. State machine eksplisit di `machine.js` (`stopped → starting → ready / auth → signingIn → ready`, `→ failed`), tiap kejadian membawa `attempt`. Bagian window: baris di Settings › Servers (indikator kesehatan, nama, badge ACP, keterangan) |
+| Alias program | `resolve_program`: `"opencode-desktop"` → `std::env::current_exe()` dengan environment login shell (agar `devin` ditemukan) plus `RUNE_DIRS_ROOT` milik app (agar data jembatan ikut folder data app, termasuk run Drive) |
+| Keluar bersama app (mesin 11) | `admin::watch_stdin`: stdin jembatan tertutup → `Event::Quit` → `Life::Closing { deadline }`: turn berjalan dibatalkan, session aktif `session/close`, peta ditulis; loop berakhir saat semua close terjawab atau 2 s; agent dihentikan. Stdin tertutup juga saat app crash / di-kill, jadi tidak ada proses yatim |
+| Login | `AgentState::Authenticating`; `GET /acp/status` (`starting / ready / auth / authenticating / failed` + pesan); `POST /acp/authenticate` → ACP `authenticate {methodId}` (metode pertama bertipe agent, Devin: `devin-browser`), dijawab saat selesai (≤ 300 s). `auth_required` (`-32000`) dari `session/new` **dan** `session/list` memindahkan agent ke `AuthRequired` |
+| Hapus (R9) | Spike Devin: `session/delete` ≤ 14 ms, idempoten (hapus ulang / id tak dikenal → `{}`), bisa untuk session aktif, `session/load` sesudahnya → `-32016`. Implementasi: session terkunci → 409; turn berjalan dibatalkan dulu (izin tertunda `cancelled`); belum dibuat di agent → dilupakan (204); agent tanpa `sessionCapabilities.delete` → 501; agent tidak Ready → 503; selain itu `session/delete` (10 s), dijawab 204 setelah agent menjawab (`-32002` dihitung sukses), error → 502 / waktu habis → 504 dan session **tetap** (app mengembalikannya dengan toast) |
+| Pemilih folder | `GET /api/fs/list` (dipindah dari Fase 1): isi folder (maks 5 000), path absolut, folder berakhiran `/`, `~` dan `~/…` diekspansi ke HOME |
+| Validasi | `POST /api/session` di folder yang tidak ada → 400 (Devin menerima `cwd` apa pun) |
+
+### Verifikasi
+
+**Jembatan (uji HTTP langsung, data terisolasi):**
+- `/acp/status` Devin asli → `ready`, `signIn: true`.
+- Hapus session uji di Devin asli → 204 dalam 15 ms; `GET` sesudahnya 404; hilang dari peta; **tidak lagi ada di `session/list` milik Devin sendiri**.
+- Stdin jembatan ditutup → keluar kode 0 dalam 152 ms, tidak ada `devin acp` tersisa.
+- Login dengan agent ACP palsu (agar login Devin pengguna tidak terganggu): status `auth`, create 503 dengan pesan sign-in, `POST /acp/authenticate` → 204 (802 ms), status `ready`, create 200.
+- `fs/list`: `~` (140 entri), `~/Documents`, path absolut → 200; folder tak ada → 404; create di folder tak ada → 400.
+
+**App ujung ke ujung (mode Drive, `RUNE_DIRS_ROOT` terisolasi, tanpa `--server`):**
+- Saat app dibuka plugin otomatis menjalankan jembatan + `devin acp`; app tersambung (6 koneksi TCP ke jembatan); data jembatan ada di folder data app yang terisolasi.
+- Home menampilkan server **Devin [ACP]** bertitik hijau beserta daftar session Devin; Settings › Servers menampilkan barisnya.
+- **Add project** di server Devin membuka dialog "Open project · Devin" yang menelusuri folder lewat jembatan; proyek uji ditambahkan.
+- Session baru di proyek itu: composer menampilkan agent/model "Devin"; prompt → Devin menjawab "pong from devin." di timeline; judul session dan hitungan token tampil.
+- Tutup app (SIGTERM) → jembatan dan `devin acp` hilang. Kill paksa app (SIGKILL) → juga hilang.
+- Buka app lagi → session lama ada di daftar Devin; dibuka → riwayat tampil ("pong from devin.", "Devin · 2s · 28.7 tok/s").
+- Log app: tidak ada error dari plugin ACP.
+- `cargo clippy -p acp-bridge --all-targets -- -D warnings` bersih; nol diagnostik clippy di `plugin_host/services/process.rs`;
+  `scripts/guardrails.sh` 11/11; build `dev-fast` lolos.
+
+### Catatan dan masalah terbuka
+
+- **Riwayat Devin pengguna:** uji Fase 1–3 membuat beberapa session uji di riwayat Devin CLI pengguna (judul seperti
+  "Reply with exactly: pong…", "Create always-test.txt…", folder `proj*` di scratchpad). Session uji Fase 3 untuk hapus sudah
+  dihapus; sisanya bisa dihapus dari app (menu session › Delete, yang kini juga menghapus di Devin).
+- Login Devin asli (logout → Sign in lewat app) tidak diuji agar login pengguna tidak terputus; jalurnya diuji dengan agent palsu.
+- Session terkunci (Devin.app membuka session yang sama) belum diuji langsung; kodenya menolak prompt (409) dan hapus (409).
+- Entri plugin tidak menampilkan pesan kegagalan di barisnya (ditulis ke log `[acp]`); menu "Retry" belum ada — Authenticate/Sign in
+  memanggil `connect`, yang menyalakan ulang jembatan yang gagal.
+- Hanya Devin; preset agent lain dan pemilihan model/mode (`config_option`) tetap Fase 4.
+- Ditunda dari review sebelumnya: m6 (keluaran tool belum masuk anggaran), m8 (salinan berat di event loop), beberapa nit.
+
+### Perbaikan setelah review Fase 3 — 4 Des 2026
+
+Review Mythos 5.2 High atas kode Fase 3 (5 Major, 11 Minor) dan dua item tertunda dari review sebelumnya; diperbaiki langsung.
+
+| Temuan | Perbaikan |
+|---|---|
+| M1 quit normal / disable / `kill` plugin memakai SIGTERM, jalur keluar rapi tak jalan | \`admin::watch_signals\` (\`signal-hook\`, Unix): SIGTERM/SIGINT/SIGHUP → \`Event::Quit\`. Plugin: efek \`kill\` menutup stdin dulu, \`Kill()\` hanya bila masih jalan setelah 4 s; \`ctx.Disposing\` → \`dispose\` + \`source.Withdraw()\`. Windows (\`TerminateProcess\`) tetap hanya rapi lewat stdin |
+| M2 turn dibatalkan tapi keluar sebelum selesai; prompt baru saat closing | \`quit()\`: gate \`Stopped{resume:false}\`, \`Cancel{deadline: now}\` lalu \`Tick(now)\` seketika (turn selesai, balasan parsial + \`idle\` tersimpan); route menolak non-GET dengan 503 selama closing |
+| M3 \`watch_stdin\` selalu aktif (run dev dengan stdin \`/dev/null\` langsung keluar) | \`Config.parent: Parent::{Stdin, Detached}\`; stdin diawasi hanya bila password datang dari stdin |
+| M4 cwd jembatan jadi "lokasi server" (\`/\` dari Finder; \`HOME\` kosong di Windows) | Lokasi = \`std::env::home_dir()\` (fallback cwd), dipakai \`/api/location\`, \`fs/list\` dan \`~\` |
+| M5 \`fs_list\` memblok event loop | Dilayani di thread koneksi HTTP (\`http::connection\`, setelah auth), fungsi bebas \`payload::fs_list\` |
+| m1 \`Life\` bukan mesin eksplisit | \`Life::{Serving, Closing{deadline, open}, Ended}\` + \`step_life\`/\`LifeEvent\`/\`LifeEffect\`; \`session/close\` terjawab → \`Closed\`; dispatch status agent lewat \`match\`, bukan string |
+| m2 \`AuthStart\` dari Ready | Hanya dari \`AuthRequired\`; \`POST /acp/authenticate\` saat Ready → 204 |
+| m3 \`auth_required\` dari load/prompt; list gagal mengunci 30 s | \`auth_needed()\` di \`on_loaded\` dan \`on_prompt_done\`; list pertama gagal → \`NotFetched\` |
+| m4 pesan gagal sign-in hilang | \`AuthRequired { reason: AuthReason::{Asked, Failed(String)} }\` dipakai \`why()\`; plugin mencatat gagal sign-in |
+| m5 delete | Cek \`caps\`/ready dulu baru cancel; inbox ditarik (\`session.inbox.cancelled\`) dan gate dihentikan; \`forget\` membuang dari antrean load + \`pump_loads\`; keputusan R9 (tanpa baca ulang \`isLocked\` / \`session/close\`) dicatat di kode |
+| m6 symlink ke folder | Dilaporkan sebagai folder |
+| m7 plugin tanpa restart; Devin tak terpasang → error tiap launch | Jembatan yang pernah up lalu mati dinyalakan ulang (maks 2× berturut, jeda 2/4 s); "could not start" → state \`absent\` (tidak di-list, log biasa) |
+| m8 Memo baris | Kunci memuat \`healthy/checking/incompatible/version\` |
+| m9 baris port terpotong antar chunk | Sisa baris per stream disimpan |
+| m10 direktori relatif | 400 |
+| m11 create gagal karena sign-in | Pesan \`why()\` agent |
+| Nit | \`reason()\` 501/502/504; komentar batas proses untuk \`var_os("RUNE_DIRS_ROOT")\` |
+| m6 lama (keluaran tool) | \`Tool::spend_output\`: keluaran yang selesai dihitung ke anggaran pesan (shell dua kali); lewat anggaran → 4 KB terakhir |
+| m8 lama (salinan keluaran) | Progres shell dibandingkan dengan digest, bukan salinan 256 KB |
+
+Tetap terbuka: locale plugin hanya \`en\` (fallback aman, isi sebelum PR); tombstone \`deleted\` terus tumbuh; Windows tanpa penanganan sinyal.
+
+**Verifikasi:**
+- Run dev (password env, stdin \`/dev/null\`) tetap hidup; \`/api/location\` = \`~\`; direktori relatif → 400.
+- SIGTERM saat turn streaming → keluar 0 dalam 172 ms; store berisi \`user\`, \`assistant:error\`, \`idle:interrupted\`; peta \`idle ≥ busy\`; tidak ada \`devin acp\` tersisa.
+- \`fs/list\` saat turn streaming → 200 dalam 0 ms.
+- Regresi Fase 2 (keamanan, izin, Stop) dan Fase 3 (status, hapus di Devin, quit lewat stdin, login dengan agent palsu) lolos.
+- App (Drive, terisolasi): plugin menjalankan jembatan; quit normal dan crash → bersih; Add project → chat ("pong from devin.") → restart → session lama + riwayat tampil.
+- Jembatan di-kill saat app jalan → plugin mencatat "the bridge ended, starting it again" dan menjalankan jembatan baru.
+- \`cargo clippy -p acp-bridge --all-targets -- -D warnings\` bersih; guardrails 11/11.
+
+## Fase 2.5 — Review changes dan file viewer — 4 Des 2026
+
+Dikerjakan langsung oleh Claude atas permintaan pengguna. Commit `a91570c7` (dan perbaikan di commit Fase 4).
+
+- **`crates/acp-bridge/src/files.rs`** (baru): semua dilayani di thread koneksi HTTP, tidak pernah di event loop, dengan `git` dan disk pengguna, bentuk sesuai rekaman `opencode serve` 2.3.2 pada repo uji:
+  - `GET /api/fs/read/<path>` → isi file (`application/octet-stream`), `FileNotFoundError` 404, batas 256 MiB.
+  - `GET /api/fs/find` → file (dan folder kecuali `type=file`) dari `git ls-files` (atau walk terbatas di luar git), peringkat: awalan nama, nama, path, huruf berurutan.
+  - `GET /api/fs/list` → kini **relatif terhadap lokasi** seperti server asli (pohon file membutuhkannya); entri di luar lokasi tetap absolut (pemilih folder).
+  - `GET /api/vcs` → `{provider: "git", branch: {current, default}}`; `vcs/status`; `vcs/diff` (`mode=working|branch`, `untracked=folders`); `vcs/branch`.
+  - `GET /api/session/:id/diff?from=` → diff per turn dari part `edit`/`write` yang tersimpan (`git diff --no-index` di thread sendiri).
+  - `/api/location` → `project.vcs = "git"` untuk folder git (Review membacanya).
+- **Verifikasi:** respons jembatan dibandingkan dengan rekaman server asli (vcs, status, diff 3 mode, branch, read relatif/absolut/404, find, location); diff per turn dengan edit Devin asli (`calc.py` modified, `notes.md` added). UI (Drive): setelah Devin mengedit `hello.py` di proyek git, panel **Review** menampilkan "Files Changed 1", Git changes +1 −1 dan diff split; **Open file** menampilkan pohon proyek (`.git`, `hello.py` bertanda M) dan isi file dengan syntax highlight; composer menampilkan branch `main`.
+
+## Fase 4 — Model, thinking dan mode Devin — 4 Des 2026
+
+- **`crates/acp-bridge/src/config.rs`** (baru):
+  - Katalog dari `configOptions` ACP (kategori `model`, `thought_level`, `mode`): mesin `CatalogState::{Unknown, Probing{rpc}, Known}`. Dipelajari dari setiap `session/new` dan probe sekali (`session/new` di home lalu `session/delete` seketika), disimpan di peta (beserta default) agar start berikutnya langsung tersedia.
+  - `/api/model` → 122 model Devin, tiap tingkat thinking sebagai *variant*; `/api/agent` → mode Devin sebagai agent dengan id dari namanya (`code`, `smart`, `ask`, `plan`, `bypass-permissions`; dipetakan balik ke `accept-edits` dst.). Keduanya, dan `/api/config`, menunggu katalog ≤ 8 s.
+  - **Default Devin:** `/api/config` memberi satu dokumen `{info: {model: "devin/<default>"}}` dan default diletakkan pertama, sehingga composer yang tidak disentuh memakai model default Devin pengguna (bukan model pertama di daftar).
+  - Pilihan per session: `SessionConfig { current, wanted, sync }`, mesin `Sync::{Synced, Sending}`. `POST …/model` dan `…/agent` (dan `POST /api/session`) menyimpan pilihan; sebelum prompt dikirim, pilihan yang berbeda dikirim **satu per satu** (model → thinking → mode) dengan `session/set_config_option`, dan balasan HTTP menunggu agent selesai, jadi prompt berikutnya pasti memakainya. Nilai yang ditolak agent (thinking yang tak didukung model) dibatalkan hanya untuk opsi itu.
+  - `config_option_update`/`current_mode_update` (live maupun replay) memperbarui pilihan session; `/api/session/:id`, `step.started` dan halaman memakai mode/model yang benar-benar dipakai.
+- **Verifikasi (log RPC):** urutan `session/new → set model → set thought_level (ditolak untuk SWE-2 Flash, dibatalkan) → set mode=ask → session/prompt`; turn berjalan sebagai `ask swe-2-flash-medium`; ganti di session aktif (SWE-2.1 / high / code) terkirim sebelum prompt berikutnya; probe dihapus dari Devin. UI: pemilih model menampilkan grup Devin + submenu Thinking (Default…Max); pemilih agent menampilkan Code/Smart/Ask/Plan/Bypass Permissions; draft baru memakai **Fusion (GPT-6.2 Sol High Thinking + SWE-2 Medium)** (default Devin pengguna) dan Devin menjawab.
+- **Temuan saat uji:** versi pertama memilih model pertama di daftar ("Adaptive") untuk session baru — itu memakai kuota Devin, bukan paket ChatGPT pengguna, dan **kuota mingguan Devin pengguna habis** (pesan error Devin tampil rapi di timeline). Diperbaiki dengan default dari `/api/config`. Versi pertama juga mengirim set config bersamaan sehingga snapshot basi menimpa mode; diperbaiki dengan pengiriman berurutan.
+
+**Regresi setelah Fase 2.5/4:** keamanan + izin + Stop (fase2), Allow always / Stop+reply 404 / Halted (fase21), hapus di Devin / quit lewat stdin / login agent palsu (fase3), mode dev / SIGTERM di tengah turn (fixes4), file+git (files25), alur UI Add project → chat → restart → riwayat — semuanya lolos. `cargo clippy -p acp-bridge --all-targets -- -D warnings` bersih; guardrails 11/11.
+
+**Terbuka:** ditutup di bagian berikut.
+
+## Item terbuka ditutup — 4 Des 2026
+
+| Item | Perbaikan | Bukti |
+|---|---|---|
+| **Speed Devin** | Opsi \`speed\` Devin (\`standard\`, \`fast\`) masuk katalog; tiap model mendapat entri \`<model>@fast\` dengan \`experimental.speed {base, id, faster: true}\`, sehingga app menampilkannya sebagai kecepatan model itu (\`crates/session-view/src/pickers/speed.rs\`). Pilihan dipetakan ke \`set_config_option(speed)\` (urutan: model → thinking → speed → mode); default speed ikut di \`/api/config\` | Log RPC: \`speed=fast\`, lalu \`speed=standard\`; \`/api/session/:id\` menampilkan \`…@fast\`. UI: \`/speed\` ("Switch to the next model speed") memunculkan pill **Fast** di composer (pill disembunyikan saat standard, seperti app resmi) |
+| **Locale plugin** | \`plugins/acp/locales\` kini 63 bahasa (set yang sama dengan plugin WSL); placeholder \`{{…}}\` dicek otomatis; nama produk/protokol (ACP, Devin, Agent Client Protocol) tidak diterjemahkan | 62 file baru, 0 placeholder salah; plugin termuat tanpa error |
+| **Tombstone tumbuh** | Setiap daftar \`session/list\` yang terbaca lengkap (halaman terakhir, tidak terpotong batas) membuang tombstone untuk session yang tidak lagi dimiliki agent (\`Bridge::list_seen\`) | Hapus session → 1 tombstone; jembatan baru membaca daftar lengkap → 0 |
+| **Windows / crash** | (a) Di Windows peta ditulis langsung (bukan per tick), karena \`TerminateProcess\` tak bisa ditangani. (b) Di semua OS, transkrip yang dibaca ulang dengan turn terbuka ditutup: balasan asisten → error \`aborted\`, tool terbuka → gagal, dan \`idle:interrupted\` ditambahkan; juga bila hanya prompt yang sempat tersimpan (peta mencatat session sedang berjalan). \`meta.idle\`/\`outcome\` diperbarui | \`SIGKILL\` jembatan di tengah streaming → restart: halaman \`idle:interrupted, user\`, info \`outcome: interrupted\`, \`idle ≥ busy\` |
+| **Ditemukan saat uji** | Hapus session tepat setelah jembatan menyala menjawab 501 (kemampuan agent belum diketahui): kini menunggu agent siap (\`Wait::DeleteWhenReady\`, ≤ 12 s), cek "siap" sebelum "didukung" | Hapus setelah restart → 204 |
+
+Regresi lolos (fase2, fase21, fase3, fixes4, files25, alur UI Add project → chat → restart → riwayat). Prompt uji memakai model default Devin (Fusion GPT) agar tidak menyentuh kuota Devin pengguna.
+
+## Sinkron upstream, arsip, dan merge ke `dev` — 4 Des 2026
+
+- `upstream/dev` (21 commit, termasuk pin Rune `e04d8e99`, fitur arsip/Unarchive di sidebar dan switcher, revert Justified text) digabung ke `feat/acp-client` **tanpa konflik**.
+- Upstream kini memakai `GET /api/session?archived=true` (Show archived) dan Unarchive. Jembatan mendukung arsip: `PATCH /api/session/:id {archived}` disimpan di peta (`Meta.archived`, `time.archived`), event `session.archived` / `session.unarchived`, daftar arsip terpisah dari daftar biasa. Diuji: arsip → pindah ke daftar arsip; unarchive → kembali.
+- Regresi setelah merge: fase2, fase3, alur UI (Add project → chat → restart → riwayat) lolos; guardrails 11/11; clippy `acp-bridge` bersih.
+- `dev` di fork disamakan dengan `upstream/dev`, lalu `feat/acp-client` digabung ke `dev` lewat PR.
+
+**Sinkron rutin berikutnya:** `git fetch upstream && git checkout dev && git merge upstream/dev && git push origin dev`. Perubahan fork ini sebagian besar file baru (`crates/acp-bridge`, `plugins/acp`, `docs/acp-*`) ditambah 3 edit kecil (`apps/desktop/src/lib.rs`, `launch/acp_bridge.rs` + `launch/mod.rs`, `plugin_host/services/process.rs`), jadi konflik jarang. Setelah merge, periksa endpoint baru yang dipakai app (`git diff <lama>..upstream/dev | grep '"/api/'`) dan jalankan uji regresi.

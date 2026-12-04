@@ -1,0 +1,10 @@
+{
+  "source.title": "Agentes (ACP)",
+  "label": "ACP",
+  "error.exited": "El puente ACP se cerró (código {{code}}){{output}}",
+  "error.noPort": "El puente ACP no se inició en {{timeout}} s",
+  "error.healthTimeout": "El puente ACP no respondió en {{timeout}} s",
+  "error.settleTimeout": "{{name}} no se inició en {{timeout}} s",
+  "agent.devin": "Devin",
+  "row.detail": "Devin CLI mediante el Agent Client Protocol"
+}

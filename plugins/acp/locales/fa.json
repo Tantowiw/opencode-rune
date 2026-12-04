@@ -1,0 +1,10 @@
+{
+  "source.title": "عامل‌ها (ACP)",
+  "label": "ACP",
+  "error.exited": "پل ACP بسته شد (کد {{code}}){{output}}",
+  "error.noPort": "پل ACP ظرف {{timeout}} ثانیه شروع نشد",
+  "error.healthTimeout": "پل ACP ظرف {{timeout}} ثانیه پاسخ نداد",
+  "error.settleTimeout": "{{name}} ظرف {{timeout}} ثانیه شروع نشد",
+  "agent.devin": "Devin",
+  "row.detail": "Devin CLI از طریق Agent Client Protocol"
+}

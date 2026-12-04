@@ -1,0 +1,10 @@
+{
+  "source.title": "Агенти (ACP)",
+  "label": "ACP",
+  "error.exited": "Міст ACP завершив роботу (код {{code}}){{output}}",
+  "error.noPort": "Міст ACP не запустився за {{timeout}} с",
+  "error.healthTimeout": "Міст ACP не відповів за {{timeout}} с",
+  "error.settleTimeout": "{{name}} не запустився за {{timeout}} с",
+  "agent.devin": "Devin",
+  "row.detail": "Devin CLI через Agent Client Protocol"
+}

@@ -1,0 +1,10 @@
+{
+  "source.title": "Agen (ACP)",
+  "label": "ACP",
+  "error.exited": "Jembatan ACP berhenti (kode {{code}}){{output}}",
+  "error.noPort": "Jembatan ACP tidak mulai dalam {{timeout}} dtk",
+  "error.healthTimeout": "Jembatan ACP tidak menjawab dalam {{timeout}} dtk",
+  "error.settleTimeout": "{{name}} tidak mulai dalam {{timeout}} dtk",
+  "agent.devin": "Devin",
+  "row.detail": "Devin CLI lewat Agent Client Protocol"
+}

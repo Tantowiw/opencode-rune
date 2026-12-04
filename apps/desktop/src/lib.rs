@@ -353,6 +353,8 @@ pub fn run_native() {
     telemetry::launched();
     launch::attach_console();
     askpass::run_if_asked();
+    // `--acp-bridge`: the ACP bridge process (`docs/acp-plan.md`), before storage and windows.
+    launch::acp_bridge::run_if_asked();
     init_features();
     #[cfg(windows)]
     updater::apply::run_if_asked();

@@ -1,0 +1,10 @@
+{
+  "source.title": "ایجنٹس (ACP)",
+  "label": "ACP",
+  "error.exited": "ACP برج بند ہو گیا (کوڈ {{code}}){{output}}",
+  "error.noPort": "ACP برج {{timeout}} سیکنڈ میں شروع نہیں ہوا",
+  "error.healthTimeout": "ACP برج نے {{timeout}} سیکنڈ میں جواب نہیں دیا",
+  "error.settleTimeout": "{{name}} {{timeout}} سیکنڈ میں شروع نہیں ہوا",
+  "agent.devin": "Devin",
+  "row.detail": "Agent Client Protocol کے ذریعے Devin CLI"
+}

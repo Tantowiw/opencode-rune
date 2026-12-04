@@ -1,0 +1,10 @@
+{
+  "source.title": "Aģenti (ACP)",
+  "label": "ACP",
+  "error.exited": "ACP tilts beidza darbu (kods {{code}}){{output}}",
+  "error.noPort": "ACP tilts nepalaidās {{timeout}} s laikā",
+  "error.healthTimeout": "ACP tilts neatbildēja {{timeout}} s laikā",
+  "error.settleTimeout": "{{name}} nepalaidās {{timeout}} s laikā",
+  "agent.devin": "Devin",
+  "row.detail": "Devin CLI caur Agent Client Protocol"
+}

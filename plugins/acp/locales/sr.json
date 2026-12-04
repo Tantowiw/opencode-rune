@@ -1,0 +1,10 @@
+{
+  "source.title": "Агенти (ACP)",
+  "label": "ACP",
+  "error.exited": "ACP мост се затворио (код {{code}}){{output}}",
+  "error.noPort": "ACP мост се није покренуо за {{timeout}} с",
+  "error.healthTimeout": "ACP мост није одговорио за {{timeout}} с",
+  "error.settleTimeout": "{{name}} се није покренуо за {{timeout}} с",
+  "agent.devin": "Devin",
+  "row.detail": "Devin CLI преко Agent Client Protocol-а"
+}

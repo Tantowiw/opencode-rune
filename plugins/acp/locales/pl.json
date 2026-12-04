@@ -1,0 +1,10 @@
+{
+  "source.title": "Agenci (ACP)",
+  "label": "ACP",
+  "error.exited": "Mostek ACP zakończył działanie (kod {{code}}){{output}}",
+  "error.noPort": "Mostek ACP nie uruchomił się w ciągu {{timeout}} s",
+  "error.healthTimeout": "Mostek ACP nie odpowiedział w ciągu {{timeout}} s",
+  "error.settleTimeout": "{{name}} nie uruchomił się w ciągu {{timeout}} s",
+  "agent.devin": "Devin",
+  "row.detail": "Devin CLI przez Agent Client Protocol"
+}

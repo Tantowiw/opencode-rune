@@ -1,0 +1,10 @@
+{
+  "source.title": "အေးဂျင့်များ (ACP)",
+  "label": "ACP",
+  "error.exited": "ACP တံတား ရပ်သွားသည် (ကုဒ် {{code}}){{output}}",
+  "error.noPort": "ACP တံတား {{timeout}} စက္ကန့်အတွင်း မစတင်ပါ",
+  "error.healthTimeout": "ACP တံတား {{timeout}} စက္ကန့်အတွင်း မတုံ့ပြန်ပါ",
+  "error.settleTimeout": "{{name}} {{timeout}} စက္ကန့်အတွင်း မစတင်ပါ",
+  "agent.devin": "Devin",
+  "row.detail": "Agent Client Protocol မှတစ်ဆင့် Devin CLI"
+}

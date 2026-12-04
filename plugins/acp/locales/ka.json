@@ -1,0 +1,10 @@
+{
+  "source.title": "აგენტები (ACP)",
+  "label": "ACP",
+  "error.exited": "ACP ხიდი დაიხურა (კოდი {{code}}){{output}}",
+  "error.noPort": "ACP ხიდი არ ჩაირთო {{timeout}} წმ-ში",
+  "error.healthTimeout": "ACP ხიდმა არ უპასუხა {{timeout}} წმ-ში",
+  "error.settleTimeout": "{{name}} არ ჩაირთო {{timeout}} წმ-ში",
+  "agent.devin": "Devin",
+  "row.detail": "Devin CLI Agent Client Protocol-ით"
+}

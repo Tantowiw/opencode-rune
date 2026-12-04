@@ -1,0 +1,10 @@
+{
+  "source.title": "Агентууд (ACP)",
+  "label": "ACP",
+  "error.exited": "ACP гүүр зогслоо (код {{code}}){{output}}",
+  "error.noPort": "ACP гүүр {{timeout}} с-ийн дотор эхэлсэнгүй",
+  "error.healthTimeout": "ACP гүүр {{timeout}} с-ийн дотор хариулсангүй",
+  "error.settleTimeout": "{{name}} {{timeout}} с-ийн дотор эхэлсэнгүй",
+  "agent.devin": "Devin",
+  "row.detail": "Agent Client Protocol-оор Devin CLI"
+}

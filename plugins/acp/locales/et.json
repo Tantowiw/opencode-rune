@@ -1,0 +1,10 @@
+{
+  "source.title": "Agendid (ACP)",
+  "label": "ACP",
+  "error.exited": "ACP sild lõpetas töö (kood {{code}}){{output}}",
+  "error.noPort": "ACP sild ei käivitunud {{timeout}} s jooksul",
+  "error.healthTimeout": "ACP sild ei vastanud {{timeout}} s jooksul",
+  "error.settleTimeout": "{{name}} ei käivitunud {{timeout}} s jooksul",
+  "agent.devin": "Devin",
+  "row.detail": "Devin CLI Agent Client Protocoli kaudu"
+}
