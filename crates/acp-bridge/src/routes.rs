@@ -10,7 +10,6 @@ use crate::http::{Reply, Request, Response};
 use crate::ids;
 use crate::link::{Creating, Link};
 use crate::list::Query;
-use crate::rpc::Purpose;
 use crate::session::{Record, Revert, Session, Transcript, key};
 
 /// How long an operation waits for the agent: under the app's 15 s write timeout, so the app
@@ -47,7 +46,9 @@ impl Bridge {
                 None => Response::error(404, "Session not found"),
             },
             ("PATCH", ["api", "session", sid]) => self.patch(sid, &req.json()),
-            ("DELETE", ["api", "session", sid]) => self.delete(sid),
+            ("DELETE", ["api", "session", sid]) => return self.delete(sid, reply),
+            ("GET", ["acp", "status"]) => Response::ok(self.acp_status()),
+            ("POST", ["acp", "authenticate"]) => return self.authenticate(reply),
             ("GET", ["api", "session", sid, "message"]) => return self.messages(sid, &req, reply),
             ("GET", ["api", "session", sid, "message", mid]) => {
                 self.ensure_transcript(sid);
@@ -80,6 +81,7 @@ impl Bridge {
             ("DELETE", ["api", "session", sid, "revert"]) => self.revert_clear(sid),
             ("GET", ["api", "form" | "command" | "shell" | "mcp"]) => located(self, json!([])),
             ("GET", ["api", "fs", "find"]) => located(self, json!([])),
+            ("GET", ["api", "fs", "list"]) => self.fs_list(dir, req.q("path")),
             ("GET", ["api", "vcs"]) => located(self, json!({ "branch": {} })),
             ("GET", ["api", "experimental", "usage", "limits"]) => located(self, Value::Null),
             ("GET", ["api", "worktree"]) => Response::ok(json!([])),
@@ -136,6 +138,11 @@ impl Bridge {
             return;
         }
         let directory = body["location"]["directory"].as_str().filter(|d| !d.is_empty()).map_or_else(|| self.cwd.clone(), str::to_owned);
+        // The agent takes any `cwd` (Devin made a session in a folder that didn't exist): refuse it here.
+        if !std::path::Path::new(&directory).is_dir() {
+            reply.send(Response::error(400, &format!("No folder at {directory}"))).ok();
+            return;
+        }
         let now = ids::now_ms();
         let mut meta = self.meta(&directory);
         (meta.created, meta.updated) = (now, now);
@@ -185,28 +192,6 @@ impl Bridge {
             self.rename(sid, title);
         }
         self.sessions.get(sid).map_or_else(|| Response::error(404, "Session not found"), |s| Response::ok(json!({ "data": s.info(&self.name) })))
-    }
-
-    /// Deletes the session from the app: the bridge forgets it (and its transcript) and closes it
-    /// in the agent; the agent's own history stays until R9 (`session/delete`, Fase 3).
-    fn delete(&mut self, sid: &str) -> Response {
-        // A running turn is cancelled first: the agent stops, waiting permissions are answered
-        // `cancelled` (contract R9).
-        if self.sessions.get(sid).is_some_and(|s| s.turn.stoppable()) {
-            self.turn_event(sid, crate::turn::TurnEvent::Cancel { deadline: std::time::Instant::now() });
-        }
-        let Some(s) = self.sessions.remove(sid) else { return Response::error(404, "Session not found") };
-        if let Some(acp) = s.acp() {
-            self.by_acp.remove(&acp);
-            self.deleted.insert(acp.clone());
-            if matches!(s.link, Link::Active { .. }) {
-                self.request("session/close", json!({ "sessionId": acp }), Purpose::Close, Some(Duration::from_secs(10)));
-            }
-        }
-        self.disk.remove_transcript(sid);
-        self.save_map_now();
-        self.emit_as(ids::ascending("evt"), "session.deleted", sid, false, json!({ "sessionID": sid }));
-        Response::Empty(204)
     }
 
     /// `POST …/view {idle}`: read up to `idle` (`crates/opencode-kit/src/session_ops.rs:44-47`).

@@ -38,6 +38,9 @@ pub enum Event {
     Http(Request, Reply),
     Agent(Incoming),
     Tick,
+    /// The bridge's stdin closed: its parent (the app's plugin, which keeps it open) is gone or
+    /// let it go. The bridge closes its sessions and ends.
+    Quit,
 }
 
 /// A reply the loop answers later, once its condition holds or its deadline passes.
@@ -50,6 +53,10 @@ pub enum Wait {
     List { query: crate::list::Query },
     /// `POST /api/experimental/session/:id/wait`: until the session is idle.
     Idle { sid: String },
+    /// `POST /acp/authenticate`: until the agent's sign-in ends.
+    Auth,
+    /// `DELETE /api/session/:id`: until the agent's `session/delete` (request `rpc`) answers.
+    Delete { sid: String, rpc: u64 },
 }
 
 struct Waiting {
@@ -83,6 +90,12 @@ pub struct Bridge {
     canon: HashMap<String, String>,
     /// The bridge's own folder: the answer to `/api/location` without a location.
     pub cwd: String,
+    /// What the agent said it supports in `initialize`.
+    pub caps: crate::admin::Caps,
+    /// Serving, or closing on the way out.
+    pub life: crate::admin::Life,
+    /// `session/delete` answers waiting for their deferred reply, by request id.
+    pub deletes: HashMap<u64, Result<(), String>>,
 }
 
 pub fn run(config: crate::Config, disk: Disk, listener: TcpListener, port: u16) -> i32 {
@@ -101,13 +114,18 @@ pub fn run(config: crate::Config, disk: Disk, listener: TcpListener, port: u16) 
             }
         })
         .ok();
+    crate::admin::watch_stdin(tx.clone());
     let mut bridge = Bridge::new(config, disk, tx);
     bridge.start_agent();
-    // The loop holds a sender itself, so it runs until the process is ended; leaving on stdin
-    // EOF or a vanished parent (and closing sessions on the way out) is Fase 3.
+    // The loop holds a sender itself: it ends when the bridge has closed (stdin EOF, then its
+    // sessions closed or their time up), not when the channel empties.
     for event in rx {
         bridge.handle(event);
+        if bridge.finished(Instant::now()) {
+            break;
+        }
     }
+    bridge.shutdown();
     0
 }
 
@@ -133,6 +151,9 @@ impl Bridge {
             map: MapSave::Saved,
             canon: HashMap::new(),
             cwd,
+            caps: crate::admin::Caps::default(),
+            life: crate::admin::Life::Serving,
+            deletes: HashMap::new(),
         };
         bridge.restore_map();
         bridge
@@ -166,6 +187,7 @@ impl Bridge {
             Event::Agent(Incoming::Line(msg)) => self.on_agent_line(msg),
             Event::Agent(Incoming::Eof) => self.agent_gone("its output closed".into()),
             Event::Agent(Incoming::WriteFailed(error)) => self.agent_gone(format!("writing to it failed: {error}")),
+            Event::Quit => self.quit(),
             Event::Tick => {
                 let now = Instant::now();
                 for (id, purpose, outcome) in self.rpc.tick(now) {
@@ -245,6 +267,9 @@ impl Bridge {
     pub fn on_outcome(&mut self, id: u64, purpose: Purpose, outcome: Outcome) {
         match purpose {
             Purpose::Initialize => {
+                if let Outcome::Answered(Ok(v)) = &outcome {
+                    self.caps = crate::admin::Caps::of(v);
+                }
                 let result = match outcome {
                     Outcome::Answered(r) => r,
                     Outcome::AgentGone | Outcome::TimedOut => Err(rpc::RpcError { code: -1, message: "no answer to initialize".into() }),
@@ -257,12 +282,15 @@ impl Bridge {
             Purpose::Prompt { sid } => self.on_prompt_done(&sid, id, outcome),
             Purpose::List => self.on_list(id, outcome),
             Purpose::Close => {}
+            Purpose::Authenticate => self.on_authenticated(outcome),
+            Purpose::Delete { sid } => self.on_deleted(id, &sid, outcome),
         }
     }
 
     pub fn agent_effect(&mut self, effect: AgentEffect) {
         match effect {
             AgentEffect::None => {}
+            AgentEffect::Authenticate => self.send_authenticate(),
             AgentEffect::Ready => {
                 self.want_list(Instant::now());
                 let creating: Vec<String> = self.sessions.values().filter(|s| matches!(s.link, Link::Creating(_))).map(|s| s.id.clone()).collect();
@@ -336,6 +364,8 @@ impl Bridge {
                 (late || unreachable || self.list.listed()).then(|| self.session_list(query))
             }
             Wait::Idle { sid } => (late || self.sessions.get(sid).is_none_or(|s| !s.running())).then_some(Response::Empty(204)),
+            Wait::Auth => self.auth_answer(late),
+            Wait::Delete { sid, rpc } => self.delete_answer(sid, *rpc, late),
         }
     }
 

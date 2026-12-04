@@ -135,6 +135,9 @@ impl Bridge {
         let page = match outcome {
             Outcome::Answered(Ok(v)) => v,
             other => {
+                if matches!(&other, Outcome::Answered(Err(e)) if e.auth_required()) {
+                    self.auth_needed();
+                }
                 eprintln!("acp-bridge: session/list: {other:?}");
                 let effect = step(&mut self.list, ListEvent::Failed { answered, now });
                 return self.list_effect(effect);

@@ -41,8 +41,10 @@ pub enum AgentState {
     Initializing { process: Process },
     /// Initialized: sessions can be made, loaded and prompted.
     Ready { process: Process },
-    /// The agent says it needs a sign-in before it makes sessions (handled in Fase 3).
+    /// The agent says it needs a sign-in before it makes sessions.
     AuthRequired { process: Process },
+    /// `authenticate` sent (the agent's own login flow, Devin's opens the browser).
+    Authenticating { process: Process },
     /// Gone (or never started), with why.
     Exited { reason: String },
 }
@@ -51,6 +53,10 @@ pub enum AgentEvent {
     Spawned { process: Process },
     Initialized(Result<Value, RpcError>),
     AuthNeeded,
+    /// The user asked to sign in (`POST /acp/authenticate`).
+    AuthStart,
+    /// `authenticate` answered.
+    Authenticated(Result<(), String>),
     Gone { reason: String },
 }
 
@@ -62,6 +68,8 @@ pub enum AgentEffect {
     Ready,
     /// Now unusable: fail what waits on it, and stop `stop` when the process is still around.
     Unusable { stop: Option<Process> },
+    /// Send `authenticate`.
+    Authenticate,
 }
 
 pub fn step(state: &mut AgentState, event: AgentEvent) -> AgentEffect {
@@ -74,7 +82,12 @@ pub fn step(state: &mut AgentState, event: AgentEvent) -> AgentEffect {
             (AgentState::Exited { reason: format!("initialize failed: {}", e.message) }, AgentEffect::Unusable { stop: Some(process) })
         }
         (AgentState::Ready { process }, AgentEvent::AuthNeeded) => (AgentState::AuthRequired { process }, AgentEffect::Unusable { stop: None }),
-        (AgentState::Initializing { process } | AgentState::Ready { process } | AgentState::AuthRequired { process }, AgentEvent::Gone { reason }) => {
+        // Signing in is offered when the agent asked for it, and also when it is Ready (a sign-in
+        // the agent hasn't asked for yet, or a second account): either way the agent runs its flow.
+        (AgentState::AuthRequired { process } | AgentState::Ready { process }, AgentEvent::AuthStart) => (AgentState::Authenticating { process }, AgentEffect::Authenticate),
+        (AgentState::Authenticating { process }, AgentEvent::Authenticated(Ok(()))) => (AgentState::Ready { process }, AgentEffect::Ready),
+        (AgentState::Authenticating { process }, AgentEvent::Authenticated(Err(_))) => (AgentState::AuthRequired { process }, AgentEffect::None),
+        (AgentState::Initializing { process } | AgentState::Ready { process } | AgentState::AuthRequired { process } | AgentState::Authenticating { process }, AgentEvent::Gone { reason }) => {
             (AgentState::Exited { reason }, AgentEffect::Unusable { stop: Some(process) })
         }
         (AgentState::Spawning, AgentEvent::Gone { reason }) => (AgentState::Exited { reason }, AgentEffect::Unusable { stop: None }),
@@ -91,13 +104,24 @@ impl AgentState {
 
     /// Whether work that waits for `Ready` can still hope for it.
     pub fn pending(&self) -> bool {
-        matches!(self, AgentState::Spawning | AgentState::Initializing { .. })
+        matches!(self, AgentState::Spawning | AgentState::Initializing { .. } | AgentState::Authenticating { .. })
+    }
+
+    /// Where it stands, for `GET /acp/status` (the plugin's server entry follows it).
+    pub fn status(&self) -> &'static str {
+        match self {
+            AgentState::Spawning | AgentState::Initializing { .. } => "starting",
+            AgentState::Ready { .. } => "ready",
+            AgentState::AuthRequired { .. } => "auth",
+            AgentState::Authenticating { .. } => "authenticating",
+            AgentState::Exited { .. } => "failed",
+        }
     }
 
     /// The running process, in the states that have one.
     pub fn process(&self) -> Option<&Process> {
         match self {
-            AgentState::Initializing { process } | AgentState::Ready { process } | AgentState::AuthRequired { process } => Some(process),
+            AgentState::Initializing { process } | AgentState::Ready { process } | AgentState::AuthRequired { process } | AgentState::Authenticating { process } => Some(process),
             AgentState::Spawning | AgentState::Exited { .. } => None,
         }
     }
@@ -107,7 +131,8 @@ impl AgentState {
         match self {
             AgentState::Spawning | AgentState::Initializing { .. } => format!("{title} is starting"),
             AgentState::Ready { .. } => format!("{title} is unavailable"),
-            AgentState::AuthRequired { .. } => format!("{title} needs you to sign in (run `devin auth login`)"),
+            AgentState::AuthRequired { .. } => format!("{title} needs you to sign in (Sign in on its server)"),
+            AgentState::Authenticating { .. } => format!("{title} is signing in"),
             AgentState::Exited { reason } => format!("{title} stopped ({reason})"),
         }
     }

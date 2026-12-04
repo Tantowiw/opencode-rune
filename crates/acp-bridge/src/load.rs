@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::agent::{self, AgentEvent};
 use crate::bridge::Bridge;
 use crate::link::{self, Link, LinkEffect, LinkEvent, Loading};
 use crate::rpc::{Outcome, Purpose};
@@ -68,8 +67,7 @@ impl Bridge {
             Outcome::Answered(Ok(v)) => v["sessionId"].as_str().map(str::to_owned).ok_or_else(|| "no sessionId in session/new".to_owned()),
             Outcome::Answered(Err(e)) => {
                 if e.auth_required() {
-                    let effect = agent::step(&mut self.agent, AgentEvent::AuthNeeded);
-                    self.agent_effect(effect);
+                    self.auth_needed();
                 }
                 Err(e.message)
             }

@@ -24,6 +24,10 @@ pub enum Purpose {
     Prompt { sid: String },
     List,
     Close,
+    /// `authenticate` (`POST /acp/authenticate`).
+    Authenticate,
+    /// `session/delete` for an app delete (R9).
+    Delete { sid: String },
 }
 
 #[derive(Clone, Debug)]
@@ -112,6 +116,11 @@ impl Rpc {
     pub fn tick(&mut self, now: Instant) -> Vec<(u64, Purpose, Outcome)> {
         let ended: Vec<(u64, Outcome)> = self.pending.iter().filter_map(|(id, call)| step(call, CallEvent::Tick(now)).map(|o| (*id, o))).collect();
         ended.into_iter().filter_map(|(id, outcome)| self.pending.remove(&id).map(|call| (id, call.purpose, outcome))).collect()
+    }
+
+    /// Whether a call matching `f` is still pending.
+    pub fn waiting_for(&self, f: impl Fn(&Purpose) -> bool) -> bool {
+        self.pending.values().any(|call| f(&call.purpose))
     }
 
     /// Every pending call, when the agent is gone.
