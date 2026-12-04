@@ -23,6 +23,8 @@ pub struct Replay {
     open: Open,
     /// Tool calls of the open assistant message.
     tools: Vec<Tool>,
+    /// Tool input bytes the open assistant message may still carry.
+    budget: usize,
 }
 
 #[derive(Debug, Default)]
@@ -78,15 +80,13 @@ impl Replay {
                     }
                     None => return,
                 };
-                tool.merge(update);
+                let events = tool.merge(update);
                 // Replayed diffs are empty (contract K14): without them an edit is just its row.
                 if tool.raw["diffs"].as_array().is_some_and(|d| d.iter().all(|d| d["newText"].as_str().is_none_or(str::is_empty))) {
                     tool.raw["diffs"] = Value::Null;
                 }
-                match update["status"].as_str() {
-                    Some("completed") => drop(tools::step(&mut tool.state, ToolEvent::Complete)),
-                    Some("failed") => drop(tools::step(&mut tool.state, ToolEvent::Fail)),
-                    _ => {}
+                for event in events {
+                    tools::step(&mut tool.state, event);
                 }
                 self.write_tool(index, &tool, at);
                 self.tools.push(tool);
@@ -100,20 +100,21 @@ impl Replay {
         let Some(content) = self.messages[index]["content"].as_array_mut() else { return };
         for (n, (name, input)) in tool.describe(&[]).into_iter().enumerate() {
             let id = tool.part_id(n);
-            let mut state = json!({ "status": "running", "input": input });
+            // A part already written keeps its input; a new one spends from the budget.
+            let input = match content.iter().find(|p| p["id"] == id.as_str()) {
+                Some(part) => part["state"]["input"].clone(),
+                None => tools::fit(input, &mut self.budget),
+            };
+            let mut state = json!({ "status": tool.status(), "input": input });
             match tool.state {
-                ToolState::Completed => {
-                    state["status"] = "completed".into();
-                    state["metadata"] = tool.metadata(&name, true);
+                ToolState::Completed { .. } => {
+                    state["metadata"] = tool.metadata(&name);
                     if !tool.output.is_empty() {
                         state["content"] = json!([{ "type": "text", "text": tool.output }]);
                     }
                 }
-                ToolState::Failed | ToolState::Cancelled => {
-                    state["status"] = "error".into();
-                    state["error"] = tool.error(tool.state == ToolState::Cancelled);
-                }
-                ToolState::Pending | ToolState::Running => {}
+                ToolState::Failed { .. } | ToolState::Cancelled => state["error"] = tool.error(),
+                ToolState::Pending | ToolState::Running { .. } => {}
             }
             let part = json!({ "type": "tool", "id": id, "name": name, "executed": false, "state": state, "time": { "created": at } });
             match content.iter_mut().find(|p| p["id"] == id.as_str()) {
@@ -137,6 +138,7 @@ impl Replay {
         }));
         let index = self.messages.len() - 1;
         self.open = Open::Assistant { index };
+        self.budget = tools::MESSAGE_BUDGET;
         index
     }
 

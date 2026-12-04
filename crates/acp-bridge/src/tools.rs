@@ -5,39 +5,50 @@
 //! Devin's diffs carry whole files (`oldText`/`newText`), its `rawInput` the edit's snippet
 //! (`old_string`/`new_string`); its own tool name is in `_meta["cognition.ai/inferenceToolName"]`
 //! (contract K8). An edit becomes `edit {path, oldString, newString}` with the whole texts when
-//! both are at most [`WHOLE_LIMIT`] (the app diffs them itself, `crates/session-view/src/tools/
-//! files.rs:135-156`), else the snippet; a new file `write {path, content}`; several diffs several
-//! `edit`/`write` parts. No unified diff is made here.
+//! both are at most [`PART_LIMIT`] (the app diffs them itself, `crates/session-view/src/tools/
+//! files.rs:135-156`), else the snippet when that fits, else `{path}`; a new file `write {path,
+//! content}` with the same limit; several diffs several parts. No unified diff is made here.
+//! Each assistant message spends at most [`MESSAGE_BUDGET`] on tool inputs; past it, parts carry
+//! only what names them (path, command, URL, pattern).
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
-/// Largest whole file sent as an edit's texts.
-const WHOLE_LIMIT: usize = 256 * 1024;
+/// Largest text (a whole file, a written file's content, any input) a part carries.
+pub const PART_LIMIT: usize = 256 * 1024;
+/// Tool input bytes one assistant message may carry.
+pub const MESSAGE_BUDGET: usize = 4 * 1024 * 1024;
+/// Largest tool output kept.
+const OUTPUT_LIMIT: usize = 256 * 1024;
+/// Longest naming string a slimmed part keeps.
+const NAME_LIMIT: usize = 1024;
 
-/// A call's life (state machine 6): `Pending → Running → Completed / Failed / Cancelled`.
+/// A call's life (state machine 6). Each state carries what is known in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolState {
     Pending,
-    Running,
-    Completed,
-    Failed,
+    /// Running; `exit` once its command reported one.
+    Running { exit: Option<i64> },
+    Completed { exit: Option<i64> },
+    /// `rejected`: the user refused it in the permission dock.
+    Failed { rejected: bool },
     Cancelled,
 }
 
+#[derive(Clone, Copy, Debug)]
 pub enum ToolEvent {
     /// The agent runs it (`in_progress`).
     Run,
-    /// `completed`.
+    /// Its command exited with this code (`_meta.terminal_exit`).
+    Exited(i64),
     Complete,
-    /// `failed`; `rejected` when the user (or the bridge for them) refused it.
-    Fail,
-    /// The turn ended with the call still open.
+    Fail { rejected: bool },
+    /// The turn ended, or was stopped, with the call still open.
     Cancel,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolEffect {
-    /// `session.tool.input.ended` + `session.tool.called`: it runs.
+    /// `session.tool.called`: it runs.
     Called,
     Succeeded,
     Failed,
@@ -45,45 +56,61 @@ pub enum ToolEffect {
 }
 
 pub fn step(state: &mut ToolState, event: ToolEvent) -> Vec<ToolEffect> {
-    let open = matches!(state, ToolState::Pending | ToolState::Running);
-    let called = |s: &ToolState| if *s == ToolState::Pending { vec![ToolEffect::Called] } else { Vec::new() };
+    let called = |s: ToolState| if s == ToolState::Pending { vec![ToolEffect::Called] } else { Vec::new() };
+    let exit_of = |s: ToolState| if let ToolState::Running { exit } = s { exit } else { None };
     let (next, effects) = match (*state, event) {
-        (ToolState::Pending, ToolEvent::Run) => (ToolState::Running, vec![ToolEffect::Called]),
-        (s, ToolEvent::Complete) if open => (ToolState::Completed, [called(&s), vec![ToolEffect::Succeeded]].concat()),
-        (s, ToolEvent::Fail) if open => (ToolState::Failed, [called(&s), vec![ToolEffect::Failed]].concat()),
-        (s, ToolEvent::Cancel) if open => (ToolState::Cancelled, [called(&s), vec![ToolEffect::Cancelled]].concat()),
+        (ToolState::Pending, ToolEvent::Run) => (ToolState::Running { exit: None }, vec![ToolEffect::Called]),
+        (s @ (ToolState::Pending | ToolState::Running { .. }), ToolEvent::Exited(code)) => (ToolState::Running { exit: Some(code) }, called(s)),
+        (s @ (ToolState::Pending | ToolState::Running { .. }), ToolEvent::Complete) => (ToolState::Completed { exit: exit_of(s) }, [called(s), vec![ToolEffect::Succeeded]].concat()),
+        (s @ (ToolState::Pending | ToolState::Running { .. }), ToolEvent::Fail { rejected }) => (ToolState::Failed { rejected }, [called(s), vec![ToolEffect::Failed]].concat()),
+        (s @ (ToolState::Pending | ToolState::Running { .. }), ToolEvent::Cancel) => (ToolState::Cancelled, [called(s), vec![ToolEffect::Cancelled]].concat()),
         (s, _) => (s, Vec::new()),
     };
     *state = next;
     effects
 }
 
+impl ToolState {
+    pub fn terminal(self) -> bool {
+        matches!(self, ToolState::Completed { .. } | ToolState::Failed { .. } | ToolState::Cancelled)
+    }
+
+    /// The effects that bring a new part to this state (a part that appears after the call ended).
+    pub fn catch_up(self) -> Vec<ToolEffect> {
+        match self {
+            ToolState::Pending => Vec::new(),
+            ToolState::Running { .. } => vec![ToolEffect::Called],
+            ToolState::Completed { .. } => vec![ToolEffect::Called, ToolEffect::Succeeded],
+            ToolState::Failed { .. } => vec![ToolEffect::Called, ToolEffect::Failed],
+            ToolState::Cancelled => vec![ToolEffect::Called, ToolEffect::Cancelled],
+        }
+    }
+}
+
 /// One agent tool call: what the agent said about it so far, and its parts in the transcript.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Tool {
     /// The agent's `toolCallId`.
     pub acp: String,
     /// The first part's id (`call_…`); more parts are `<call>_2`, `<call>_3`, …
     pub call: String,
-    /// Everything the agent sent about it, merged (title, kind, rawInput, content, locations, _meta).
+    /// What the agent sent about it, merged (title, kind, rawInput, locations, diffs, tool, preview).
     pub raw: Value,
     /// Parts already in the transcript: `(id, name, input)`.
     pub parts: Vec<(String, String, Value)>,
     pub output: String,
     /// The output last reported as progress.
     pub shown: String,
-    pub exit: Option<i64>,
-    pub rejected: bool,
     pub state: ToolState,
 }
 
 impl Tool {
     pub fn new(acp: &str, call: String) -> Tool {
-        Tool { acp: acp.to_owned(), call, raw: json!({}), parts: Vec::new(), output: String::new(), shown: String::new(), exit: None, rejected: false, state: ToolState::Pending }
+        Tool { acp: acp.to_owned(), call, raw: json!({}), parts: Vec::new(), output: String::new(), shown: String::new(), state: ToolState::Pending }
     }
 
-    /// Takes in a `tool_call` or `tool_call_update`.
-    pub fn merge(&mut self, update: &Value) {
+    /// Takes in a `tool_call` or `tool_call_update`; the state events it carries.
+    pub fn merge(&mut self, update: &Value) -> Vec<ToolEvent> {
         for key in ["title", "kind", "rawInput", "locations"] {
             if !update[key].is_null() {
                 self.raw[key] = update[key].clone();
@@ -93,21 +120,34 @@ impl Tool {
             self.raw["tool"] = name.into();
         }
         if let Some(content) = update["content"].as_array() {
-            if content.iter().any(|c| c["type"] == "diff") {
+            // Diffs only matter while the call can still change; a finished one keeps its parts.
+            if !self.state.terminal() && content.iter().any(|c| c["type"] == "diff") {
                 self.raw["diffs"] = content.iter().filter(|c| c["type"] == "diff").cloned().collect::<Vec<_>>().into();
             }
             if let Some(text) = content.iter().rev().find_map(|c| c["content"]["text"].as_str().filter(|t| !t.trim().is_empty())) {
-                self.output = text.to_owned();
+                self.output = clip(text, OUTPUT_LIMIT).to_owned();
             }
             if let Some(command) = content.iter().find_map(|c| c["content"]["resource"]["text"].as_str().filter(|_| c["content"]["resource"]["mimeType"] == "text/x-shellscript")) {
-                self.raw["preview"] = command.into();
+                self.raw["preview"] = clip(command, NAME_LIMIT).into();
             }
         }
+        let mut events = Vec::new();
         if let Some(code) = update["_meta"]["terminal_exit"]["exit_code"].as_i64() {
-            self.exit = Some(code);
+            events.push(ToolEvent::Exited(code));
         }
-        if update["_meta"]["cognition.ai/rejected"] == true {
-            self.rejected = true;
+        match update["status"].as_str() {
+            Some("in_progress") => events.push(ToolEvent::Run),
+            Some("completed") => events.push(ToolEvent::Complete),
+            Some("failed") => events.push(ToolEvent::Fail { rejected: update["_meta"]["cognition.ai/rejected"] == true }),
+            _ => {}
+        }
+        events
+    }
+
+    /// Frees what a finished call no longer needs (whole files).
+    pub fn settle(&mut self) {
+        if self.state.terminal() {
+            self.raw["diffs"] = Value::Null;
         }
     }
 
@@ -119,7 +159,9 @@ impl Tool {
         let kind = raw["kind"].as_str().unwrap_or("");
         let rel = |p: &str| relative(p, dirs);
         let path = || input["file_path"].as_str().or_else(|| input["path"].as_str()).or_else(|| raw["locations"][0]["path"].as_str()).map(rel).unwrap_or_default();
-        let diffs = raw["diffs"].as_array().cloned().unwrap_or_default();
+        let fits = |s: &str| s.len() <= PART_LIMIT;
+        let snippet = || input["old_string"].as_str().zip(input["new_string"].as_str()).filter(|(o, n)| fits(o) && fits(n));
+        let diffs = raw["diffs"].as_array().map(Vec::as_slice).unwrap_or_default();
         if !diffs.is_empty() && (kind == "edit" || matches!(tool, "edit" | "write" | "multi_edit")) {
             let single = diffs.len() == 1;
             return diffs
@@ -129,28 +171,25 @@ impl Tool {
                     match d["oldText"].as_str() {
                         Some(old) => {
                             let new = d["newText"].as_str().unwrap_or("");
-                            let whole = old.len() <= WHOLE_LIMIT && new.len() <= WHOLE_LIMIT;
-                            let (o, n) = match (whole, single, input["old_string"].as_str(), input["new_string"].as_str()) {
-                                (false, true, Some(o), Some(n)) => (o, n),
-                                _ => (old, new),
-                            };
-                            ("edit".to_owned(), json!({ "path": file, "oldString": o, "newString": n }))
+                            let texts = if fits(old) && fits(new) { Some((old, new)) } else { snippet().filter(|_| single) };
+                            let input = texts.map_or_else(|| json!({ "path": file }), |(o, n)| json!({ "path": file, "oldString": o, "newString": n }));
+                            ("edit".to_owned(), input)
                         }
                         None => {
-                            let content = if single { input["content"].as_str() } else { None }.or_else(|| d["newText"].as_str()).unwrap_or("");
-                            ("write".to_owned(), json!({ "path": file, "content": content }))
+                            let content = if single { input["content"].as_str() } else { None }.or_else(|| d["newText"].as_str()).filter(|c| fits(c));
+                            ("write".to_owned(), content.map_or_else(|| json!({ "path": file }), |c| json!({ "path": file, "content": c })))
                         }
                     }
                 })
                 .collect();
         }
         let part = match (tool, kind) {
-            ("write", _) => ("write", json!({ "path": path(), "content": input["content"] })),
-            ("edit" | "multi_edit", _) | (_, "edit") => ("edit", json!({ "path": path(), "oldString": input["old_string"], "newString": input["new_string"] })),
+            ("write", _) => ("write", input["content"].as_str().filter(|c| fits(c)).map_or_else(|| json!({ "path": path() }), |c| json!({ "path": path(), "content": c }))),
+            ("edit" | "multi_edit", _) | (_, "edit") => ("edit", snippet().map_or_else(|| json!({ "path": path() }), |(o, n)| json!({ "path": path(), "oldString": o, "newString": n }))),
             ("read", _) | (_, "read") => ("read", json!({ "path": path() })),
             ("exec", _) | (_, "execute") => {
                 let command = input["command"].as_str().or_else(|| raw["preview"].as_str()).unwrap_or("");
-                ("shell", json!({ "command": command, "description": raw["title"] }))
+                ("shell", json!({ "command": clip(command, PART_LIMIT), "description": raw["title"] }))
             }
             ("grep" | "glob" | "search", _) | (_, "search") => ("grep", json!({ "pattern": input["pattern"].as_str().or_else(|| input["query"].as_str()).unwrap_or(""), "path": input["path"] })),
             ("fetch" | "web_fetch", _) | (_, "fetch") => ("webfetch", json!({ "url": input["url"] })),
@@ -165,23 +204,68 @@ impl Tool {
         if n == 0 { self.call.clone() } else { format!("{}_{}", self.call, n + 1) }
     }
 
-    /// A finished shell call's metadata (`crates/session-view/src/tools/mod.rs:191,281`); others carry none.
-    pub fn metadata(&self, name: &str, finished: bool) -> Value {
-        match (name, self.exit) {
-            ("shell", Some(exit)) if finished => json!({ "output": self.output, "status": "exited", "exit": exit }),
+    /// A shell call's metadata (`crates/session-view/src/tools/mod.rs:191,281`); others carry none.
+    pub fn metadata(&self, name: &str) -> Value {
+        match (name, self.state) {
+            ("shell", ToolState::Completed { exit: Some(exit) }) => json!({ "output": self.output, "status": "exited", "exit": exit }),
             ("shell", _) => json!({ "output": self.output }),
             _ => json!({}),
         }
     }
 
     /// The failure the app shows.
-    pub fn error(&self, cancelled: bool) -> Value {
-        if cancelled {
-            return json!({ "type": "aborted", "message": "Step interrupted" });
+    pub fn error(&self) -> Value {
+        match self.state {
+            ToolState::Cancelled => json!({ "type": "aborted", "message": "Step interrupted" }),
+            ToolState::Failed { rejected } => {
+                let message = if self.output.is_empty() { "The tool failed".to_owned() } else { self.output.clone() };
+                json!({ "type": if rejected { "aborted" } else { "error" }, "message": message })
+            }
+            _ => Value::Null,
         }
-        let message = if self.output.is_empty() { "The tool failed".to_owned() } else { self.output.clone() };
-        json!({ "type": if self.rejected { "aborted" } else { "error" }, "message": message })
     }
+
+    /// The part status OpenCode's page uses.
+    pub fn status(&self) -> &'static str {
+        match self.state {
+            ToolState::Pending => "pending",
+            ToolState::Running { .. } => "running",
+            ToolState::Completed { .. } => "completed",
+            ToolState::Failed { .. } | ToolState::Cancelled => "error",
+        }
+    }
+}
+
+/// `input` within what the message has left (`budget`, spent as it is used): whole when it
+/// fits, else only the strings that name it, clipped.
+pub fn fit(input: Value, budget: &mut usize) -> Value {
+    let size = input.to_string().len();
+    // An edit's two whole texts are each within the part limit.
+    if size <= *budget && size <= 2 * PART_LIMIT + 4096 {
+        *budget -= size;
+        return input;
+    }
+    let mut slim = Map::new();
+    for key in ["path", "command", "url", "pattern", "description"] {
+        if let Some(s) = input[key].as_str() {
+            slim.insert(key.to_owned(), clip(s, NAME_LIMIT).into());
+        }
+    }
+    let slim = Value::Object(slim);
+    *budget = budget.saturating_sub(slim.to_string().len());
+    slim
+}
+
+/// `s` cut to at most `limit` bytes on a character boundary.
+fn clip(s: &str, limit: usize) -> &str {
+    if s.len() <= limit {
+        return s;
+    }
+    let mut end = limit;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 /// `path` relative to the first of `dirs` it is inside (Devin reports `/private/var/…` for a

@@ -52,6 +52,8 @@ pub struct Live {
     reasonings: u32,
     pub tools: Vec<crate::tools::Tool>,
     pub asks: Vec<crate::permission::Ask>,
+    /// Tool input bytes this message may still carry (`tools::MESSAGE_BUDGET`).
+    pub budget: usize,
 }
 
 #[derive(Debug)]
@@ -89,7 +91,7 @@ pub enum TurnEffect {
 pub fn step(turn: &mut Turn, event: TurnEvent) -> Vec<TurnEffect> {
     let state = std::mem::replace(turn, Turn::Idle);
     let (next, effects) = match (state, event) {
-        (Turn::Idle, TurnEvent::Started { assistant, rpc }) => (Turn::Prompting(Live { assistant, rpc, block: Block::None, texts: 0, reasonings: 0, tools: Vec::new(), asks: Vec::new() }), Vec::new()),
+        (Turn::Idle, TurnEvent::Started { assistant, rpc }) => (Turn::Prompting(Live { assistant, rpc, block: Block::None, texts: 0, reasonings: 0, tools: Vec::new(), asks: Vec::new(), budget: crate::tools::MESSAGE_BUDGET }), Vec::new()),
         (Turn::Prompting(mut live), TurnEvent::Chunk(kind)) => {
             let mut fx = vec![TurnEffect::FirstToken { assistant: live.assistant.clone() }];
             fx.extend(chunk(&mut live, kind));

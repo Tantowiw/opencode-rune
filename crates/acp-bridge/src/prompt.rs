@@ -173,17 +173,18 @@ impl Bridge {
     /// The end of a turn: its step's end, then the next waiting prompt in the same run, or the
     /// run's end (`idle` message and `session.execution.*` with one shared id suffix).
     pub fn finish(&mut self, sid: &str, mut live: Live, finish: Finish) {
-        // What the turn leaves open closes with it: permission requests are cancelled (the dock
-        // closes), calls still running fail as interrupted.
+        // What the turn leaves open closes with it, in OpenCode's order (`tool.failed →
+        // permission.replied → step.failed`): calls still open complete when the turn ended on
+        // its own and fail as interrupted otherwise; waiting permission requests are cancelled.
+        let close = if finish == Finish::Succeeded { crate::tools::ToolEvent::Complete } else { crate::tools::ToolEvent::Cancel };
+        for tool in &mut live.tools {
+            let effects = crate::tools::step(&mut tool.state, close);
+            self.tool_effects(sid, &live.assistant, tool, effects);
+        }
         for ask in &mut live.asks {
             let effect = crate::permission::step(ask, crate::permission::AskEvent::Cancel);
-            let (id, request) = (ask.id.clone(), ask.request.clone());
-            self.ask_effect(sid, &id, &request, effect);
-        }
-        for tool in &mut live.tools {
-            let effects = crate::tools::step(&mut tool.state, crate::tools::ToolEvent::Cancel);
-            let snapshot = tool.clone();
-            self.tool_effects(sid, &live.assistant, &snapshot, effects);
+            let id = ask.id.clone();
+            self.ask_effect(sid, &id, effect);
         }
         let (now, assistant) = (ids::now_ms(), live.assistant.as_str());
         let mut settled = None;
