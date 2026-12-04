@@ -54,6 +54,7 @@ Shell kernel, UI foundation, headless runtime, platform utilities, and embeddabl
 
 | Path | Crate | Scope |
 | --- | --- | --- |
+| `crates/acp-bridge` | `acp-bridge` | Fork-only local bridge (`#![forbid(unsafe_code)]`, no async runtime) that serves a subset of OpenCode's HTTP/SSE API on `127.0.0.1` over an Agent Client Protocol agent (`devin acp`) spoken over stdio; run as `opencode-desktop --acp-bridge` (`docs/acp-plan.md`, `docs/acp-contract.md`) |
 | `crates/authenticode` | `authenticode` | Windows Authenticode verification (`WinVerifyTrust`) and signer lookup for the updater and browser engine |
 | `crates/browser-extensions` | `browser-extensions` | Pure-Rust (`#![forbid(unsafe_code)]`) MV3 extension manager: CRX3 signature verification, bounded safe ZIP unpacker, SHA-256 tree digest, manifest & compatibility classification, permissions review, and explicit install state machine |
 | `crates/browser-pane` | `browser-pane` | Pure-Rust Rune client for the on-demand `OpenCode Browser Engine` CEF sidecar (behind the `engine` feature) |

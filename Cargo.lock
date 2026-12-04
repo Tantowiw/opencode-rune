@@ -91,6 +91,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "acp-bridge"
+version = "0.0.1"
+dependencies = [
+ "base64 0.22.1",
+ "serde_json",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3156,6 +3164,7 @@ dependencies = [
 name = "opencode-desktop"
 version = "0.0.1"
 dependencies = [
+ "acp-bridge",
  "base64 0.22.1",
  "browser-extensions",
  "browser-pane",

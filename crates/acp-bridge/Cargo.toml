@@ -1,0 +1,13 @@
+[package]
+name = "acp-bridge"
+version = "0.0.1"
+description = "Local bridge serving a subset of OpenCode's HTTP/SSE API over an Agent Client Protocol agent (devin acp)"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
