@@ -6,5 +6,9 @@
   "error.healthTimeout": "ACP гүүр {{timeout}} с-ийн дотор хариулсангүй",
   "error.settleTimeout": "{{name}} {{timeout}} с-ийн дотор эхэлсэнгүй",
   "agent.devin": "Devin",
-  "row.detail": "Agent Client Protocol-оор Devin CLI"
+  "agent.omp": "omp",
+  "agent.pi": "Pi",
+  "row.detail.devin": "Agent Client Protocol-оор Devin CLI",
+  "row.detail.omp": "Agent Client Protocol-оор omp",
+  "row.detail.pi": "Agent Client Protocol-оор Pi"
 }

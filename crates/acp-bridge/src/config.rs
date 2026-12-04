@@ -6,7 +6,8 @@
 //!
 //! The catalog is learned from any `session/new` answer and a short probe (`session/new` in the
 //! home folder, deleted at once) when none is known yet; it is kept in the map so the next start
-//! has it at once.
+//! has it at once. An agent that can't delete sessions (omp) keeps the probe in its history: it
+//! is closed and never listed (`Bridge::probes`).
 
 use serde_json::{Value, json};
 
@@ -140,11 +141,13 @@ pub fn known(state: &CatalogState) -> Option<&Catalog> {
     }
 }
 
-/// Where the catalog stands: not known, being probed (request `rpc`), known.
+/// Where the catalog stands: not known, being probed (request `rpc`), probed in vain (a
+/// one-session agent: not probed again, the first `session/new` tells it), known.
 #[derive(Debug)]
 pub enum CatalogState {
     Unknown,
     Probing { rpc: u64 },
+    Unprobed,
     Known(Box<Catalog>),
 }
 
@@ -256,6 +259,12 @@ impl SessionConfig {
 }
 
 impl Bridge {
+    /// Whether the agent's modes are followed: unknown yet, or its options have some. pi has none
+    /// and still sends `current_mode_update` (its thinking level) after every pick.
+    pub fn follows_modes(&self) -> bool {
+        self.catalog().is_none_or(|c| !c.modes.is_empty())
+    }
+
     fn catalog(&self) -> Option<&Catalog> {
         known(&self.catalog)
     }
@@ -278,7 +287,10 @@ impl Bridge {
 
     /// The agent is Ready and no catalog is known: a throwaway session tells it.
     pub fn probe_catalog(&mut self) {
-        if matches!(self.catalog, CatalogState::Unknown) {
+        // A one-session agent probes when its turn to open comes (`single`): after its first list,
+        // never beside a create or a load.
+        if matches!(self.catalog, CatalogState::Unknown) && !self.opening_blocked() {
+            self.one_session_for("");
             let rpc = self.request("session/new", json!({ "cwd": self.cwd, "mcpServers": [] }), Purpose::Probe, Some(std::time::Duration::from_secs(30)));
             self.catalog = CatalogState::Probing { rpc };
         }
@@ -288,14 +300,26 @@ impl Bridge {
         if !matches!(self.catalog, CatalogState::Probing { rpc: sent } if sent == rpc) {
             return;
         }
-        self.catalog = CatalogState::Unknown;
+        // A one-session agent's probe that failed isn't tried again (each try waits its turn to open).
+        self.catalog = if self.one_session { CatalogState::Unprobed } else { CatalogState::Unknown };
         if let Outcome::Answered(Ok(v)) = outcome {
             self.learn_catalog(&v["configOptions"], true);
             // The probe was never a conversation: it goes from the agent's history at once.
             if let Some(acp) = v["sessionId"].as_str() {
-                self.request("session/delete", json!({ "sessionId": acp }), Purpose::Forget, Some(std::time::Duration::from_secs(10)));
+                if self.caps.delete {
+                    self.request("session/delete", json!({ "sessionId": acp }), Purpose::Forget, Some(std::time::Duration::from_secs(10)));
+                } else {
+                    self.request("session/close", json!({ "sessionId": acp }), Purpose::Forget, Some(std::time::Duration::from_secs(10)));
+                    self.probes.insert(acp.to_owned());
+                    // A listing read between the probe's making and its answer has it: gone again.
+                    match self.by_acp.get(acp).cloned() {
+                        Some(sid) => self.forget(&sid),
+                        None => self.save_map_now(),
+                    }
+                }
             }
         }
+        self.pump_opens();
     }
 
     /// The agent says what session `sid` runs with (a `session/new` or `session/set_config_option`
@@ -405,7 +429,10 @@ impl Bridge {
             CatalogView::Models => false,
         };
         let data = match (self.catalog(), agents) {
+            // No catalog yet, or one without modes (pi): the agent itself, so the app's picker has
+            // one to show rather than falling back to OpenCode's `build`.
             (None, true) => json!([agent_entry(&self.name, &self.title, &format!("{} over the Agent Client Protocol", self.title))]),
+            (Some(c), true) if c.modes.is_empty() => json!([agent_entry(&self.name, &self.title, &format!("{} over the Agent Client Protocol", self.title))]),
             (None, false) => json!([model_entry(&self.name, &self.name, &self.title, true, &[])]),
             // The default first: what an untouched picker shows.
             (Some(c), true) => {

@@ -6,5 +6,9 @@
   "error.healthTimeout": "Jembatan ACP tidak menjawab dalam {{timeout}} dtk",
   "error.settleTimeout": "{{name}} tidak mulai dalam {{timeout}} dtk",
   "agent.devin": "Devin",
-  "row.detail": "Devin CLI lewat Agent Client Protocol"
+  "agent.omp": "omp",
+  "agent.pi": "Pi",
+  "row.detail.devin": "Devin CLI lewat Agent Client Protocol",
+  "row.detail.omp": "omp lewat Agent Client Protocol",
+  "row.detail.pi": "Pi lewat Agent Client Protocol"
 }

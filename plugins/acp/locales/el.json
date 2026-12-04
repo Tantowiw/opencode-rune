@@ -6,5 +6,9 @@
   "error.healthTimeout": "Η γέφυρα ACP δεν απάντησε μέσα σε {{timeout}} δ",
   "error.settleTimeout": "Το {{name}} δεν ξεκίνησε μέσα σε {{timeout}} δ",
   "agent.devin": "Devin",
-  "row.detail": "Devin CLI μέσω του Agent Client Protocol"
+  "agent.omp": "omp",
+  "agent.pi": "Pi",
+  "row.detail.devin": "Devin CLI μέσω του Agent Client Protocol",
+  "row.detail.omp": "omp μέσω του Agent Client Protocol",
+  "row.detail.pi": "Pi μέσω του Agent Client Protocol"
 }

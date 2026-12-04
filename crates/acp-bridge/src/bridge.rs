@@ -75,6 +75,11 @@ pub struct Bridge {
     pub tx: Sender<Event>,
     pub name: String,
     pub title: String,
+    /// The agent keeps one session live at a time (`single`).
+    pub one_session: bool,
+    /// The startup text an agent said it will send after a `session/new` answer, by its session
+    /// id (pi-acp's `_meta.piAcp.startupInfo`): not part of any reply, dropped when it comes.
+    pub preludes: HashMap<String, String>,
     command: Vec<String>,
     pub disk: Disk,
     pub agent: AgentState,
@@ -88,6 +93,9 @@ pub struct Bridge {
     /// Agent sessions deleted from the app: not listed again. A tombstone goes once a complete
     /// listing no longer has the session (the agent deleted it for good).
     pub deleted: BTreeSet<String>,
+    /// The catalog probes an agent that can't delete keeps (`config`): never listed. Kept apart
+    /// from `deleted`, whose tombstones go after a complete listing that may predate the probe.
+    pub probes: BTreeSet<String>,
     /// Every agent session id the listing under way has seen so far (for dropping tombstones).
     pub list_seen: BTreeSet<String>,
     pub list: ListState,
@@ -154,6 +162,8 @@ impl Bridge {
             tx,
             name: config.name,
             title: config.title,
+            one_session: config.one_session,
+            preludes: HashMap::new(),
             command: config.agent,
             disk,
             agent: AgentState::Spawning,
@@ -163,6 +173,7 @@ impl Bridge {
             by_acp: HashMap::new(),
             projects: BTreeMap::new(),
             deleted: BTreeSet::new(),
+            probes: BTreeSet::new(),
             list_seen: BTreeSet::new(),
             list: ListState::NotFetched,
             loads: VecDeque::new(),
@@ -378,6 +389,17 @@ impl Bridge {
         }
     }
 
+    /// `session/new` for `sid` failed: its waiting create hears why, in the agent's words (pi's
+    /// "Authentication required: …", "Could not start pi: …"), not only that it failed.
+    pub fn create_failed_reply(&mut self, sid: &str, message: &str) {
+        let (mine, rest): (Vec<Waiting>, Vec<Waiting>) = std::mem::take(&mut self.waiting).into_iter().partition(|w| matches!(&w.wait, Wait::Create { sid: s } if s == sid));
+        self.waiting = rest;
+        let why = format!("{} could not create the session: {message}", self.title);
+        for w in mine {
+            w.reply.send(Response::error(503, &why)).ok();
+        }
+    }
+
     /// The answer to a deferred reply, if it has one now (`late`: its deadline passed).
     fn answer_wait(&mut self, wait: &Wait, late: bool) -> Option<Response> {
         match wait {
@@ -409,7 +431,7 @@ impl Bridge {
             Wait::Sync { sid } => self.sync_answer(sid, late),
             Wait::DeleteWhenReady { .. } => None,
             Wait::Catalog { view, dir } => {
-                let known = matches!(self.catalog, crate::config::CatalogState::Known(_)) || !(self.agent.ready() || self.agent.pending());
+                let known = matches!(self.catalog, crate::config::CatalogState::Known(_) | crate::config::CatalogState::Unprobed) || !(self.agent.ready() || self.agent.pending());
                 (known || late).then(|| Response::ok(self.catalog_answer(*view, dir.as_deref())))
             }
         }
@@ -494,6 +516,7 @@ impl Bridge {
             }
         }
         self.deleted = map["deleted"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+        self.probes = map["probes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
         // The agent's choices as last seen: the app's pickers have them before the agent answers.
         self.learn_catalog(&map["catalog"]["options"].clone(), true);
         if let (crate::config::CatalogState::Known(c), Some(defaults)) = (&mut self.catalog, map["catalog"]["defaults"].as_object()) {
@@ -539,7 +562,7 @@ impl Bridge {
             crate::config::CatalogState::Known(c) => json!({ "options": c.raw, "defaults": { "model": c.defaults.model, "effort": c.defaults.effort, "speed": c.defaults.speed, "mode": c.defaults.mode } }),
             _ => Value::Null,
         };
-        let map = json!({ "version": 1, "sessions": sessions, "projects": projects, "deleted": self.deleted, "catalog": catalog });
+        let map = json!({ "version": 1, "sessions": sessions, "projects": projects, "deleted": self.deleted, "probes": self.probes, "catalog": catalog });
         if let Err(error) = self.disk.save_map(&map) {
             eprintln!("acp-bridge: saving the session map: {error}");
         }

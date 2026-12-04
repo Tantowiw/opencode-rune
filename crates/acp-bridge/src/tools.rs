@@ -8,6 +8,12 @@
 //! both are at most [`PART_LIMIT`] (the app diffs them itself, `crates/session-view/src/tools/
 //! files.rs:135-156`), else the snippet when that fits, else `{path}`; a new file `write {path,
 //! content}` with the same limit; several diffs several parts. No unified diff is made here.
+//!
+//! omp (`docs/acp-contract.md` "§ omp") names its tool in the call's `name` (`read`, `edit`,
+//! `write`, `bash`, …), sends an edit's diff (whole texts) only with its completion (its
+//! `rawInput` is its own line-anchored edit script, never shown), and a command's exit code in
+//! `rawOutput.details.exitCode`, failing the call when it isn't 0.
+//!
 //! Each assistant message spends at most [`MESSAGE_BUDGET`] on tool inputs; past it, parts carry
 //! only what names them (path, command, URL, pattern).
 
@@ -130,7 +136,10 @@ impl Tool {
                 self.raw[key] = update[key].clone();
             }
         }
-        if let Some(name) = update["_meta"]["cognition.ai/inferenceToolName"].as_str() {
+        // Devin names its tool in `_meta`, omp in `name`; pi in a one-word title (`read`, `write`),
+        // except a command's, whose title is the command.
+        let titled = update["title"].as_str().filter(|t| self.raw["kind"] != "execute" && !t.is_empty() && t.chars().all(|c| c.is_ascii_lowercase() || c == '_'));
+        if let Some(name) = update["_meta"]["cognition.ai/inferenceToolName"].as_str().or_else(|| update["name"].as_str()).or(titled.filter(|_| self.raw["tool"].is_null())) {
             self.raw["tool"] = name.into();
         }
         if let Some(content) = update["content"].as_array() {
@@ -145,13 +154,34 @@ impl Tool {
                 self.raw["preview"] = clip(command, NAME_LIMIT).into();
             }
         }
+        // pi streams a command's output as pieces in `_meta.terminal_output.data` (its content only
+        // names the terminal): kept whole up to the last [`OUTPUT_LIMIT`] bytes.
+        if let Some(content) = update["content"].as_array()
+            && content.iter().any(|c| c["type"] == "terminal")
+        {
+            self.raw["terminal"] = true.into();
+        }
+        if let Some(data) = update["_meta"]["terminal_output"]["data"].as_str().filter(|_| self.raw["terminal"] == true) {
+            self.output.push_str(data);
+            if self.output.len() > OUTPUT_LIMIT {
+                let mut start = self.output.len() - OUTPUT_LIMIT;
+                while !self.output.is_char_boundary(start) {
+                    start += 1;
+                }
+                self.output.drain(..start);
+            }
+        }
         let mut events = Vec::new();
-        if let Some(code) = update["_meta"]["terminal_exit"]["exit_code"].as_i64() {
+        let exit = update["_meta"]["terminal_exit"]["exit_code"].as_i64().or_else(|| update["rawOutput"]["details"]["exitCode"].as_i64());
+        if let Some(code) = exit {
             events.push(ToolEvent::Exited(code));
         }
         match update["status"].as_str() {
             Some("in_progress") => events.push(ToolEvent::Run),
             Some("completed") => events.push(ToolEvent::Complete),
+            // A command that ran to its exit is done whatever its code (omp fails it when it isn't
+            // 0): OpenCode's shell part shows it completed, with the code in its metadata.
+            Some("failed") if exit.is_some() && self.raw["kind"] == "execute" => events.push(ToolEvent::Complete),
             Some("failed") => events.push(ToolEvent::Fail { rejected: update["_meta"]["cognition.ai/rejected"] == true }),
             _ => {}
         }
@@ -197,7 +227,11 @@ impl Tool {
         let rel = |p: &str| relative(p, dirs);
         let path = || input["file_path"].as_str().or_else(|| input["path"].as_str()).or_else(|| raw["locations"][0]["path"].as_str()).map(rel).unwrap_or_default();
         let fits = |s: &str| s.len() <= PART_LIMIT;
-        let snippet = || input["old_string"].as_str().zip(input["new_string"].as_str()).filter(|(o, n)| fits(o) && fits(n));
+        // Devin's snippet, or pi's one edit (`edits: [{oldText, newText}]`).
+        let one = input["edits"].as_array().filter(|e| e.len() == 1).map(|e| &e[0]);
+        let snippet = || {
+            input["old_string"].as_str().zip(input["new_string"].as_str()).or_else(|| one.and_then(|e| e["oldText"].as_str().zip(e["newText"].as_str()))).filter(|(o, n)| fits(o) && fits(n))
+        };
         let diffs = raw["diffs"].as_array().map(Vec::as_slice).unwrap_or_default();
         if !diffs.is_empty() && (kind == "edit" || matches!(tool, "edit" | "write" | "multi_edit")) {
             let single = diffs.len() == 1;
@@ -225,7 +259,8 @@ impl Tool {
             ("edit" | "multi_edit", _) | (_, "edit") => ("edit", snippet().map_or_else(|| json!({ "path": path() }), |(o, n)| json!({ "path": path(), "oldString": o, "newString": n }))),
             ("read", _) | (_, "read") => ("read", json!({ "path": path() })),
             ("exec", _) | (_, "execute") => {
-                let command = input["command"].as_str().or_else(|| raw["preview"].as_str()).unwrap_or("");
+                // pi sends no input for a command: its title is the command.
+                let command = input["command"].as_str().or_else(|| raw["preview"].as_str()).or_else(|| input.is_null().then(|| raw["title"].as_str()).flatten()).unwrap_or("");
                 ("shell", json!({ "command": clip(command, PART_LIMIT), "description": raw["title"] }))
             }
             ("grep" | "glob" | "search", _) | (_, "search") => ("grep", json!({ "pattern": input["pattern"].as_str().or_else(|| input["query"].as_str()).unwrap_or(""), "path": input["path"].as_str().map(rel) })),

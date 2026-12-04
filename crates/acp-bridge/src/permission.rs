@@ -11,7 +11,12 @@
 //! (`apps/desktop/src/session/events/mod.rs:515-523`). A Stop cancels every waiting request at
 //! once, and a request that arrives while the turn is being cancelled is cancelled straight away.
 //! Devin's request carries only the tool call's id, so what is asked about comes from the tool
-//! call the turn already holds (contract K10).
+//! call the turn already holds (contract K10). omp asks before it sends the call, and its request
+//! carries the call (title, kind, input, locations): the call is made from it, as a `tool_call`
+//! would, so the dock and the timeline name what is asked about ("§ omp" in the contract).
+//!
+//! `Replied` keeps the decision: a call the user refused fails as a rejection even when the agent
+//! doesn't mark it so (omp).
 
 use serde_json::{Value, json};
 
@@ -20,18 +25,18 @@ use crate::http::Response;
 use crate::ids;
 use crate::rpc;
 use crate::tools::{self, ToolEvent};
-use crate::turn::Turn;
+use crate::turn::{Turn, TurnEvent};
 
 /// "Allow always" picks only these options, in this order: Devin's "this session" and "this
-/// folder". Never one that reaches past the folder (`allow_always_global`) or turns permissions
-/// off (`switch_bypass`), whatever its kind says.
+/// folder" (omp's `allow_always` holds for the thread only). Never one that reaches past the
+/// folder (`allow_always_global`) or turns permissions off (`switch_bypass`), whatever its kind says.
 const ALWAYS: [&str; 2] = ["allow_session", "allow_always"];
 
 #[derive(Debug)]
 pub enum AskState {
     /// Waiting: the agent's JSON-RPC request id (answered once) and its options.
     Asked { request: Value, options: Vec<Value> },
-    Replied,
+    Replied { decision: Decision },
     Cancelled,
 }
 
@@ -95,13 +100,18 @@ pub fn step(ask: &mut Ask, event: AskEvent) -> AskEffect {
             };
             // "Always" with no safe option to save it goes as "once", and the app hears so.
             let reply = if matches!(decision, Decision::Always) && always(&options).is_none() { Decision::Once.word() } else { decision.word() };
-            (AskState::Replied, AskEffect::Answer { request, outcome, reply })
+            (AskState::Replied { decision }, AskEffect::Answer { request, outcome, reply })
         }
         (AskState::Asked { request, .. }, AskEvent::Cancel) => (AskState::Cancelled, AskEffect::Answer { request, outcome: json!({ "outcome": "cancelled" }), reply: "reject" }),
         (state, _) => (state, AskEffect::None),
     };
     ask.state = next;
     effect
+}
+
+/// Whether the user refused agent call `acp_call` in the dock.
+pub fn refused(asks: &[Ask], acp_call: &str) -> bool {
+    !acp_call.is_empty() && asks.iter().any(|a| a.tool == acp_call && matches!(a.state, AskState::Replied { decision: Decision::Reject }))
 }
 
 /// The option for "always": the first of [`ALWAYS`] the request offers.
@@ -132,7 +142,35 @@ impl Bridge {
     pub fn on_permission(&mut self, request: &Value, params: &Value) -> Option<Value> {
         let cancelled = || Some(rpc::result(request, json!({ "outcome": { "outcome": "cancelled" } })));
         let Some(sid) = params["sessionId"].as_str().and_then(|a| self.by_acp.get(a)).cloned() else { return cancelled() };
+        // A list of choices dressed as a permission (several options, every one `allow_once`: a pi
+        // extension's `select` through pi-acp) isn't one: the dock's Allow would pick the first
+        // choice for the user. Cancelled (decision D8; the extension hears "cancelled").
+        let options = params["options"].as_array();
+        if options.is_some_and(|o| o.len() >= 2 && o.iter().all(|x| x["kind"] == "allow_once")) {
+            return cancelled();
+        }
         let acp_call = params["toolCall"]["toolCallId"].as_str().unwrap_or("").to_owned();
+        // A call the turn hasn't seen yet (omp asks first) is made from the request, when the
+        // request describes it (Devin's carries only the id: no call is made from that).
+        let described = ["title", "kind", "rawInput"].iter().any(|k| !params["toolCall"][*k].is_null());
+        let unseen = described
+            && self.sessions.get(&sid).is_some_and(|s| {
+                !matches!(s.turn, Turn::Cancelling { .. }) && s.turn.live().is_some_and(|l| !acp_call.is_empty() && !l.tools.iter().any(|t| t.acp == acp_call))
+            });
+        if unseen {
+            let mut call = params["toolCall"].clone();
+            // A file operation inside an edit (omp's move or delete) says no kind; its locations
+            // name the files it touches.
+            if call["kind"].is_null() && call["locations"].as_array().is_some_and(|l| !l.is_empty()) {
+                call["kind"] = "edit".into();
+            }
+            // Not a dialog of the agent's own (kind `other`: a pi extension's `confirm`), which no
+            // `tool_call_update` ever closes: the dock shows it without a row in the timeline.
+            if call["kind"] != "other" {
+                self.turn_event(&sid, TurnEvent::Output);
+                self.tool_update(&sid, &acp_call, &call, true);
+            }
+        }
         let dirs = self.dirs(&sid);
         let id = ids::ascending("per");
         let Some(s) = self.sessions.get_mut(&sid) else { return cancelled() };

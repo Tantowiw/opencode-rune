@@ -6,5 +6,9 @@
   "error.healthTimeout": "ACP ཟམ་པ་ སྐར་ཆ་ {{timeout}} ནང་ ལན་མ་བྱིན",
   "error.settleTimeout": "{{name}} སྐར་ཆ་ {{timeout}} ནང་ འགོ་མ་བཙུགས",
   "agent.devin": "Devin",
-  "row.detail": "Agent Client Protocol བརྒྱུད་དེ་ Devin CLI"
+  "agent.omp": "omp",
+  "agent.pi": "Pi",
+  "row.detail.devin": "Agent Client Protocol བརྒྱུད་དེ་ Devin CLI",
+  "row.detail.omp": "Agent Client Protocol བརྒྱུད་དེ་ omp",
+  "row.detail.pi": "Agent Client Protocol བརྒྱུད་དེ་ Pi"
 }

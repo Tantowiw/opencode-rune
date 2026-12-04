@@ -6,5 +6,9 @@
   "error.healthTimeout": "Most ACP neodpovedal do {{timeout}} s",
   "error.settleTimeout": "{{name}} sa nespustil do {{timeout}} s",
   "agent.devin": "Devin",
-  "row.detail": "Devin CLI cez Agent Client Protocol"
+  "agent.omp": "omp",
+  "agent.pi": "Pi",
+  "row.detail.devin": "Devin CLI cez Agent Client Protocol",
+  "row.detail.omp": "omp cez Agent Client Protocol",
+  "row.detail.pi": "Pi cez Agent Client Protocol"
 }

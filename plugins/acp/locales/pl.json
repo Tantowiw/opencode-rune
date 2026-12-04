@@ -6,5 +6,9 @@
   "error.healthTimeout": "Mostek ACP nie odpowiedział w ciągu {{timeout}} s",
   "error.settleTimeout": "{{name}} nie uruchomił się w ciągu {{timeout}} s",
   "agent.devin": "Devin",
-  "row.detail": "Devin CLI przez Agent Client Protocol"
+  "agent.omp": "omp",
+  "agent.pi": "Pi",
+  "row.detail.devin": "Devin CLI przez Agent Client Protocol",
+  "row.detail.omp": "omp przez Agent Client Protocol",
+  "row.detail.pi": "Pi przez Agent Client Protocol"
 }

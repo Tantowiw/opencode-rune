@@ -250,10 +250,26 @@ impl Bridge {
         }
     }
 
-    /// The agent said it needs a sign-in (an `auth_required` error to any request).
+    /// The agent said it needs a sign-in (an `auth_required` error to any request). An agent that
+    /// offers no sign-in the bridge can run (pi's is in its own terminal, decision D6) stays Ready:
+    /// that request fails with [`Bridge::agent_error`], and the next one tries again once the user
+    /// has signed in there.
     pub fn auth_needed(&mut self) {
+        if self.caps.auth_method.is_none() {
+            return;
+        }
         let effect = agent::step(&mut self.agent, AgentEvent::AuthNeeded);
         self.agent_effect(effect);
+    }
+
+    /// What a failed request tells the user: the agent's words, and for a sign-in the bridge can't
+    /// run, where to sign in.
+    pub fn agent_error(&self, e: &crate::rpc::RpcError) -> String {
+        if e.auth_required() && self.caps.auth_method.is_none() {
+            format!("{} (sign in to {} in a terminal, then try again)", e.message, self.title)
+        } else {
+            e.message.clone()
+        }
     }
 
     // ---- Deleting (R9) --------------------------------------------------------------------------
@@ -339,12 +355,13 @@ impl Bridge {
 
     /// Drops the session from the bridge: its record, transcript and map entry; the app hears
     /// `session.deleted`. Its agent id stays as a tombstone so a listing can't bring it back.
-    fn forget(&mut self, sid: &str) {
+    pub(crate) fn forget(&mut self, sid: &str) {
         let Some(s) = self.sessions.remove(sid) else { return };
         // A session waiting its turn to load (or loading) no longer holds up the queue.
         self.loads.retain(|q| q != sid);
         if let Some(acp) = s.acp() {
             self.by_acp.remove(&acp);
+            self.preludes.remove(&acp);
             self.deleted.insert(acp);
         }
         self.disk.remove_transcript(sid);

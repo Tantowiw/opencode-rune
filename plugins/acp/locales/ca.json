@@ -6,5 +6,9 @@
   "error.healthTimeout": "El pont ACP no ha respost en {{timeout}} s",
   "error.settleTimeout": "{{name}} no s'ha iniciat en {{timeout}} s",
   "agent.devin": "Devin",
-  "row.detail": "Devin CLI a través de l'Agent Client Protocol"
+  "agent.omp": "omp",
+  "agent.pi": "Pi",
+  "row.detail.devin": "Devin CLI a través de l'Agent Client Protocol",
+  "row.detail.omp": "omp a través de l'Agent Client Protocol",
+  "row.detail.pi": "Pi a través de l'Agent Client Protocol"
 }

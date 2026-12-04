@@ -30,6 +30,7 @@ mod replay;
 mod routes;
 mod rpc;
 mod session;
+mod single;
 mod sse;
 mod store;
 mod stream;
@@ -57,6 +58,8 @@ pub struct Config {
     pub title: String,
     /// Whether a parent holds the bridge's stdin (it ends when stdin closes).
     pub parent: admin::Parent,
+    /// Whether the agent keeps one session live at a time (`single`; pi through pi-acp).
+    pub one_session: bool,
 }
 
 pub use admin::Parent;

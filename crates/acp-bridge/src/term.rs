@@ -1,4 +1,4 @@
-//! Session terminals (Fase 5, `docs/acp-contract.md` §13): the app's Terminal tab against the
+//! Session terminals (Fase 5, `docs/acp-contract.md` §15): the app's Terminal tab against the
 //! bridge, in the wire shapes its client reads (`crates/opencode-kit/src/persistent_pty.rs`,
 //! `crates/terminal/src/persistent_pty.rs`): `GET`/`POST /api/experimental/session/:id/terminal`,
 //! `PUT`/`DELETE /api/experimental/persistent-pty/:id`, `…/snapshot`, `…/connect-token`,

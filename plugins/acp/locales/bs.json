@@ -6,5 +6,9 @@
   "error.healthTimeout": "ACP most nije odgovorio u roku od {{timeout}} s",
   "error.settleTimeout": "{{name}} se nije pokrenuo u roku od {{timeout}} s",
   "agent.devin": "Devin",
-  "row.detail": "Devin CLI preko Agent Client Protocola"
+  "agent.omp": "omp",
+  "agent.pi": "Pi",
+  "row.detail.devin": "Devin CLI preko Agent Client Protocola",
+  "row.detail.omp": "omp preko Agent Client Protocola",
+  "row.detail.pi": "Pi preko Agent Client Protocola"
 }

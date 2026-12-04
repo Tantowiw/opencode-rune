@@ -52,7 +52,7 @@ Teks panjang dipotong (`…`).
 - **Auth:** `Authorization: Basic base64("opencode:<password>")`; tanpa/salah → `401`.
 - **`GET /api/info`** dipanggil berkala (±10 s) sebagai cek hidup. Bentuk:
   `{"version":"2.3.2","pid":N,"hostname":"…","urls":["http://127.0.0.1:N"],"paths":{"tmp":"…"},"capabilities":{"persistentPty":true}}`.
-  Untuk jembatan: `capabilities: {"persistentPty": true}` sejak Fase 5 (§13).
+  Untuk jembatan: `capabilities: {"persistentPty": true}` sejak Fase 5 (§15).
 - **`GET /api/event`** (global, tanpa query). Header respons server:
   `content-type: text/event-stream`, `cache-control: no-cache, no-transform`, `x-accel-buffering: no`, `connection: keep-alive`.
 - **Format kawat:** hanya baris `data:`; tiap frame diakhiri baris kosong. Tidak ada `event:`/`id:` SSE.
@@ -567,7 +567,73 @@ satu tool baru tiap update `plan` (yang dibaca app hanya yang Completed, `featur
 - **Fase 2 (catat saja):** Stop + antrean — setelah cancel, steer yang menunggu dikirim sebagai eksekusi baru, queue tetap di
   inbox; cancel di tengah eksekusi panjang belum diuji.
 
-## 13. Terminal session (Fase 5)
+## 13. § omp — agent ACP kedua (omp 19.0.1, 4 Des 2026)
+
+Sumber: rekaman JSON-RPC stdio langsung ke `omp acp` (skrip Bun, klien tanpa `fs`/`terminal`), proyek uji git di folder
+scratch, kredensial omp pengguna, `--max-cost 2`. Skenario: initialize → `session/new` → baca + edit + tulis (izin Allow
+once) → pindah + hapus file (izin Reject) → shell (Always allow) → shell exit 3 → teks panjang + `session/cancel` → shell
+dengan izin terbuka + `session/cancel` → `session/list` (dengan/tanpa `cwd`) → `session/close` → proses baru: `session/load`
+→ tanpa kredensial (`PI_CODING_AGENT_DIR` kosong). Contoh di bawah disamarkan (`<proj>`, `<uuid7>`). Session uji dihapus
+dari penyimpanan omp sesudahnya.
+
+**Isolasi:** `--session-dir <dir>` memindahkan penyimpanan session baru, tetapi `session/list` dan `session/load` tetap
+membaca penyimpanan biasa (`~/.omp/agent/sessions/<cwd>`): session di `--session-dir` tidak terdaftar dan `session/load`
+menjawab `-32603 … ACP session not found`. `session/list` tanpa `cwd` memuat **seluruh** riwayat omp pengguna (semua proyek).
+
+| # | omp | Devin (pembanding) | Jembatan |
+|---|---|---|---|
+| O1 | `initialize`: `agentInfo {name, title:"omp"}`; `authMethods` hanya `{id:"agent"}` (tanpa `type`); `sessionCapabilities {list, fork, resume, close}`, **tanpa `delete`**; `loadSession`; `promptCapabilities {image, embeddedContext}`; `_meta.steering.supported` | `devin-browser`, `delete` ada | `Caps::of` memilih `agent`; delete → 501 (D2); `--title omp` dari plugin |
+| O2 | Tanpa kredensial: `session/new` **berhasil** (katalog berisi 1 model lokal), prompt → `-32603 "Internal error"` dengan `data.details` "No model selected. Use /login, set an API key environment variable, …"; `authenticate {methodId:"agent"}` → `{}` tanpa efek | `-32000` (`auth_required`) | Error RPC memakai `data.details` (`rpc.rs`); omp tidak pernah masuk `auth`; pesan omp tampil sebagai kegagalan turn |
+| O3 | `session/new` → `configOptions`: `mode` (`default`, `plan`), `model` (`<provider>/<model>`, mis. `anthropic/claude-opus-5-5`, 30 pilihan), `thinking` kategori `thought_level` (`off`, `auto`, …); juga `modes`. Tanpa `speed`, tanpa `_meta` per model | kategori sama + `speed` | Katalog Fase 4 berlaku apa adanya; app membagi id di `/` pertama (`omp/anthropic/…`) |
+| O4 | **Izin datang sebelum `tool_call`**; `params.toolCall` membawa `title`, `kind` (shell: `execute`; pindah/hapus di dalam edit: **tanpa** `kind`), `rawInput`, `locations`, `content`. Opsi: `allow_once`, `allow_always`, `reject_once`, `reject_always` (nama dan `kind` sama). "Always" berlaku untuk thread itu | izin setelah `tool_call`, hanya id (K10) | Call dibuat dari request bila belum dikenal (`permission.rs`); tanpa `kind` + ada `locations` → `edit`; `allow_always` sudah di `ALWAYS` |
+| O5 | `tool_call` membawa `name` (`read`, `edit`, `write`, `bash`); `read {path}`; `write {path, content}` kind `edit`; `bash {command}` kind `execute` | `_meta["cognition.ai/inferenceToolName"]` | `name` → nama tool (`tools.rs`) |
+| O6 | Edit: `rawInput {input:"[file#hash]\nPUT 1.=1:\n+…"}` (skrip edit omp, tanpa path), `tool_call` tanpa `locations`; diff utuh (`content[type=diff] {path, oldText, newText}`) hanya di update `completed`. Pindah: `MV <tujuan>` di skrip yang sama | snippet `old_string`/`new_string` | Diff utuh → `edit {path, oldString, newString}` saat selesai; sebelum itu `edit {path:""}` |
+| O7 | Shell: output di `content` (`"$ cmd"`, output, output tanpa newline) dan `rawOutput.content`; kode keluar `rawOutput.details.exitCode`; exit ≠ 0 → `status:"failed"`. `rawOutput.details.trace` besar (tidak dibaca) | `_meta.terminal_exit` | `exitCode` → `Exited`; `failed` dengan kode → selesai dengan `exit` (seperti bash OpenCode) |
+| O8 | Ditolak: `failed`, teks "Tool call rejected by user (edit)"; izin dibatalkan: `failed`, "Permission request cancelled". Tanpa penanda `_meta` | `cognition.ai/rejected` | Penolakan diturunkan dari jawaban dock (`AskState::Replied { decision }`) |
+| O9 | `session/cancel`: prompt dijawab `stopReason:"cancelled"` dalam ±10 ms, juga saat izin terbuka (izin dijawab `cancelled` sesudahnya tidak masalah) | sama | Tidak berubah |
+| O10 | `usage_update {size: 1000000, used, cost: {amount (kumulatif USD), currency}}`; `session_info_update` hanya `updatedAt` (judul tidak dikirim di uji ini); `available_commands_update` (129 perintah) | tanpa biaya, `size` 262144 | Biaya dan `size` belum dipakai (`cost: 0`, `CONTEXT`); diabaikan diam-diam |
+| O11 | `session/list` entri `{sessionId (UUIDv7), cwd, title?, updatedAt, _meta {messageCount, size}}`; tanpa `nextCursor` di uji (15 entri); `cwd` memfilter | `cognition.ai/createdAt`, `hasUserMessages`, `isLocked` | `created` dari UUIDv7 (`ids::uuid7_ms`) agar id `ses_` stabil; tidak ada `isLocked` |
+| O12 | Replay `session/load`: `user_message_chunk` dan `agent_message_chunk` dengan `messageId` (tanpa waktu, tanpa `clientMessageId`), `tool_call` + `tool_call_update` akhir; **tanpa reasoning**; jawaban `session/load` membawa `configOptions` | `cognition.ai/timestamp`, `clientMessageId` | Batas pesan user dari `messageId`; waktu dihitung dari pembuatan session (`Replay::since`) |
+| O13 | Probe katalog tidak bisa dihapus | `session/delete` | Probe ditutup (`session/close`) dan dicatat di `Bridge::probes` (bukan tombstone, yang dibuang setelah daftar lengkap) |
+
+**Batasan omp di app:** tanpa MCP (omp di ACP hanya memakai MCP dari klien; jembatan mengirim `[]`); sign-in hanya di terminal
+omp (`/login`); session tidak bisa dihapus (501); tidak ada penanda session terbuka di TUI omp; mode `always-ask` omp butuh form
+persetujuan omp yang tidak dimiliki jembatan.
+
+## 14. § Pi — agent ACP ketiga lewat `pi-acp` (pi-acp 0.0.35, pi 1.8.0, 4 Des 2026)
+
+Sumber: rekaman JSON-RPC stdio ke `pi-acp` 0.0.35 (dipasang di prefix scratch, bukan global), `HOME` scratch berisi symlink
+`auth.json` pengguna dan salinan `settings.json`/`models-store.json` (session uji dan `~/.pi/pi-acp/session-map.json` pengguna
+tidak tersentuh: jumlah file dan checksum sama sebelum/sesudah), model `anthropic/claude-haiku-4-5`, thinking `off`; dan kode
+sumber pi-acp (gitHead `41fb17a`, review Mythos). Contoh disamarkan.
+
+pi tidak punya ACP sendiri: `pi-acp` (Node, `engines` ≥ 20, README: Node 22+, pi ≥ 0.81) menjalankan `pi --mode rpc` per
+session. Rantai proses: jembatan → node `pi-acp` → `pi`.
+
+| # | pi-acp | Devin/omp (pembanding) | Jembatan |
+|---|---|---|---|
+| P1 | `agentInfo {name:"pi-acp", title:"pi ACP adapter"}` | nama = perintah | `--name pi --title Pi` dari plugin (`name` juga id provider/agent di API dan folder data) |
+| P2 | `authMethods` hanya `{id:"pi_terminal_login", type:"terminal"}`. Tanpa kredensial `session/new` → `-32000` "Authentication required: Configure an API key or log in with an OAuth provider." (pi-acp juga memakai `-32000` untuk teks "permission denied"/"403"/"forbidden") | `-32000` + `authenticate` | Agent tanpa metode sign-in yang bisa dijalankan jembatan **tidak** masuk `AuthRequired` (D6); permintaan gagal dengan pesan agent + "(sign in to Pi in a terminal, then try again)" (`admin.rs` `auth_needed`, `agent_error`) |
+| P3 | `sessionCapabilities {list, delete}`, `loadSession`; tanpa `close`, `fork`, `resume`. `session/close` → `-32601` | ada `close` | Jawaban apa pun diterima; tidak diubah |
+| P4 | `session/delete` → `{}`; file session pi dihapus; hilang dari `session/list` | Devin sama | R9 berlaku |
+| P5 | Izin hanya dari ekstensi pi (`confirm` → opsi ya/tidak, `select` → semua opsi `kind: allow_once`, call `pi-ui-<id>` kind `other`); tool bawaan pi tidak meminta izin | izin per tool | Tidak ada dock untuk tool bawaan (batasan); request tanpa opsi menolak (`select`) dibatalkan (D8) |
+| P6 | `configOptions`: `model` (16, `anthropic/…`), `thought_level` (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` menurut model); **tanpa** kategori `mode`. Field lama `modes` berisi tingkat thinking; `current_mode_update` (tingkat thinking) dikirim setelah tiap `set_config_option` | `mode` ada | Agent cadangan (`pi`) di `/api/agent` bila katalog tanpa mode; `current_mode_update` diabaikan bila katalog tanpa mode (`config.rs` `follows_modes`) |
+| P7 | `tool_call` tanpa `name`; `title` = nama tool (`read`, `edit`, `write`) atau, untuk bash, **perintahnya**; bash tanpa `rawInput`, `content: [{type:"terminal"}]`, output bertahap di `_meta.terminal_output.data`, `_meta.terminal_exit.exit_code` = **1** untuk kode keluar apa pun ≠ 0 (kode asli hanya di teks "Command exited with code 3"), `status:"failed"`. Edit: `rawInput {path, edits:[{oldText,newText}]}`, diff utuh (`content[type=diff]`, path relatif) saat selesai; write: diff dengan `oldText: null` | `rawInput.command`, output di `content` | Perintah dari `title` bila `rawInput` kosong; output dikumpulkan dari `terminal_output.data`; snippet dari `edits` tunggal (`tools.rs`) |
+| P8 | Replay `session/load`: `user_message_chunk`/`agent_message_chunk` tanpa `messageId` dan tanpa waktu; `tool_call` dengan `rawInput: null`, bash ber-`title` `"bash"` (perintah hilang), edit tanpa path (hanya teks `-1 …/+1 …`); `configOptions` di jawaban `session/load` | Devin bertanda waktu, omp `messageId` | Waktu dari UUIDv7 (§13); baris tool replay miskin (batasan) |
+| P9 | Startup info: jawaban `session/new` membawa `_meta.piAcp.startupInfo` (mis. "pi v1.8.0\n---\n"), lalu teks yang **sama persis** dikirim sebagai `agent_message_chunk` tanpa `_meta` sesaat sesudahnya | — | Disaring: chunk pertama yang sama persis dengan teks itu dibuang (`Bridge::preludes`, `stream.rs`) |
+| P10 | Error turn → `stopReason:"end_turn"`; teks adapter ("Retrying…", "Queued message…") sebagai teks asisten | error RPC | Tidak bisa dibedakan (batasan) |
+| P11 | **Satu pi hidup per koneksi**: `session/new`/`session/load` menghentikan pi session lain. Diuji: turn A (`sleep 12`) → `session/new` B → prompt A **tidak pernah dijawab** (timeout 40 s); `session/cancel` ke A tidak berefek | banyak session | `--one-session` (D5, `single.rs`): sebelum `new`/`load`, turn lain dibatalkan dan berakhir gagal "Pi runs one session at a time: opening another session stopped this one", antreannya menunggu pengguna; prompt berikutnya ke session itu dihidupkan lagi oleh pi-acp (`restoreSession`: `session/prompt`, `set_config_option` tanpa `closeAllExcept`); pembukaan (daftar pertama, probe, create, load) satu per satu |
+| P12 | `session/list` → `{sessionId (UUIDv7), cwd, title (prompt pertama, dipotong), updatedAt}`, `nextCursor` (offset, halaman 50); tanpa `cwd` = cwd session terakhir yang dibuka (semua bila belum ada) | semua | Baca pertama tanpa `cwd`; penyegaran per folder session yang dikenal; tombstone hanya dibuang setelah baca pertama (D7, `list.rs`) |
+| P13 | `session_info_update` membawa `title` (prompt pertama) dan `_meta.piAcp {queueDepth, running}`; `usage_update {used, size}` tanpa biaya | | Judul dipakai; `_meta` diabaikan |
+| P14 | pi-acp ada, `pi` tidak di PATH → `session/new` `-32603` "Could not start pi: executable not found (command: pi). … Install it via `npm install -g @earendil-works/pi-coding-agent` …" | | Pesan diteruskan apa adanya |
+| P15 | Latensi: `initialize` ±0,3 s; `session/new` 0,7–0,9 s (`pi --version` ×2 + `npm view`); `session/load` 0,15 s | | Jauh di bawah 12 s / 25 s |
+
+**Batasan Pi di app:** tidak ada dock izin untuk tool bawaan pi; satu session aktif sekaligus (membuka/membuat session Pi lain
+menghentikan turn yang berjalan); tanpa MCP; login hanya di terminal (`pi`, lalu login provider); kode keluar perintah selalu 1
+bila gagal; error pi tampil sebagai balasan biasa; replay tanpa perintah/path; prompt berawalan `/` dicegat pi-acp (slash command
+pi); Windows tidak didukung (`pi-acp.cmd`).
+
+## 15. Terminal session (Fase 5)
 
 Tab Terminal di session jembatan. Bentuk kawat diambil dari klien app karena sumber server resmi tidak ada di mesin ini: `crates/opencode-kit/src/persistent_pty.rs` (HTTP), `crates/terminal/src/persistent_pty.rs` dan `connection.rs` (WebSocket). Implementasinya ada di `crates/acp-bridge/src/term.rs` dan `term_ws.rs`.
 

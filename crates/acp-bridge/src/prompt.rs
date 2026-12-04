@@ -172,7 +172,7 @@ impl Bridge {
                 Some(other) => Finish::Failed(format!("{} stopped: {other}", self.title)),
                 None => Finish::Failed(format!("{} answered without a stopReason", self.title)),
             },
-            Outcome::Answered(Err(e)) => Finish::Failed(e.message.clone()),
+            Outcome::Answered(Err(e)) => Finish::Failed(self.agent_error(e)),
             Outcome::AgentGone => Finish::Failed(self.agent.why(&self.title)),
             Outcome::TimedOut => Finish::Failed(format!("{} timed out", self.title)),
         };

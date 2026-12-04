@@ -6,5 +6,9 @@
   "error.healthTimeout": "ACP tiltas neatsakė per {{timeout}} s",
   "error.settleTimeout": "{{name}} nepasileido per {{timeout}} s",
   "agent.devin": "Devin",
-  "row.detail": "Devin CLI per Agent Client Protocol"
+  "agent.omp": "omp",
+  "agent.pi": "Pi",
+  "row.detail.devin": "Devin CLI per Agent Client Protocol",
+  "row.detail.omp": "omp per Agent Client Protocol",
+  "row.detail.pi": "Pi per Agent Client Protocol"
 }

@@ -6,5 +6,9 @@
   "error.healthTimeout": "ACP կամուրջը չպատասխանեց {{timeout}} վ ընթացքում",
   "error.settleTimeout": "{{name}}-ը չմեկնարկեց {{timeout}} վ ընթացքում",
   "agent.devin": "Devin",
-  "row.detail": "Devin CLI Agent Client Protocol-ի միջոցով"
+  "agent.omp": "omp",
+  "agent.pi": "Pi",
+  "row.detail.devin": "Devin CLI Agent Client Protocol-ի միջոցով",
+  "row.detail.omp": "omp Agent Client Protocol-ի միջոցով",
+  "row.detail.pi": "Pi Agent Client Protocol-ի միջոցով"
 }
