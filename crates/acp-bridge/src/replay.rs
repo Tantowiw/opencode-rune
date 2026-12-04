@@ -3,6 +3,10 @@
 //! shown: text, reasoning, and tool calls with the input it still carries (an edit shows as its
 //! file's row without a diff).
 //!
+//! omp's replay carries no times and no client message ids: its messages are timed from when the
+//! session began (`since`, from its UUIDv7 id), a millisecond apart, and a user message ends
+//! where its `messageId` changes.
+//!
 //! Ids are deterministic (the agent's session id and the update's position), so a session the
 //! bridge doesn't own gets the same message ids every time it is loaded: the app merges pages by
 //! id, and fresh ids would show the history twice.
@@ -36,6 +40,11 @@ enum Open {
 }
 
 impl Replay {
+    /// A replay whose untimed updates count from `since` (ms since the epoch; 0 when unknown).
+    pub fn since(since: i64) -> Replay {
+        Replay { last: since.max(0), ..Replay::default() }
+    }
+
     pub fn push(&mut self, update: &Value, agent: &str, acp: &str) {
         if self.acp.is_empty() {
             self.acp = acp.to_owned();
@@ -44,7 +53,7 @@ impl Replay {
         let text = update["content"]["text"].as_str().unwrap_or("");
         match update["sessionUpdate"].as_str() {
             Some("user_message_chunk") => {
-                let client = update["_meta"]["cognition.ai/clientMessageId"].as_str().unwrap_or("").to_owned();
+                let client = update["_meta"]["cognition.ai/clientMessageId"].as_str().or_else(|| update["messageId"].as_str()).unwrap_or("").to_owned();
                 if let Open::User { index, client: open } = &self.open
                     && *open == client
                 {

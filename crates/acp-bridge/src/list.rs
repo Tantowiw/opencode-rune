@@ -183,11 +183,13 @@ impl Bridge {
     /// Adds or refreshes one listed session; false when it was skipped.
     fn merge_listed(&mut self, entry: &Value) -> bool {
         let Some(acp) = entry["sessionId"].as_str().filter(|a| !a.is_empty()) else { return false };
-        if self.deleted.contains(acp) {
+        if self.deleted.contains(acp) || self.probes.contains(acp) {
             return false;
         }
         let updated = entry["updatedAt"].as_str().and_then(ids::parse_iso_ms).unwrap_or(0);
-        let created = entry["_meta"]["cognition.ai/createdAt"].as_str().and_then(ids::parse_iso_ms).unwrap_or(updated);
+        // Devin says when; omp's UUIDv7 id does. Never the last update, which moves (and the
+        // `ses_` id made from it with it).
+        let created = entry["_meta"]["cognition.ai/createdAt"].as_str().and_then(ids::parse_iso_ms).or_else(|| ids::uuid7_ms(acp)).unwrap_or(updated);
         let title = entry["title"].as_str().unwrap_or("").to_owned();
         let directory = entry["cwd"].as_str().unwrap_or("").to_owned();
         let locked = entry["_meta"]["cognition.ai/isLocked"] == true;

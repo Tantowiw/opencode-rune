@@ -8,6 +8,12 @@
 //! both are at most [`PART_LIMIT`] (the app diffs them itself, `crates/session-view/src/tools/
 //! files.rs:135-156`), else the snippet when that fits, else `{path}`; a new file `write {path,
 //! content}` with the same limit; several diffs several parts. No unified diff is made here.
+//!
+//! omp (`docs/acp-contract.md` "§ omp") names its tool in the call's `name` (`read`, `edit`,
+//! `write`, `bash`, …), sends an edit's diff (whole texts) only with its completion (its
+//! `rawInput` is its own line-anchored edit script, never shown), and a command's exit code in
+//! `rawOutput.details.exitCode`, failing the call when it isn't 0.
+//!
 //! Each assistant message spends at most [`MESSAGE_BUDGET`] on tool inputs; past it, parts carry
 //! only what names them (path, command, URL, pattern).
 
@@ -130,7 +136,7 @@ impl Tool {
                 self.raw[key] = update[key].clone();
             }
         }
-        if let Some(name) = update["_meta"]["cognition.ai/inferenceToolName"].as_str() {
+        if let Some(name) = update["_meta"]["cognition.ai/inferenceToolName"].as_str().or_else(|| update["name"].as_str()) {
             self.raw["tool"] = name.into();
         }
         if let Some(content) = update["content"].as_array() {
@@ -146,12 +152,16 @@ impl Tool {
             }
         }
         let mut events = Vec::new();
-        if let Some(code) = update["_meta"]["terminal_exit"]["exit_code"].as_i64() {
+        let exit = update["_meta"]["terminal_exit"]["exit_code"].as_i64().or_else(|| update["rawOutput"]["details"]["exitCode"].as_i64());
+        if let Some(code) = exit {
             events.push(ToolEvent::Exited(code));
         }
         match update["status"].as_str() {
             Some("in_progress") => events.push(ToolEvent::Run),
             Some("completed") => events.push(ToolEvent::Complete),
+            // A command that ran to its exit is done whatever its code (omp fails it when it isn't
+            // 0): OpenCode's shell shows it completed, with the code (`packages/opencode/src/tool/bash.ts`).
+            Some("failed") if exit.is_some() => events.push(ToolEvent::Complete),
             Some("failed") => events.push(ToolEvent::Fail { rejected: update["_meta"]["cognition.ai/rejected"] == true }),
             _ => {}
         }

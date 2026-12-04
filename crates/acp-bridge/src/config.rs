@@ -6,7 +6,8 @@
 //!
 //! The catalog is learned from any `session/new` answer and a short probe (`session/new` in the
 //! home folder, deleted at once) when none is known yet; it is kept in the map so the next start
-//! has it at once.
+//! has it at once. An agent that can't delete sessions (omp) keeps the probe in its history: it
+//! is closed and never listed (`Bridge::probes`).
 
 use serde_json::{Value, json};
 
@@ -258,7 +259,17 @@ impl Bridge {
             self.learn_catalog(&v["configOptions"], true);
             // The probe was never a conversation: it goes from the agent's history at once.
             if let Some(acp) = v["sessionId"].as_str() {
-                self.request("session/delete", json!({ "sessionId": acp }), Purpose::Forget, Some(std::time::Duration::from_secs(10)));
+                if self.caps.delete {
+                    self.request("session/delete", json!({ "sessionId": acp }), Purpose::Forget, Some(std::time::Duration::from_secs(10)));
+                } else {
+                    self.request("session/close", json!({ "sessionId": acp }), Purpose::Forget, Some(std::time::Duration::from_secs(10)));
+                    self.probes.insert(acp.to_owned());
+                    // A listing read between the probe's making and its answer has it: gone again.
+                    match self.by_acp.get(acp).cloned() {
+                        Some(sid) => self.forget(&sid),
+                        None => self.save_map(),
+                    }
+                }
             }
         }
     }

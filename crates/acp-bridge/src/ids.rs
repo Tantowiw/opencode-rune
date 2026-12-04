@@ -132,6 +132,16 @@ fn fresh(prefix: &str, ms: u64, descending: bool) -> String {
     out
 }
 
+/// The time a UUIDv7 session id was made (omp's ids are UUIDv7: their first 48 bits are the
+/// milliseconds since the epoch, RFC 9562 §5.7); `None` for any other id.
+pub fn uuid7_ms(id: &str) -> Option<i64> {
+    let hex: String = id.chars().filter(|c| *c != '-').collect();
+    if hex.len() != 32 || !hex.chars().all(|c| c.is_ascii_hexdigit()) || hex.as_bytes()[12] != b'7' {
+        return None;
+    }
+    i64::from_str_radix(&hex[..12], 16).ok()
+}
+
 /// An RFC 3339 time (`2026-12-04T03:03:08+00:00`, `2026-12-04T03:02:55.000Z`, fractions of any
 /// length) in milliseconds since the epoch.
 pub fn parse_iso_ms(text: &str) -> Option<i64> {
