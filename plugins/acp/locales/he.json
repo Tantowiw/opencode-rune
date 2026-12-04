@@ -6,5 +6,7 @@
   "error.healthTimeout": "גשר ה-ACP לא הגיב תוך {{timeout}} שנ׳",
   "error.settleTimeout": "{{name}} לא הופעל תוך {{timeout}} שנ׳",
   "agent.devin": "Devin",
-  "row.detail": "Devin CLI דרך Agent Client Protocol"
+  "agent.omp": "omp",
+  "row.detail.devin": "Devin CLI דרך Agent Client Protocol",
+  "row.detail.omp": "omp דרך Agent Client Protocol"
 }

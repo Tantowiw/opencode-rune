@@ -6,5 +6,7 @@
   "error.healthTimeout": "ACP 桥接未在 {{timeout}} 秒内响应",
   "error.settleTimeout": "{{name}} 未在 {{timeout}} 秒内启动",
   "agent.devin": "Devin",
-  "row.detail": "通过 Agent Client Protocol 使用 Devin CLI"
+  "agent.omp": "omp",
+  "row.detail.devin": "通过 Agent Client Protocol 使用 Devin CLI",
+  "row.detail.omp": "通过 Agent Client Protocol 使用 omp"
 }

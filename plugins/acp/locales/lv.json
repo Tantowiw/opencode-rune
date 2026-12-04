@@ -6,5 +6,7 @@
   "error.healthTimeout": "ACP tilts neatbildēja {{timeout}} s laikā",
   "error.settleTimeout": "{{name}} nepalaidās {{timeout}} s laikā",
   "agent.devin": "Devin",
-  "row.detail": "Devin CLI caur Agent Client Protocol"
+  "agent.omp": "omp",
+  "row.detail.devin": "Devin CLI caur Agent Client Protocol",
+  "row.detail.omp": "omp caur Agent Client Protocol"
 }

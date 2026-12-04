@@ -6,5 +6,7 @@
   "error.healthTimeout": "ACP ხიდმა არ უპასუხა {{timeout}} წმ-ში",
   "error.settleTimeout": "{{name}} არ ჩაირთო {{timeout}} წმ-ში",
   "agent.devin": "Devin",
-  "row.detail": "Devin CLI Agent Client Protocol-ით"
+  "agent.omp": "omp",
+  "row.detail.devin": "Devin CLI Agent Client Protocol-ით",
+  "row.detail.omp": "omp Agent Client Protocol-ით"
 }

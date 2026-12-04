@@ -566,3 +566,36 @@ satu tool baru tiap update `plan` (yang dibaca app hanya yang Completed, `featur
   yang sama untuk id pesan `idle` dan id event penutup eksekusi; tidak merugikan. *(dikoreksi review Fase 1)*
 - **Fase 2 (catat saja):** Stop + antrean — setelah cancel, steer yang menunggu dikirim sebagai eksekusi baru, queue tetap di
   inbox; cancel di tengah eksekusi panjang belum diuji.
+
+## 13. § omp — agent ACP kedua (omp 19.0.1, 4 Des 2026)
+
+Sumber: rekaman JSON-RPC stdio langsung ke `omp acp` (skrip Bun, klien tanpa `fs`/`terminal`), proyek uji git di folder
+scratch, kredensial omp pengguna, `--max-cost 2`. Skenario: initialize → `session/new` → baca + edit + tulis (izin Allow
+once) → pindah + hapus file (izin Reject) → shell (Always allow) → shell exit 3 → teks panjang + `session/cancel` → shell
+dengan izin terbuka + `session/cancel` → `session/list` (dengan/tanpa `cwd`) → `session/close` → proses baru: `session/load`
+→ tanpa kredensial (`PI_CODING_AGENT_DIR` kosong). Contoh di bawah disamarkan (`<proj>`, `<uuid7>`). Session uji dihapus
+dari penyimpanan omp sesudahnya.
+
+**Isolasi:** `--session-dir <dir>` memindahkan penyimpanan session baru, tetapi `session/list` dan `session/load` tetap
+membaca penyimpanan biasa (`~/.omp/agent/sessions/<cwd>`): session di `--session-dir` tidak terdaftar dan `session/load`
+menjawab `-32603 … ACP session not found`. `session/list` tanpa `cwd` memuat **seluruh** riwayat omp pengguna (semua proyek).
+
+| # | omp | Devin (pembanding) | Jembatan |
+|---|---|---|---|
+| O1 | `initialize`: `agentInfo {name, title:"omp"}`; `authMethods` hanya `{id:"agent"}` (tanpa `type`); `sessionCapabilities {list, fork, resume, close}`, **tanpa `delete`**; `loadSession`; `promptCapabilities {image, embeddedContext}`; `_meta.steering.supported` | `devin-browser`, `delete` ada | `Caps::of` memilih `agent`; delete → 501 (D2); `--title omp` dari plugin |
+| O2 | Tanpa kredensial: `session/new` **berhasil** (katalog berisi 1 model lokal), prompt → `-32603 "Internal error"` dengan `data.details` "No model selected. Use /login, set an API key environment variable, …"; `authenticate {methodId:"agent"}` → `{}` tanpa efek | `-32000` (`auth_required`) | Error RPC memakai `data.details` (`rpc.rs`); omp tidak pernah masuk `auth`; pesan omp tampil sebagai kegagalan turn |
+| O3 | `session/new` → `configOptions`: `mode` (`default`, `plan`), `model` (`<provider>/<model>`, mis. `anthropic/claude-opus-5-5`, 30 pilihan), `thinking` kategori `thought_level` (`off`, `auto`, …); juga `modes`. Tanpa `speed`, tanpa `_meta` per model | kategori sama + `speed` | Katalog Fase 4 berlaku apa adanya; app membagi id di `/` pertama (`omp/anthropic/…`) |
+| O4 | **Izin datang sebelum `tool_call`**; `params.toolCall` membawa `title`, `kind` (shell: `execute`; pindah/hapus di dalam edit: **tanpa** `kind`), `rawInput`, `locations`, `content`. Opsi: `allow_once`, `allow_always`, `reject_once`, `reject_always` (nama dan `kind` sama). "Always" berlaku untuk thread itu | izin setelah `tool_call`, hanya id (K10) | Call dibuat dari request bila belum dikenal (`permission.rs`); tanpa `kind` + ada `locations` → `edit`; `allow_always` sudah di `ALWAYS` |
+| O5 | `tool_call` membawa `name` (`read`, `edit`, `write`, `bash`); `read {path}`; `write {path, content}` kind `edit`; `bash {command}` kind `execute` | `_meta["cognition.ai/inferenceToolName"]` | `name` → nama tool (`tools.rs`) |
+| O6 | Edit: `rawInput {input:"[file#hash]\nPUT 1.=1:\n+…"}` (skrip edit omp, tanpa path), `tool_call` tanpa `locations`; diff utuh (`content[type=diff] {path, oldText, newText}`) hanya di update `completed`. Pindah: `MV <tujuan>` di skrip yang sama | snippet `old_string`/`new_string` | Diff utuh → `edit {path, oldString, newString}` saat selesai; sebelum itu `edit {path:""}` |
+| O7 | Shell: output di `content` (`"$ cmd"`, output, output tanpa newline) dan `rawOutput.content`; kode keluar `rawOutput.details.exitCode`; exit ≠ 0 → `status:"failed"`. `rawOutput.details.trace` besar (tidak dibaca) | `_meta.terminal_exit` | `exitCode` → `Exited`; `failed` dengan kode → selesai dengan `exit` (seperti bash OpenCode) |
+| O8 | Ditolak: `failed`, teks "Tool call rejected by user (edit)"; izin dibatalkan: `failed`, "Permission request cancelled". Tanpa penanda `_meta` | `cognition.ai/rejected` | Penolakan diturunkan dari jawaban dock (`AskState::Replied { decision }`) |
+| O9 | `session/cancel`: prompt dijawab `stopReason:"cancelled"` dalam ±10 ms, juga saat izin terbuka (izin dijawab `cancelled` sesudahnya tidak masalah) | sama | Tidak berubah |
+| O10 | `usage_update {size: 1000000, used, cost: {amount (kumulatif USD), currency}}`; `session_info_update` hanya `updatedAt` (judul tidak dikirim di uji ini); `available_commands_update` (129 perintah) | tanpa biaya, `size` 262144 | Biaya dan `size` belum dipakai (`cost: 0`, `CONTEXT`); diabaikan diam-diam |
+| O11 | `session/list` entri `{sessionId (UUIDv7), cwd, title?, updatedAt, _meta {messageCount, size}}`; tanpa `nextCursor` di uji (15 entri); `cwd` memfilter | `cognition.ai/createdAt`, `hasUserMessages`, `isLocked` | `created` dari UUIDv7 (`ids::uuid7_ms`) agar id `ses_` stabil; tidak ada `isLocked` |
+| O12 | Replay `session/load`: `user_message_chunk` dan `agent_message_chunk` dengan `messageId` (tanpa waktu, tanpa `clientMessageId`), `tool_call` + `tool_call_update` akhir; **tanpa reasoning**; jawaban `session/load` membawa `configOptions` | `cognition.ai/timestamp`, `clientMessageId` | Batas pesan user dari `messageId`; waktu dihitung dari pembuatan session (`Replay::since`) |
+| O13 | Probe katalog tidak bisa dihapus | `session/delete` | Probe ditutup (`session/close`) dan dicatat di `Bridge::probes` (bukan tombstone, yang dibuang setelah daftar lengkap) |
+
+**Batasan omp di app:** tanpa MCP (omp di ACP hanya memakai MCP dari klien; jembatan mengirim `[]`); sign-in hanya di terminal
+omp (`/login`); session tidak bisa dihapus (501); tidak ada penanda session terbuka di TUI omp; mode `always-ask` omp butuh form
+persetujuan omp yang tidak dimiliki jembatan.

@@ -49,8 +49,9 @@ pub enum Link {
 
 pub enum LinkEvent<'a> {
     /// The loop may send this link's request as `rpc` (the agent is Ready, and for a load, it's
-    /// this session's turn).
-    Send { rpc: u64 },
+    /// this session's turn). `since`: when the session began, the replay's clock for an agent
+    /// whose history carries no times (omp).
+    Send { rpc: u64, since: i64 },
     /// A prompt or an explicit open needs the session loaded.
     Want,
     /// A replayed update of the load in flight.
@@ -85,16 +86,16 @@ pub enum LinkEffect {
 pub fn step(link: &mut Link, event: LinkEvent) -> LinkEffect {
     let state = std::mem::replace(link, Link::Creating(Creating::AwaitingAgent));
     let (next, effect) = match (state, event) {
-        (Link::Creating(Creating::AwaitingAgent), LinkEvent::Send { rpc }) => (Link::Creating(Creating::Requested { rpc }), LinkEffect::SendNew { rpc }),
+        (Link::Creating(Creating::AwaitingAgent), LinkEvent::Send { rpc, .. }) => (Link::Creating(Creating::Requested { rpc }), LinkEffect::SendNew { rpc }),
         (Link::Creating(Creating::Requested { rpc: sent }), LinkEvent::Created { rpc, result }) if sent == rpc => match result {
             Ok(acp) => (Link::Active { acp: acp.clone() }, LinkEffect::Created { acp }),
             Err(message) => (Link::Creating(Creating::AwaitingAgent), LinkEffect::CreateFailed { message }),
         },
         (Link::Creating(_), LinkEvent::AgentLost { why }) => (Link::Creating(Creating::AwaitingAgent), LinkEffect::CreateFailed { message: why }),
         (Link::Unloaded { acp } | Link::Failed { acp, .. }, LinkEvent::Want) => (Link::Loading { acp, phase: Loading::Queued }, LinkEffect::Enqueue),
-        (Link::Loading { acp, phase: Loading::Queued }, LinkEvent::Send { rpc }) => {
+        (Link::Loading { acp, phase: Loading::Queued }, LinkEvent::Send { rpc, since }) => {
             let effect = LinkEffect::SendLoad { rpc, acp: acp.clone() };
-            (Link::Loading { acp, phase: Loading::Requested { rpc, replay: Replay::default() } }, effect)
+            (Link::Loading { acp, phase: Loading::Requested { rpc, replay: Replay::since(since) } }, effect)
         }
         (Link::Loading { acp, phase: Loading::Requested { rpc, mut replay } }, LinkEvent::Replayed { update, agent }) => {
             replay.push(update, agent, &acp);

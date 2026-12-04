@@ -58,7 +58,7 @@ impl Bridge {
     pub fn send_new_session(&mut self, sid: &str) {
         if self.agent.ready() {
             let rpc = self.rpc.reserve();
-            self.link_event(sid, LinkEvent::Send { rpc });
+            self.link_event(sid, LinkEvent::Send { rpc, since: 0 });
         }
     }
 
@@ -125,7 +125,8 @@ impl Bridge {
         while let Some(sid) = self.loads.pop_front() {
             if self.sessions.get(&sid).is_some_and(|s| matches!(s.link, Link::Loading { phase: Loading::Queued, .. })) {
                 let rpc = self.rpc.reserve();
-                self.link_event(&sid, LinkEvent::Send { rpc });
+                let since = self.sessions.get(&sid).map_or(0, |s| s.meta.created);
+                self.link_event(&sid, LinkEvent::Send { rpc, since });
                 return;
             }
         }

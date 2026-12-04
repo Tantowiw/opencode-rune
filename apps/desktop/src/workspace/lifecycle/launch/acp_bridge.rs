@@ -1,8 +1,9 @@
-//! `--acp-bridge [-- <agent command…>]`: this binary run as the ACP bridge process
+//! `--acp-bridge [--title <name>] [-- <agent command…>]`: this binary run as the ACP bridge process
 //! (`crates/acp-bridge`, `docs/acp-plan.md`). A fork-only feature: the official app has no ACP.
 //!
 //! It runs from `run_native` before storage, the single-instance claim and any window, and exits
-//! when the bridge ends. The agent command defaults to `devin acp`. The bridge's files go under
+//! when the bridge ends. The agent command defaults to `devin acp`; `--title` is the agent's name
+//! as the user reads it (`omp`, not the command's capitalised `Omp`). The bridge's files go under
 //! this app's data folder (`dirs::data()` + `acp-bridge/<agent>/`), computed here so the crate
 //! never reaches up into the app.
 //!
@@ -18,12 +19,18 @@ pub fn run_if_asked() {
     if !args.iter().any(|a| a == "--acp-bridge") {
         return;
     }
-    let agent: Vec<String> = match args.iter().position(|a| a == "--") {
+    let split = args.iter().position(|a| a == "--");
+    let agent: Vec<String> = match split {
         Some(i) if i + 1 < args.len() => args[i + 1..].to_vec(),
         _ => vec!["devin".into(), "acp".into()],
     };
+    // The bridge's own flags come before `--`; everything after it is the agent's.
+    let own = &args[..split.unwrap_or(args.len())];
     let name = std::path::Path::new(&agent[0]).file_stem().and_then(|s| s.to_str()).unwrap_or("agent").to_ascii_lowercase();
-    let title = name.chars().next().map(|c| c.to_uppercase().chain(name.chars().skip(1)).collect()).unwrap_or_default();
+    let title = match own.iter().position(|a| a == "--title").and_then(|i| own.get(i + 1)).filter(|t| !t.trim().is_empty()) {
+        Some(title) => title.clone(),
+        None => name.chars().next().map(|c| c.to_uppercase().chain(name.chars().skip(1)).collect()).unwrap_or_default(),
+    };
     let Some(data) = crate::workspace::system::dirs::data() else {
         eprintln!("acp-bridge: no data folder");
         std::process::exit(1);

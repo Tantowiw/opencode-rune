@@ -338,7 +338,7 @@ impl Bridge {
 
     /// Drops the session from the bridge: its record, transcript and map entry; the app hears
     /// `session.deleted`. Its agent id stays as a tombstone so a listing can't bring it back.
-    fn forget(&mut self, sid: &str) {
+    pub(crate) fn forget(&mut self, sid: &str) {
         let Some(s) = self.sessions.remove(sid) else { return };
         // A session waiting its turn to load (or loading) no longer holds up the queue.
         self.loads.retain(|q| q != sid);

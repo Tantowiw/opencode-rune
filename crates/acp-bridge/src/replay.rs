@@ -3,6 +3,10 @@
 //! shown: text, reasoning, and tool calls with the input it still carries (an edit shows as its
 //! file's row without a diff).
 //!
+//! omp's replay carries no times and no client message ids: its messages are timed from when the
+//! session began (`since`, from its UUIDv7 id), a millisecond apart, and a user message ends
+//! where its `messageId` changes.
+//!
 //! Ids are deterministic (the agent's session id and the update's position), so a session the
 //! bridge doesn't own gets the same message ids every time it is loaded: the app merges pages by
 //! id, and fresh ids would show the history twice.
@@ -16,6 +20,9 @@ use crate::tools::{self, Tool, ToolEvent, ToolState};
 pub struct Replay {
     messages: Vec<Value>,
     last: i64,
+    /// When the session began: the clock of updates without a time of their own (omp). Updates
+    /// with one (Devin's) keep theirs.
+    base: i64,
     /// Ids made so far: each new message's seed.
     minted: u64,
     /// The agent's session id, the other half of each seed.
@@ -36,6 +43,11 @@ enum Open {
 }
 
 impl Replay {
+    /// A replay whose untimed updates count from `since` (ms since the epoch; 0 when unknown).
+    pub fn since(since: i64) -> Replay {
+        Replay { base: since.max(0), ..Replay::default() }
+    }
+
     pub fn push(&mut self, update: &Value, agent: &str, acp: &str) {
         if self.acp.is_empty() {
             self.acp = acp.to_owned();
@@ -44,7 +56,7 @@ impl Replay {
         let text = update["content"]["text"].as_str().unwrap_or("");
         match update["sessionUpdate"].as_str() {
             Some("user_message_chunk") => {
-                let client = update["_meta"]["cognition.ai/clientMessageId"].as_str().unwrap_or("").to_owned();
+                let client = update["_meta"]["cognition.ai/clientMessageId"].as_str().or_else(|| update["messageId"].as_str()).unwrap_or("").to_owned();
                 if let Open::User { index, client: open } = &self.open
                     && *open == client
                 {
@@ -150,7 +162,8 @@ impl Replay {
 
     /// A strictly increasing time: the update's own stamp when it has one.
     fn at(&mut self, stamp: Option<i64>) -> i64 {
-        let at = stamp.unwrap_or(self.last + 1).max(self.last + 1);
+        let floor = if stamp.is_some() { self.last } else { self.last.max(self.base) };
+        let at = stamp.unwrap_or(floor + 1).max(floor + 1);
         self.last = at;
         at
     }

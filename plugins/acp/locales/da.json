@@ -6,5 +6,7 @@
   "error.healthTimeout": "ACP-broen svarede ikke inden for {{timeout}} s",
   "error.settleTimeout": "{{name}} startede ikke inden for {{timeout}} s",
   "agent.devin": "Devin",
-  "row.detail": "Devin CLI via Agent Client Protocol"
+  "agent.omp": "omp",
+  "row.detail.devin": "Devin CLI via Agent Client Protocol",
+  "row.detail.omp": "omp via Agent Client Protocol"
 }

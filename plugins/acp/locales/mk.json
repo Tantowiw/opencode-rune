@@ -6,5 +6,7 @@
   "error.healthTimeout": "ACP мостот не одговори за {{timeout}} с",
   "error.settleTimeout": "{{name}} не стартуваше за {{timeout}} с",
   "agent.devin": "Devin",
-  "row.detail": "Devin CLI преку Agent Client Protocol"
+  "agent.omp": "omp",
+  "row.detail.devin": "Devin CLI преку Agent Client Protocol",
+  "row.detail.omp": "omp преку Agent Client Protocol"
 }

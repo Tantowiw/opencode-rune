@@ -88,6 +88,9 @@ pub struct Bridge {
     /// Agent sessions deleted from the app: not listed again. A tombstone goes once a complete
     /// listing no longer has the session (the agent deleted it for good).
     pub deleted: BTreeSet<String>,
+    /// The catalog probes an agent that can't delete keeps (`config`): never listed. Kept apart
+    /// from `deleted`, whose tombstones go after a complete listing that may predate the probe.
+    pub probes: BTreeSet<String>,
     /// Every agent session id the listing under way has seen so far (for dropping tombstones).
     pub list_seen: BTreeSet<String>,
     pub list: ListState,
@@ -160,6 +163,7 @@ impl Bridge {
             by_acp: HashMap::new(),
             projects: BTreeMap::new(),
             deleted: BTreeSet::new(),
+            probes: BTreeSet::new(),
             list_seen: BTreeSet::new(),
             list: ListState::NotFetched,
             loads: VecDeque::new(),
@@ -488,6 +492,7 @@ impl Bridge {
             }
         }
         self.deleted = map["deleted"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+        self.probes = map["probes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
         // The agent's choices as last seen: the app's pickers have them before the agent answers.
         self.learn_catalog(&map["catalog"]["options"].clone(), true);
         if let (crate::config::CatalogState::Known(c), Some(defaults)) = (&mut self.catalog, map["catalog"]["defaults"].as_object()) {
@@ -533,7 +538,7 @@ impl Bridge {
             crate::config::CatalogState::Known(c) => json!({ "options": c.raw, "defaults": { "model": c.defaults.model, "effort": c.defaults.effort, "speed": c.defaults.speed, "mode": c.defaults.mode } }),
             _ => Value::Null,
         };
-        let map = json!({ "version": 1, "sessions": sessions, "projects": projects, "deleted": self.deleted, "catalog": catalog });
+        let map = json!({ "version": 1, "sessions": sessions, "projects": projects, "deleted": self.deleted, "probes": self.probes, "catalog": catalog });
         if let Err(error) = self.disk.save_map(&map) {
             eprintln!("acp-bridge: saving the session map: {error}");
         }

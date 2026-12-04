@@ -6,5 +6,7 @@
   "error.healthTimeout": "Il bridge ACP non ha risposto entro {{timeout}} s",
   "error.settleTimeout": "{{name}} non si è avviato entro {{timeout}} s",
   "agent.devin": "Devin",
-  "row.detail": "Devin CLI tramite l'Agent Client Protocol"
+  "agent.omp": "omp",
+  "row.detail.devin": "Devin CLI tramite l'Agent Client Protocol",
+  "row.detail.omp": "omp tramite l'Agent Client Protocol"
 }

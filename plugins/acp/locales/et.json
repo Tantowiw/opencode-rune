@@ -6,5 +6,7 @@
   "error.healthTimeout": "ACP sild ei vastanud {{timeout}} s jooksul",
   "error.settleTimeout": "{{name}} ei käivitunud {{timeout}} s jooksul",
   "agent.devin": "Devin",
-  "row.detail": "Devin CLI Agent Client Protocoli kaudu"
+  "agent.omp": "omp",
+  "row.detail.devin": "Devin CLI Agent Client Protocoli kaudu",
+  "row.detail.omp": "omp Agent Client Protocoli kaudu"
 }

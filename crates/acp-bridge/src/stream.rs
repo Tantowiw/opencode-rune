@@ -52,8 +52,8 @@ impl Bridge {
                 plan.raw = json!({ "tool": "todo_write", "rawInput": tools::todos(update) });
                 self.track_tool(sid, plan, &json!({ "status": "completed" }));
             }
-            // Devin reports no cost (contract K9): the app's session cost stays 0. Subagent
-            // contexts repeat the root's report.
+            // Devin reports no cost (contract K9); omp's cost (`cost.amount`, §13 O10) isn't read
+            // yet: the app's session cost stays 0. Subagent contexts repeat the root's report.
             Some("usage_update") if update["_meta"]["cognition.ai/subagent_context"].is_null() => {
                 if self.sessions.get(sid).is_some_and(|s| !s.turn.idle()) {
                     self.emit("session.usage.updated", sid, false, json!({ "sessionID": sid, "cost": 0 }));
@@ -69,7 +69,7 @@ impl Bridge {
 
     /// A `tool_call` / `tool_call_update` for agent call `acp_call` of the running turn. An
     /// update for a call the turn never saw is dropped.
-    fn tool_update(&mut self, sid: &str, acp_call: &str, update: &Value, is_call: bool) {
+    pub(crate) fn tool_update(&mut self, sid: &str, acp_call: &str, update: &Value, is_call: bool) {
         let Some(live) = self.sessions.get_mut(sid).and_then(|s| s.turn.live_mut()) else { return };
         let tool = match live.tools.iter().position(|t| t.acp == acp_call) {
             Some(i) => live.tools.remove(i),
@@ -82,7 +82,15 @@ impl Bridge {
     /// Takes `update` into `tool`, syncs its parts in the transcript, steps its state, and puts
     /// it back in the running turn.
     fn track_tool(&mut self, sid: &str, mut tool: Tool, update: &Value) {
-        let events = tool.merge(update);
+        let mut events = tool.merge(update);
+        // A call the user refused in the dock fails as a rejection, marked or not.
+        if self.sessions.get(sid).and_then(|s| s.turn.live()).is_some_and(|l| crate::permission::refused(&l.asks, &tool.acp)) {
+            for event in &mut events {
+                if let tools::ToolEvent::Fail { rejected } = event {
+                    *rejected = true;
+                }
+            }
+        }
         let dirs = self.dirs(sid);
         let Some(live) = self.sessions.get(sid).and_then(|s| s.turn.live()) else { return };
         let (assistant, mut budget) = (live.assistant.clone(), live.budget);
