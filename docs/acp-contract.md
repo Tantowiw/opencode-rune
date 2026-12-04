@@ -515,8 +515,10 @@ satu tool baru tiap update `plan` (yang dibaca app hanya yang Completed, `featur
 - **R4 — Rewind:** `revert/commit` menyembunyikan pesan dari store; riwayat Devin tidak ikut mundur (dikomentari di kode).
 - **R5 — Steer:** = queue, dikirim setelah `end_turn`.
 - **R6 — Mode Devin:** `accept-edits` dibiarkan.
-- **R7 — Stub 404 vs kosong:** ditentukan dari pengukuran Fase 1 (laju retry `client-mcp` terhadap 404, jeda create→prompt
-  terhadap `browser/*`); bila 404 memicu retry rapat atau jeda, balas bentuk sukses kosong.
+- **R7 — Stub 404 vs kosong:** diukur di Fase 1: `client-mcp` dicoba ulang sekali per ±60 s terhadap 404 (server asli:
+  WebSocket yang tersambung ulang tiap ±12 s); `rpc/experimental.browser/attach` 404 dijawab dalam <1 ms dan prompt menyusul
+  tepat setelah balasan `POST /api/session` (jeda create→prompt ±1,1 s seluruhnya dari `session/new`). **Keputusan: 404 tetap**
+  untuk `client-mcp`, `experimental/flag`, `rpc/experimental.browser/*`.
 - **R8 — Daftar session:** `session/list` tanpa `cwd`, hanya `hasUserMessages:true`, maks 500; `isLocked` tampil, prompt ditolak
   dengan error jelas; `session/close` saat keluar/hapus; kunci diuji di Fase 3.
 
