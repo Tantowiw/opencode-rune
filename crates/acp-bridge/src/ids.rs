@@ -135,11 +135,14 @@ fn fresh(prefix: &str, ms: u64, descending: bool) -> String {
 /// The time a UUIDv7 session id was made (omp's ids are UUIDv7: their first 48 bits are the
 /// milliseconds since the epoch, RFC 9562 §5.7); `None` for any other id.
 pub fn uuid7_ms(id: &str) -> Option<i64> {
-    let hex: String = id.chars().filter(|c| *c != '-').collect();
-    if hex.len() != 32 || !hex.chars().all(|c| c.is_ascii_hexdigit()) || hex.as_bytes()[12] != b'7' {
+    // 8-4-4-4-12 hex digits, version 7, variant 10xx, and a time no later than a day from now.
+    let groups: Vec<&str> = id.split('-').collect();
+    let shaped = groups.iter().map(|g| g.len()).eq([8, 4, 4, 4, 12]) && groups.iter().all(|g| g.chars().all(|c| c.is_ascii_hexdigit()));
+    if !shaped || !groups[2].starts_with('7') || !groups[3].starts_with(['8', '9', 'a', 'b', 'A', 'B']) {
         return None;
     }
-    i64::from_str_radix(&hex[..12], 16).ok()
+    let ms = i64::from_str_radix(&format!("{}{}", groups[0], groups[1]), 16).ok()?;
+    (ms <= now_ms() + 86_400_000).then_some(ms)
 }
 
 /// An RFC 3339 time (`2026-12-04T03:03:08+00:00`, `2026-12-04T03:02:55.000Z`, fractions of any

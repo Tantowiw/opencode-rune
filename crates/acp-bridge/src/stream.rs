@@ -52,8 +52,8 @@ impl Bridge {
                 plan.raw = json!({ "tool": "todo_write", "rawInput": tools::todos(update) });
                 self.track_tool(sid, plan, &json!({ "status": "completed" }));
             }
-            // Devin reports no cost (contract K9): the app's session cost stays 0. Subagent
-            // contexts repeat the root's report.
+            // Devin reports no cost (contract K9); omp's cost (`cost.amount`, §13 O10) isn't read
+            // yet: the app's session cost stays 0. Subagent contexts repeat the root's report.
             Some("usage_update") if update["_meta"]["cognition.ai/subagent_context"].is_null() => {
                 if self.sessions.get(sid).is_some_and(|s| !s.turn.idle()) {
                     self.emit("session.usage.updated", sid, false, json!({ "sessionID": sid, "cost": 0 }));

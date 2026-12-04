@@ -267,7 +267,7 @@ impl Bridge {
                     // A listing read between the probe's making and its answer has it: gone again.
                     match self.by_acp.get(acp).cloned() {
                         Some(sid) => self.forget(&sid),
-                        None => self.save_map(),
+                        None => self.save_map_now(),
                     }
                 }
             }

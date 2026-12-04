@@ -160,8 +160,8 @@ impl Tool {
             Some("in_progress") => events.push(ToolEvent::Run),
             Some("completed") => events.push(ToolEvent::Complete),
             // A command that ran to its exit is done whatever its code (omp fails it when it isn't
-            // 0): OpenCode's shell shows it completed, with the code (`packages/opencode/src/tool/bash.ts`).
-            Some("failed") if exit.is_some() => events.push(ToolEvent::Complete),
+            // 0): OpenCode's shell part shows it completed, with the code in its metadata.
+            Some("failed") if exit.is_some() && self.raw["kind"] == "execute" => events.push(ToolEvent::Complete),
             Some("failed") => events.push(ToolEvent::Fail { rejected: update["_meta"]["cognition.ai/rejected"] == true }),
             _ => {}
         }

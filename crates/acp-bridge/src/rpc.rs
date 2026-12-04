@@ -42,11 +42,15 @@ pub struct RpcError {
     pub message: String,
 }
 
+/// Longest `data.details` an error message carries (a trace can run long).
+const DETAILS_LIMIT: usize = 2048;
+
 /// What an agent's JSON-RPC error says: its message, with `data.details` when it has them (in
 /// place of a bare "Internal error").
 fn error_message(e: &Value) -> String {
     let message = e["message"].as_str().unwrap_or("agent error");
-    match e["data"]["details"].as_str().map(str::trim).filter(|d| !d.is_empty()) {
+    let details = e["data"]["details"].as_str().map(|d| crate::tools::clip(d.trim(), DETAILS_LIMIT)).filter(|d| !d.is_empty());
+    match details {
         Some(details) if message == "Internal error" => details.to_owned(),
         Some(details) => format!("{message}: {details}"),
         None => message.to_owned(),

@@ -594,7 +594,7 @@ menjawab `-32603 … ACP session not found`. `session/list` tanpa `cwd` memuat *
 | O10 | `usage_update {size: 1000000, used, cost: {amount (kumulatif USD), currency}}`; `session_info_update` hanya `updatedAt` (judul tidak dikirim di uji ini); `available_commands_update` (129 perintah) | tanpa biaya, `size` 262144 | Biaya dan `size` belum dipakai (`cost: 0`, `CONTEXT`); diabaikan diam-diam |
 | O11 | `session/list` entri `{sessionId (UUIDv7), cwd, title?, updatedAt, _meta {messageCount, size}}`; tanpa `nextCursor` di uji (15 entri); `cwd` memfilter | `cognition.ai/createdAt`, `hasUserMessages`, `isLocked` | `created` dari UUIDv7 (`ids::uuid7_ms`) agar id `ses_` stabil; tidak ada `isLocked` |
 | O12 | Replay `session/load`: `user_message_chunk` dan `agent_message_chunk` dengan `messageId` (tanpa waktu, tanpa `clientMessageId`), `tool_call` + `tool_call_update` akhir; **tanpa reasoning**; jawaban `session/load` membawa `configOptions` | `cognition.ai/timestamp`, `clientMessageId` | Batas pesan user dari `messageId`; waktu dihitung dari pembuatan session (`Replay::since`) |
-| O13 | Probe katalog tidak bisa dihapus | `session/delete` | Probe ditutup (`session/close`) dan diberi tombstone |
+| O13 | Probe katalog tidak bisa dihapus | `session/delete` | Probe ditutup (`session/close`) dan dicatat di `Bridge::probes` (bukan tombstone, yang dibuang setelah daftar lengkap) |
 
 **Batasan omp di app:** tanpa MCP (omp di ACP hanya memakai MCP dari klien; jembatan mengirim `[]`); sign-in hanya di terminal
 omp (`/login`); session tidak bisa dihapus (501); tidak ada penanda session terbuka di TUI omp; mode `always-ask` omp butuh form

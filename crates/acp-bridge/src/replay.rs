@@ -20,6 +20,9 @@ use crate::tools::{self, Tool, ToolEvent, ToolState};
 pub struct Replay {
     messages: Vec<Value>,
     last: i64,
+    /// When the session began: the clock of updates without a time of their own (omp). Updates
+    /// with one (Devin's) keep theirs.
+    base: i64,
     /// Ids made so far: each new message's seed.
     minted: u64,
     /// The agent's session id, the other half of each seed.
@@ -42,7 +45,7 @@ enum Open {
 impl Replay {
     /// A replay whose untimed updates count from `since` (ms since the epoch; 0 when unknown).
     pub fn since(since: i64) -> Replay {
-        Replay { last: since.max(0), ..Replay::default() }
+        Replay { base: since.max(0), ..Replay::default() }
     }
 
     pub fn push(&mut self, update: &Value, agent: &str, acp: &str) {
@@ -159,7 +162,8 @@ impl Replay {
 
     /// A strictly increasing time: the update's own stamp when it has one.
     fn at(&mut self, stamp: Option<i64>) -> i64 {
-        let at = stamp.unwrap_or(self.last + 1).max(self.last + 1);
+        let floor = if stamp.is_some() { self.last } else { self.last.max(self.base) };
+        let at = stamp.unwrap_or(floor + 1).max(floor + 1);
         self.last = at;
         at
     }

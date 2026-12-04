@@ -28,8 +28,8 @@ use crate::tools::{self, ToolEvent};
 use crate::turn::{Turn, TurnEvent};
 
 /// "Allow always" picks only these options, in this order: Devin's "this session" and "this
-/// folder". Never one that reaches past the folder (`allow_always_global`) or turns permissions
-/// off (`switch_bypass`), whatever its kind says.
+/// folder" (omp's `allow_always` holds for the thread only). Never one that reaches past the
+/// folder (`allow_always_global`) or turns permissions off (`switch_bypass`), whatever its kind says.
 const ALWAYS: [&str; 2] = ["allow_session", "allow_always"];
 
 #[derive(Debug)]
@@ -111,7 +111,7 @@ pub fn step(ask: &mut Ask, event: AskEvent) -> AskEffect {
 
 /// Whether the user refused agent call `acp_call` in the dock.
 pub fn refused(asks: &[Ask], acp_call: &str) -> bool {
-    asks.iter().any(|a| a.tool == acp_call && matches!(a.state, AskState::Replied { decision: Decision::Reject }))
+    !acp_call.is_empty() && asks.iter().any(|a| a.tool == acp_call && matches!(a.state, AskState::Replied { decision: Decision::Reject }))
 }
 
 /// The option for "always": the first of [`ALWAYS`] the request offers.
@@ -143,10 +143,13 @@ impl Bridge {
         let cancelled = || Some(rpc::result(request, json!({ "outcome": { "outcome": "cancelled" } })));
         let Some(sid) = params["sessionId"].as_str().and_then(|a| self.by_acp.get(a)).cloned() else { return cancelled() };
         let acp_call = params["toolCall"]["toolCallId"].as_str().unwrap_or("").to_owned();
-        // A call the turn hasn't seen yet (omp asks first) is made from the request.
-        let unseen = self.sessions.get(&sid).is_some_and(|s| {
-            !matches!(s.turn, Turn::Cancelling { .. }) && s.turn.live().is_some_and(|l| !acp_call.is_empty() && !l.tools.iter().any(|t| t.acp == acp_call))
-        });
+        // A call the turn hasn't seen yet (omp asks first) is made from the request, when the
+        // request describes it (Devin's carries only the id: no call is made from that).
+        let described = ["title", "kind", "rawInput"].iter().any(|k| !params["toolCall"][*k].is_null());
+        let unseen = described
+            && self.sessions.get(&sid).is_some_and(|s| {
+                !matches!(s.turn, Turn::Cancelling { .. }) && s.turn.live().is_some_and(|l| !acp_call.is_empty() && !l.tools.iter().any(|t| t.acp == acp_call))
+            });
         if unseen {
             let mut call = params["toolCall"].clone();
             // A file operation inside an edit (omp's move or delete) says no kind; its locations

@@ -511,8 +511,10 @@ Regresi lolos (fase2, fase21, fase3, fixes4, files25, alur UI Add project → ch
 
 ## Fase omp — agent ACP kedua — 4 Des 2026
 
-- **Status:** selesai, menunggu review. Branch `feat/acp-omp` (worktree terpisah) dari `feat/acp-client` `4bf59e78`.
-  Plan: `~/.opencode/plan/acp-omp.md` rev 2 (review Mythos 5.2 High: approve with changes; keputusan D1–D6 ikut rekomendasi).
+- **Status:** selesai dan direview (Mythos 5.2 High: approve with changes; perbaikan di bagian akhir). Branch `feat/acp-omp`
+  (worktree terpisah), di-rebase ke `feat/acp-client` `6b700995` (sudah termasuk arsip session). Plan rev 2 (di luar repo) direview Mythos 5.2 High; keputusan D1–D6
+  ikut rekomendasi: D1 tunggu Fase 3, D2 hapus omp → 501, D3 omp tak terpasang → diam (`absent`), D4 kuota omp untuk uji
+  dengan `--max-cost 2`, D5 semua agent mulai saat app dibuka, D6 tanpa MCP.
 - **Kontrak:** `docs/acp-contract.md` §13 (O1–O13), dari rekaman JSON-RPC langsung ke `omp acp` 19.0.1.
 
 ### Yang dibangun
@@ -527,7 +529,7 @@ Regresi lolos (fase2, fase21, fase3, fixes4, files25, alur UI Add project → ch
 | Probe katalog (O13) | Agent tanpa `delete`: probe ditutup (`session/close`) dan dicatat di `Bridge::probes` (disimpan di peta, tidak ikut dibersihkan seperti tombstone, tidak pernah didaftarkan); probe yang sempat terbaca daftar dilupakan (`forget`) saat jawabannya tiba |
 | Error agent (O2) | `data.details` menggantikan "Internal error" (omp: "No model selected. Use /login, …") (`rpc.rs`) |
 | Judul | `--acp-bridge --title <nama> -- <perintah>` (`launch/acp_bridge.rs`): "omp", bukan "Omp" |
-| Plugin | `plugins/acp/agents.js` (Devin, omp) dipakai kedua half; `app.js` satu runner per agent (state machine `machine.js`, jembatan, antrean dispatch sendiri); `init.js` keterangan per agent (`row.detail.<id>`); 63 locale (`agent.omp`, `row.detail.devin`, `row.detail.omp`) |
+| Plugin | `plugins/acp/agents.js` (Devin, omp) dibaca `app.js`; `app.js` satu runner per agent (state machine `machine.js`, jembatan, antrean dispatch sendiri); `init.js` keterangan per agent (`row.detail.<id>`); 63 locale (`agent.omp`, `row.detail.devin`, `row.detail.omp`) |
 
 ### Verifikasi
 
@@ -551,7 +553,20 @@ draft `Default · omp / Claude Opus 5.5 · High` → prompt shell → dock "shel
 
 **Regresi Devin (jembatan):** 244 model, default Fusion; prompt → "pong"; hapus → 204 (hilang dari Devin); tidak ada proses tersisa.
 
-**Gerbang:** `cargo clippy -p acp-bridge --all-targets -- -D warnings` bersih; nol diagnostik clippy di `launch/acp_bridge.rs` dan
+**Uji tambahan (setelah review, jembatan + omp asli):**
+- Always allow → shell kedua tanpa dock (tidak ada `permission.asked`).
+- Stop di tengah shell yang berjalan → `tool.failed → step.failed → execution.interrupted`, part `aborted`.
+- Susulan saat sibuk (steer) → `inbox.enqueued` lalu `delivered` setelah turn; jawaban "after-busy".
+- omp dimatikan di tengah turn: SIGTERM → omp membatalkan turn sendiri dan tetap hidup (`interrupted`); SIGKILL →
+  `execution.failed` "omp stopped (its output closed)", part `aborted`, status `failed` (plugin: Sign in/Authenticate
+  menyalakan ulang, sama dengan Devin).
+- PATH tanpa omp → status `failed` "could not start omp acp …" → `absent` di plugin (diam, tidak terdaftar).
+- Waktu: `session/new` 0,1–0,6 s, `session/load` 0,56 s (rekaman); buka session dari jembatan baru 56 ms. Jauh di bawah 12 s / 25 s.
+
+**Tidak diuji:** `pwsh scripts/web.ps1 -Check` (pwsh tidak terpasang); total `scripts/clippy.sh` (hanya path yang disentuh);
+omp dengan konfigurasi izin selain bawaan (lihat batasan nama part).
+
+**Gerbang:** `cargo clippy -p acp-bridge --all-targets -- -D warnings` bersih; `cargo check -p session-view --examples` lolos; nol diagnostik clippy di `launch/acp_bridge.rs` dan
 `plugin_host/services/process.rs`; `scripts/guardrails.sh` 11/11; build `dev-fast` lolos.
 
 ### Ditemukan saat uji
@@ -569,3 +584,26 @@ draft `Default · omp / Claude Opus 5.5 · High` → prompt shell → dock "shel
 - Biaya (`usage_update.cost`, kumulatif USD) dan ukuran konteks omp (`size` 1 000 000) belum dipakai: biaya 0, konteks 262 144.
 - Satu session probe kosong tertinggal di riwayat omp pengguna (folder home) pada start pertama tanpa katalog.
 - Steering asli omp (`_meta.steering`) belum dipakai: susulan saat sibuk tetap menunggu turn selesai.
+- Waktu pesan replay omp sintetis (omp tidak menyimpan waktu di replay): semuanya beberapa milidetik setelah pembuatan session.
+- Nama part ditentukan saat call pertama kali dilihat. Untuk omp itu request izin (tanpa `name`), jadi nama berasal dari `kind`:
+  bawaan omp (shell, pindah/hapus di dalam edit) benar; bila konfigurasi omp membuat `write` atau tool lain meminta izin, part
+  bisa bernama `edit`/`other`. Perbaikan penuh: state call "diketahui dari request" sebelum part ditulis.
+- **Ditunda (plan O14, O15):** ekor stderr agent tetap dibuang (stderr Devin adalah log tracing yang bisa memuat perintah dan path,
+  keputusan Fase 1); `/acp/status` tetap mengirim teks, dan plugin mengenali agent tak terpasang dari teks jembatan sendiri
+  ("could not start"). Kode alasan bertipe ditunda sampai ada pesan status yang ditampilkan ke pengguna.
+- Session kosong omp (`_meta.messageCount: 0`) tidak disaring: riwayat omp nyata memuat session `messageCount: 0` berukuran
+  besar, jadi saringan itu bisa menyembunyikan percakapan. Probe disembunyikan lewat `probes`; probe yang timeout (id tak
+  diketahui) atau peta yang hilang membuatnya muncul sebagai session kosong.
+
+### Perbaikan setelah review omp — 4 Des 2026
+
+| Temuan | Perbaikan |
+|---|---|
+| M1 laporan | Uji tambahan di atas; O14/O15 dan yang tidak diuji ditulis eksplisit |
+| m2 call hantu | Call dibuat dari request izin hanya bila request mendeskripsikannya (`title`/`kind`/`rawInput`) |
+| m3 replay Devin | `Replay::since` jadi dasar terpisah, hanya untuk update tanpa waktu; update bertanda waktu (Devin) tidak bergeser |
+| m4 exit | `failed` + kode keluar → selesai hanya untuk kind `execute` |
+| m5 probe | Probe disimpan langsung (`save_map_now`); saringan `messageCount` tidak dipakai (lihat batasan) |
+| m6 error panjang | `data.details` dipotong 2 KB |
+| m7 UUIDv7 | Bentuk 8-4-4-4-12, versi 7, varian 10xx, waktu ≤ sekarang + 1 hari |
+| Nit | Kontrak O13 (`probes`, bukan tombstone); komentar `agents.js`, `ALWAYS`, biaya; `refused` mengabaikan id kosong; kutipan file resmi yang tak terverifikasi dihapus |

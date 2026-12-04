@@ -1,10 +1,10 @@
-// The agents the ACP plugin runs (a fork-only plugin: the official app has no ACP), shared by its
-// app half (`app.js`, which starts each one's bridge) and its window half (`init.js`, each one's
-// row in Settings › Servers).
+// The agents the ACP plugin runs (a fork-only plugin: the official app has no ACP): its app half
+// (`app.js`) starts each one's bridge and lists its server entry; its window half (`init.js`)
+// draws the row of whichever entry the source lists, by id.
 //
 // `id` is the agent's server entry (`acp:<id>` in the app's server list and settings: Devin's
-// never changes), `command` what its bridge starts (`opencode-desktop --acp-bridge -- <command>`;
-// the bridge keeps its files under the command's name). Its shown name and Settings detail are
+// never changes), `command` what its bridge starts (`opencode-desktop --acp-bridge --title <name>
+// -- <command>`; the bridge keeps its files under the command's name). Its shown name and Settings detail are
 // the locale keys `agent.<id>` and `row.detail.<id>`. An agent that isn't installed is left out
 // quietly (`machine.js`, `absent`).
 //
