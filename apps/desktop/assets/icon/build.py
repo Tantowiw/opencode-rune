@@ -1,4 +1,8 @@
-"""Build ../icon.icns from art-512.png: the full-bleed art placed on Apple's macOS icon grid
+"""Fork-only: art-512.png is the official art desaturated to gray (CoreImage CIColorControls, saturation 0,
+contrast 1.05) so this fork's app is told apart from the official one in the Dock; ../icon.ico was then made with
+Pillow (no ImageMagick here) at the sizes below.
+
+Build ../icon.icns from art-512.png: the full-bleed art placed on Apple's macOS icon grid
 (body = 824/1024 of the canvas, centred, soft drop shadow beneath). Run: uv run --with pillow --with numpy --with scipy python build.py
 
 ../icon.ico (Windows: the exe, Start menu, taskbar and Explorer icon) is the full-bleed art at every size the shell
