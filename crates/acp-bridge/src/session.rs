@@ -267,3 +267,38 @@ pub fn page(messages: &[Value], limit: usize, cursor: Option<&str>) -> Value {
     }
     json!({ "data": data, "cursor": cursor })
 }
+
+/// Turns a record left open (the bridge was ended mid-turn: `TerminateProcess` on Windows, a
+/// crash or a kill anywhere) closes as interrupted: the reply ends with an `aborted` error, calls
+/// still open fail, and an `idle` notice follows, as a stopped turn's would. Read back from disk
+/// before any turn of this bridge runs, so whatever is open here was left by an earlier one.
+/// The messages it changed or added (to write back).
+pub fn close_dangling(messages: &mut Vec<Value>, was_running: bool) -> Vec<Value> {
+    let aborted = json!({ "type": "aborted", "message": "Interrupted: the bridge stopped before the turn ended" });
+    let mut changed = Vec::new();
+    let mut last = 0;
+    for m in messages.iter_mut() {
+        last = last.max(m["time"]["created"].as_i64().unwrap_or(0));
+        if m["type"] != "assistant" || !m["time"]["completed"].is_null() || !m["error"].is_null() {
+            continue;
+        }
+        for part in m["content"].as_array_mut().into_iter().flatten() {
+            if part["type"] == "tool" && matches!(part["state"]["status"].as_str(), Some("pending" | "running")) {
+                part["state"]["status"] = "error".into();
+                part["state"]["error"] = aborted.clone();
+            }
+        }
+        m["time"]["completed"] = m["time"]["created"].clone();
+        m["finish"] = "error".into();
+        m["error"] = aborted.clone();
+        changed.push(m.clone());
+    }
+    let ends_idle = messages.iter().max_by_key(|m| (m["time"]["created"].as_i64().unwrap_or(0), m["id"].as_str().unwrap_or("").to_owned())).is_some_and(|m| m["type"] == "idle");
+    // A turn cut before its reply reached the disk leaves only its prompt: the map says it ran.
+    if (!changed.is_empty() || was_running) && !ends_idle && !messages.is_empty() {
+        let idle = json!({ "id": crate::ids::ascending("msg"), "time": { "created": last + 1 }, "type": "idle", "outcome": "interrupted" });
+        messages.push(idle.clone());
+        changed.push(idle);
+    }
+    changed
+}

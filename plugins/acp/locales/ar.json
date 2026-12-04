@@ -1,0 +1,10 @@
+{
+  "source.title": "الوكلاء (ACP)",
+  "label": "ACP",
+  "error.exited": "توقف جسر ACP (الرمز {{code}}){{output}}",
+  "error.noPort": "لم يبدأ جسر ACP خلال {{timeout}} ث",
+  "error.healthTimeout": "لم يستجب جسر ACP خلال {{timeout}} ث",
+  "error.settleTimeout": "لم يبدأ {{name}} خلال {{timeout}} ث",
+  "agent.devin": "Devin",
+  "row.detail": "Devin CLI عبر Agent Client Protocol"
+}

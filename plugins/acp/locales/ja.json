@@ -1,0 +1,10 @@
+{
+  "source.title": "エージェント (ACP)",
+  "label": "ACP",
+  "error.exited": "ACP ブリッジが終了しました（コード {{code}}）{{output}}",
+  "error.noPort": "ACP ブリッジが {{timeout}} 秒以内に起動しませんでした",
+  "error.healthTimeout": "ACP ブリッジが {{timeout}} 秒以内に応答しませんでした",
+  "error.settleTimeout": "{{name}} が {{timeout}} 秒以内に起動しませんでした",
+  "agent.devin": "Devin",
+  "row.detail": "Agent Client Protocol 経由の Devin CLI"
+}

@@ -1,0 +1,10 @@
+{
+  "source.title": "Ajantoù (ACP)",
+  "label": "ACP",
+  "error.exited": "Paouezet eo ar pont ACP (kod {{code}}){{output}}",
+  "error.noPort": "N'eo ket loc'het ar pont ACP e-pad {{timeout}} s",
+  "error.healthTimeout": "N'en deus ket respontet ar pont ACP e-pad {{timeout}} s",
+  "error.settleTimeout": "N'eo ket loc'het {{name}} e-pad {{timeout}} s",
+  "agent.devin": "Devin",
+  "row.detail": "Devin CLI dre an Agent Client Protocol"
+}

@@ -1,0 +1,10 @@
+{
+  "source.title": "Tác tử (ACP)",
+  "label": "ACP",
+  "error.exited": "Cầu nối ACP đã dừng (mã {{code}}){{output}}",
+  "error.noPort": "Cầu nối ACP không khởi động trong {{timeout}} giây",
+  "error.healthTimeout": "Cầu nối ACP không phản hồi trong {{timeout}} giây",
+  "error.settleTimeout": "{{name}} không khởi động trong {{timeout}} giây",
+  "agent.devin": "Devin",
+  "row.detail": "Devin CLI qua Agent Client Protocol"
+}

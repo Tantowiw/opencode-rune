@@ -1,0 +1,10 @@
+{
+  "source.title": "Ügynökök (ACP)",
+  "label": "ACP",
+  "error.exited": "Az ACP-híd leállt (kód: {{code}}){{output}}",
+  "error.noPort": "Az ACP-híd nem indult el {{timeout}} mp alatt",
+  "error.healthTimeout": "Az ACP-híd nem válaszolt {{timeout}} mp alatt",
+  "error.settleTimeout": "{{name}} nem indult el {{timeout}} mp alatt",
+  "agent.devin": "Devin",
+  "row.detail": "Devin CLI az Agent Client Protocolon keresztül"
+}

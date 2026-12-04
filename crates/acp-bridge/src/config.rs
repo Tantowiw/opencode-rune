@@ -25,6 +25,8 @@ pub struct Catalog {
     /// `(value, name, takes images)`.
     pub models: Vec<(String, String, bool)>,
     pub efforts: Vec<String>,
+    /// The agent's speeds (`speed`, e.g. `standard`, `fast`); the first is a model's own.
+    pub speeds: Vec<String>,
     /// `(value, name, description)`.
     pub modes: Vec<(String, String, String)>,
     /// The option ids to set each with.
@@ -59,8 +61,11 @@ impl Catalog {
         let modes = mode
             .map(|o| choices(o).into_iter().filter_map(|c| Some((c["value"].as_str()?.to_owned(), c["name"].as_str().unwrap_or("").to_owned(), c["description"].as_str().unwrap_or("").to_owned()))).collect())
             .unwrap_or_default();
+        let speed = option(options, "speed");
+        let speeds = speed.map(|o| choices(o).into_iter().filter_map(|c| c["value"].as_str().map(str::to_owned)).collect()).unwrap_or_default();
         let id = |o: Option<&Value>| o.and_then(|o| o["id"].as_str()).map(str::to_owned);
-        Some(Catalog { models, efforts, modes, ids: Picks { model: id(Some(model)), effort: id(effort), mode: id(mode) }, defaults: Picks::read(options), raw: options.clone() })
+        let ids = Picks { model: id(Some(model)), effort: id(effort), speed: id(speed), mode: id(mode) };
+        Some(Catalog { models, efforts, speeds, modes, ids, defaults: Picks::read(options), raw: options.clone() })
     }
 }
 
@@ -69,6 +74,22 @@ impl Catalog {
     /// the app shows the id (Devin's `accept-edits` is "Code").
     pub fn agent_id(&self, value: &str) -> String {
         self.modes.iter().find(|(v, _, _)| v == value).map_or_else(|| value.to_owned(), |(_, name, _)| slug(name))
+    }
+
+    /// The app's model id for `model` at `speed`: the model's own at its first (standard) speed.
+    pub fn model_id(&self, model: &str, speed: Option<&str>) -> String {
+        match speed.filter(|s| self.speeds.first().is_some_and(|first| first != s)) {
+            Some(speed) => format!("{model}{AT}{speed}"),
+            None => model.to_owned(),
+        }
+    }
+
+    /// An app model id as `(model, speed)`: `x@fast` → `(x, fast)`, `x` → `(x, standard)`.
+    fn split_model<'a>(&'a self, id: &'a str) -> (&'a str, Option<&'a str>) {
+        match id.split_once(AT) {
+            Some((model, speed)) if self.speeds.iter().any(|s| s == speed) => (model, Some(speed)),
+            _ => (id, self.speeds.first().map(String::as_str)),
+        }
     }
 
     /// The mode an app agent id names (its slug, or the mode value itself).
@@ -112,20 +133,27 @@ pub enum CatalogState {
 pub struct Picks {
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub speed: Option<String>,
     pub mode: Option<String>,
 }
+
+/// The separator of a model id at a speed other than its own (`swe-2-1-medium@fast`): the app
+/// lists a model's speeds as models of their own, each naming the one it is a speed of
+/// (`crates/session-view/src/pickers/speed.rs`, `experimental.speed`).
+const AT: char = '@';
 
 impl Picks {
     /// The current values in a `configOptions` list.
     pub fn read(options: &Value) -> Picks {
         let current = |category: &str| option(options, category).and_then(|o| o["currentValue"].as_str()).map(str::to_owned);
-        Picks { model: current("model"), effort: current("thought_level"), mode: current("mode") }
+        Picks { model: current("model"), effort: current("thought_level"), speed: current("speed"), mode: current("mode") }
     }
 
     /// Takes in what `other` knows.
     fn merge(&mut self, other: Picks) {
         self.model = other.model.or(self.model.take());
         self.effort = other.effort.or(self.effort.take());
+        self.speed = other.speed.or(self.speed.take());
         self.mode = other.mode.or(self.mode.take());
     }
 }
@@ -157,7 +185,12 @@ impl Default for SessionConfig {
 impl SessionConfig {
     /// The next `(config id, value)` the agent doesn't run with yet: model, thinking level, mode.
     fn needed(&self, ids: &Picks) -> Option<(String, String)> {
-        let pairs = [(&ids.model, &self.wanted.model, &self.current.model), (&ids.effort, &self.wanted.effort, &self.current.effort), (&ids.mode, &self.wanted.mode, &self.current.mode)];
+        let pairs = [
+            (&ids.model, &self.wanted.model, &self.current.model),
+            (&ids.effort, &self.wanted.effort, &self.current.effort),
+            (&ids.speed, &self.wanted.speed, &self.current.speed),
+            (&ids.mode, &self.wanted.mode, &self.current.mode),
+        ];
         pairs.into_iter().find_map(|(id, want, now)| Some((id.clone()?, want.clone().filter(|w| Some(w) != now.as_ref())?)))
     }
 
@@ -167,6 +200,8 @@ impl SessionConfig {
             self.wanted.model = None;
         } else if ids.effort.as_deref() == Some(id) {
             self.wanted.effort = None;
+        } else if ids.speed.as_deref() == Some(id) {
+            self.wanted.speed = None;
         } else if ids.mode.as_deref() == Some(id) {
             self.wanted.mode = None;
         }
@@ -175,7 +210,12 @@ impl SessionConfig {
     /// The composer's view: `(agent, model)` as a session record or step names them.
     pub fn shown(&self, name: &str, catalog: Option<&Catalog>) -> (String, Value) {
         let agent = self.current.mode.as_deref().map_or_else(|| name.to_owned(), |m| catalog.map_or_else(|| m.to_owned(), |c| c.agent_id(m)));
-        let model = json!({ "id": self.current.model.clone().unwrap_or_else(|| name.to_owned()), "providerID": name, "variant": self.current.effort.clone().unwrap_or_else(|| "default".into()) });
+        let id = match (&self.current.model, catalog) {
+            (Some(model), Some(c)) => c.model_id(model, self.current.speed.as_deref()),
+            (Some(model), None) => model.clone(),
+            (None, _) => name.to_owned(),
+        };
+        let model = json!({ "id": id, "providerID": name, "variant": self.current.effort.clone().unwrap_or_else(|| "default".into()) });
         (agent, model)
     }
 }
@@ -236,9 +276,10 @@ impl Bridge {
     pub fn want(&mut self, sid: &str, body: &Value) {
         let Some(c) = self.catalog().cloned() else { return };
         let Some(s) = self.sessions.get_mut(sid) else { return };
-        let model = body["model"]["id"].as_str().or_else(|| body["modelID"].as_str());
-        if let Some(m) = model.filter(|m| c.models.iter().any(|(v, _, _)| v == m)) {
+        let picked = body["model"]["id"].as_str().or_else(|| body["modelID"].as_str()).map(|id| c.split_model(id));
+        if let Some((m, speed)) = picked.filter(|(m, _)| c.models.iter().any(|(v, _, _)| v == m)) {
             s.config.wanted.model = Some(m.to_owned());
+            s.config.wanted.speed = speed.map(str::to_owned);
         }
         if let Some(e) = body["model"]["variant"].as_str().filter(|e| c.efforts.iter().any(|v| v == e)) {
             s.config.wanted.effort = Some(e.to_owned());
@@ -338,7 +379,17 @@ impl Bridge {
                 let first = |(v, _, _): &&(String, String, bool)| c.defaults.model.as_deref() != Some(v.as_str());
                 let mut models: Vec<_> = c.models.iter().collect();
                 models.sort_by_key(first);
-                Value::Array(models.into_iter().map(|(v, n, img)| model_entry(&self.name, v, n, *img, &c.efforts)).collect())
+                // Each model at each speed past its own, as a model naming the one it is a speed of.
+                let entries = models.into_iter().flat_map(|(v, n, img)| {
+                    let mut out = vec![model_entry(&self.name, v, n, *img, &c.efforts)];
+                    for speed in c.speeds.iter().skip(1) {
+                        let mut faster = model_entry(&self.name, &format!("{v}{AT}{speed}"), n, *img, &c.efforts);
+                        faster["experimental"] = json!({ "speed": { "base": v, "id": speed, "faster": true } });
+                        out.push(faster);
+                    }
+                    out
+                });
+                Value::Array(entries.collect())
             }
         };
         json!({ "location": { "directory": dir.unwrap_or(&self.cwd) }, "data": data })
@@ -348,7 +399,7 @@ impl Bridge {
     /// naming the agent's default model, as `opencode.json`'s `model` would, so the app's pickers
     /// start on it (`crates/session-view/src/pickers/mod.rs:409-420`).
     pub fn config_documents(&self) -> Value {
-        match self.catalog().and_then(|c| c.defaults.model.as_deref()) {
+        match self.catalog().and_then(|c| Some(c.model_id(c.defaults.model.as_deref()?, c.defaults.speed.as_deref()))) {
             Some(model) => json!([{ "type": "document", "path": "", "info": { "model": format!("{}/{model}", self.name) } }]),
             None => json!([]),
         }

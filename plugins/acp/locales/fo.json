@@ -1,0 +1,10 @@
+{
+  "source.title": "Agentar (ACP)",
+  "label": "ACP",
+  "error.exited": "ACP-brúgvin steðgaði (kota {{code}}){{output}}",
+  "error.noPort": "ACP-brúgvin byrjaði ikki innan {{timeout}} s",
+  "error.healthTimeout": "ACP-brúgvin svaraði ikki innan {{timeout}} s",
+  "error.settleTimeout": "{{name}} byrjaði ikki innan {{timeout}} s",
+  "agent.devin": "Devin",
+  "row.detail": "Devin CLI gjøgnum Agent Client Protocol"
+}

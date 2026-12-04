@@ -486,4 +486,16 @@ Dikerjakan langsung oleh Claude atas permintaan pengguna. Commit `a91570c7` (dan
 
 **Regresi setelah Fase 2.5/4:** keamanan + izin + Stop (fase2), Allow always / Stop+reply 404 / Halted (fase21), hapus di Devin / quit lewat stdin / login agent palsu (fase3), mode dev / SIGTERM di tengah turn (fixes4), file+git (files25), alur UI Add project → chat → restart → riwayat — semuanya lolos. `cargo clippy -p acp-bridge --all-targets -- -D warnings` bersih; guardrails 11/11.
 
-**Terbuka:** opsi `speed` Devin tidak ditampilkan; locale plugin hanya `en`; tombstone hapus terus tumbuh; Windows tanpa penanganan sinyal.
+**Terbuka:** ditutup di bagian berikut.
+
+## Item terbuka ditutup — 4 Des 2026
+
+| Item | Perbaikan | Bukti |
+|---|---|---|
+| **Speed Devin** | Opsi \`speed\` Devin (\`standard\`, \`fast\`) masuk katalog; tiap model mendapat entri \`<model>@fast\` dengan \`experimental.speed {base, id, faster: true}\`, sehingga app menampilkannya sebagai kecepatan model itu (\`crates/session-view/src/pickers/speed.rs\`). Pilihan dipetakan ke \`set_config_option(speed)\` (urutan: model → thinking → speed → mode); default speed ikut di \`/api/config\` | Log RPC: \`speed=fast\`, lalu \`speed=standard\`; \`/api/session/:id\` menampilkan \`…@fast\`. UI: \`/speed\` ("Switch to the next model speed") memunculkan pill **Fast** di composer (pill disembunyikan saat standard, seperti app resmi) |
+| **Locale plugin** | \`plugins/acp/locales\` kini 63 bahasa (set yang sama dengan plugin WSL); placeholder \`{{…}}\` dicek otomatis; nama produk/protokol (ACP, Devin, Agent Client Protocol) tidak diterjemahkan | 62 file baru, 0 placeholder salah; plugin termuat tanpa error |
+| **Tombstone tumbuh** | Setiap daftar \`session/list\` yang terbaca lengkap (halaman terakhir, tidak terpotong batas) membuang tombstone untuk session yang tidak lagi dimiliki agent (\`Bridge::list_seen\`) | Hapus session → 1 tombstone; jembatan baru membaca daftar lengkap → 0 |
+| **Windows / crash** | (a) Di Windows peta ditulis langsung (bukan per tick), karena \`TerminateProcess\` tak bisa ditangani. (b) Di semua OS, transkrip yang dibaca ulang dengan turn terbuka ditutup: balasan asisten → error \`aborted\`, tool terbuka → gagal, dan \`idle:interrupted\` ditambahkan; juga bila hanya prompt yang sempat tersimpan (peta mencatat session sedang berjalan). \`meta.idle\`/\`outcome\` diperbarui | \`SIGKILL\` jembatan di tengah streaming → restart: halaman \`idle:interrupted, user\`, info \`outcome: interrupted\`, \`idle ≥ busy\` |
+| **Ditemukan saat uji** | Hapus session tepat setelah jembatan menyala menjawab 501 (kemampuan agent belum diketahui): kini menunggu agent siap (\`Wait::DeleteWhenReady\`, ≤ 12 s), cek "siap" sebelum "didukung" | Hapus setelah restart → 204 |
+
+Regresi lolos (fase2, fase21, fase3, fixes4, files25, alur UI Add project → chat → restart → riwayat). Prompt uji memakai model default Devin (Fusion GPT) agar tidak menyentuh kuota Devin pengguna.

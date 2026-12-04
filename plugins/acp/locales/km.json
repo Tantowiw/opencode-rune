@@ -1,0 +1,10 @@
+{
+  "source.title": "ភ្នាក់ងារ (ACP)",
+  "label": "ACP",
+  "error.exited": "ស្ពាន ACP បានបិទ (កូដ {{code}}){{output}}",
+  "error.noPort": "ស្ពាន ACP មិនបានចាប់ផ្តើមក្នុង {{timeout}} វិនាទី",
+  "error.healthTimeout": "ស្ពាន ACP មិនបានឆ្លើយតបក្នុង {{timeout}} វិនាទី",
+  "error.settleTimeout": "{{name}} មិនបានចាប់ផ្តើមក្នុង {{timeout}} វិនាទី",
+  "agent.devin": "Devin",
+  "row.detail": "Devin CLI តាម Agent Client Protocol"
+}

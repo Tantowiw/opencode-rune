@@ -1,0 +1,10 @@
+{
+  "source.title": "เอเจนต์ (ACP)",
+  "label": "ACP",
+  "error.exited": "บริดจ์ ACP ปิดลงแล้ว (รหัส {{code}}){{output}}",
+  "error.noPort": "บริดจ์ ACP ไม่เริ่มทำงานภายใน {{timeout}} วินาที",
+  "error.healthTimeout": "บริดจ์ ACP ไม่ตอบสนองภายใน {{timeout}} วินาที",
+  "error.settleTimeout": "{{name}} ไม่เริ่มทำงานภายใน {{timeout}} วินาที",
+  "agent.devin": "Devin",
+  "row.detail": "Devin CLI ผ่าน Agent Client Protocol"
+}

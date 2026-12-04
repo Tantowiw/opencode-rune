@@ -1,0 +1,10 @@
+{
+  "source.title": "නියෝජිතයන් (ACP)",
+  "label": "ACP",
+  "error.exited": "ACP පාලම වැසුණි (කේතය {{code}}){{output}}",
+  "error.noPort": "ACP පාලම තත්පර {{timeout}} තුළ ආරම්භ නොවීය",
+  "error.healthTimeout": "ACP පාලම තත්පර {{timeout}} තුළ ප්‍රතිචාර නොදැක්වීය",
+  "error.settleTimeout": "{{name}} තත්පර {{timeout}} තුළ ආරම්භ නොවීය",
+  "agent.devin": "Devin",
+  "row.detail": "Agent Client Protocol හරහා Devin CLI"
+}

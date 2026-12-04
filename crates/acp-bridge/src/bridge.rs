@@ -57,6 +57,8 @@ pub enum Wait {
     Auth,
     /// `DELETE /api/session/:id`: until the agent's `session/delete` (request `rpc`) answers.
     Delete { sid: String, rpc: u64 },
+    /// `DELETE /api/session/:id` on a bridge whose agent is still starting: until it is Ready.
+    DeleteWhenReady { sid: String },
     /// `POST …/model` / `…/agent`: until the session's picks are with the agent.
     Sync { sid: String },
     /// `GET /api/model` / `/api/agent`: until the agent's choices are known.
@@ -83,8 +85,11 @@ pub struct Bridge {
     /// Canonical project directories: when each was first seen, and whether it is a git
     /// checkout (looked at once, not per request).
     pub projects: BTreeMap<String, Project>,
-    /// Agent sessions deleted from the app: not listed again.
+    /// Agent sessions deleted from the app: not listed again. A tombstone goes once a complete
+    /// listing no longer has the session (the agent deleted it for good).
     pub deleted: BTreeSet<String>,
+    /// Every agent session id the listing under way has seen so far (for dropping tombstones).
+    pub list_seen: BTreeSet<String>,
     pub list: ListState,
     /// Sessions waiting their turn to load (loads run one at a time).
     pub loads: VecDeque<String>,
@@ -155,6 +160,7 @@ impl Bridge {
             by_acp: HashMap::new(),
             projects: BTreeMap::new(),
             deleted: BTreeSet::new(),
+            list_seen: BTreeSet::new(),
             list: ListState::NotFetched,
             loads: VecDeque::new(),
             waiting: Vec::new(),
@@ -347,6 +353,18 @@ impl Bridge {
         let waiting = std::mem::take(&mut self.waiting);
         for w in waiting {
             let late = now >= w.deadline;
+            // A delete that waited for the agent to start runs now (it may wait again, on the agent).
+            if let Wait::DeleteWhenReady { sid } = &w.wait {
+                if !self.agent.pending() {
+                    let sid = sid.clone();
+                    self.delete(&sid, w.reply);
+                } else if late {
+                    w.reply.send(Response::error(503, &self.agent.why(&self.title))).ok();
+                } else {
+                    self.waiting.push(w);
+                }
+                continue;
+            }
             match self.answer_wait(&w.wait, late) {
                 Some(response) => {
                     w.reply.send(response).ok();
@@ -385,6 +403,7 @@ impl Bridge {
             Wait::Auth => self.auth_answer(late),
             Wait::Delete { sid, rpc } => self.delete_answer(sid, *rpc, late),
             Wait::Sync { sid } => self.sync_answer(sid, late),
+            Wait::DeleteWhenReady { .. } => None,
             Wait::Catalog { view, dir } => {
                 let known = matches!(self.catalog, crate::config::CatalogState::Known(_)) || !(self.agent.ready() || self.agent.pending());
                 (known || late).then(|| Response::ok(self.catalog_answer(*view, dir.as_deref())))
@@ -472,14 +491,20 @@ impl Bridge {
         self.learn_catalog(&map["catalog"]["options"].clone(), true);
         if let (crate::config::CatalogState::Known(c), Some(defaults)) = (&mut self.catalog, map["catalog"]["defaults"].as_object()) {
             let get = |k: &str| defaults.get(k).and_then(Value::as_str).map(str::to_owned);
-            c.defaults = crate::config::Picks { model: get("model"), effort: get("effort"), mode: get("mode") };
+            c.defaults = crate::config::Picks { model: get("model"), effort: get("effort"), speed: get("speed"), mode: get("mode") };
         }
     }
 
     /// Marks the map due for the next tick's write: for changes a lost write only makes stale
     /// (a view, a rename, a turn's times).
     pub fn save_map(&mut self) {
-        self.map = MapSave::Due;
+        // Windows ends a child with `TerminateProcess`, which no handler sees: there every change
+        // is written at once rather than on the next tick.
+        if cfg!(windows) {
+            self.write_map();
+        } else {
+            self.map = MapSave::Due;
+        }
     }
 
     /// Writes the map now: for changes a lost write would undo in a way the app sees (a session
@@ -504,7 +529,7 @@ impl Bridge {
             .collect();
         let projects: Vec<Value> = self.projects.iter().map(|(dir, p)| json!({ "canonical": dir, "added": p.added })).collect();
         let catalog = match &self.catalog {
-            crate::config::CatalogState::Known(c) => json!({ "options": c.raw, "defaults": { "model": c.defaults.model, "effort": c.defaults.effort, "mode": c.defaults.mode } }),
+            crate::config::CatalogState::Known(c) => json!({ "options": c.raw, "defaults": { "model": c.defaults.model, "effort": c.defaults.effort, "speed": c.defaults.speed, "mode": c.defaults.mode } }),
             _ => Value::Null,
         };
         let map = json!({ "version": 1, "sessions": sessions, "projects": projects, "deleted": self.deleted, "catalog": catalog });
@@ -528,8 +553,20 @@ impl Bridge {
     /// Reads the bridge's own transcript of `sid` from disk, the first time it's needed.
     pub fn ensure_transcript(&mut self, sid: &str) {
         if self.sessions.get(sid).is_some_and(|s| matches!(s.transcript, Transcript::Stored)) {
-            let read = self.disk.load_transcript(sid);
+            let mut read = self.disk.load_transcript(sid);
+            let was_running = self.sessions.get(sid).is_some_and(|s| s.meta.busy > s.meta.idle);
+            let repaired = read.as_mut().map(|m| crate::session::close_dangling(m, was_running)).unwrap_or_default();
             self.transcript_event(sid, TranscriptEvent::Read(read));
+            if !repaired.is_empty() {
+                self.persist(sid, &repaired);
+                if let Some(s) = self.sessions.get_mut(sid)
+                    && s.meta.busy > s.meta.idle
+                {
+                    s.meta.idle = Some(ids::now_ms());
+                    s.meta.outcome = Some("interrupted".into());
+                    self.save_map();
+                }
+            }
         }
     }
 

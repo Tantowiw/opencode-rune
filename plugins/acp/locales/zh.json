@@ -1,0 +1,10 @@
+{
+  "source.title": "智能体 (ACP)",
+  "label": "ACP",
+  "error.exited": "ACP 桥接已退出（代码 {{code}}）{{output}}",
+  "error.noPort": "ACP 桥接未在 {{timeout}} 秒内启动",
+  "error.healthTimeout": "ACP 桥接未在 {{timeout}} 秒内响应",
+  "error.settleTimeout": "{{name}} 未在 {{timeout}} 秒内启动",
+  "agent.devin": "Devin",
+  "row.detail": "通过 Agent Client Protocol 使用 Devin CLI"
+}

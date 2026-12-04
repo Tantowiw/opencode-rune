@@ -1,0 +1,10 @@
+{
+  "source.title": "Գործակալներ (ACP)",
+  "label": "ACP",
+  "error.exited": "ACP կամուրջը փակվեց (կոդ {{code}}){{output}}",
+  "error.noPort": "ACP կամուրջը չմեկնարկեց {{timeout}} վ ընթացքում",
+  "error.healthTimeout": "ACP կամուրջը չպատասխանեց {{timeout}} վ ընթացքում",
+  "error.settleTimeout": "{{name}}-ը չմեկնարկեց {{timeout}} վ ընթացքում",
+  "agent.devin": "Devin",
+  "row.detail": "Devin CLI Agent Client Protocol-ի միջոցով"
+}

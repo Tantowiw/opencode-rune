@@ -1,0 +1,10 @@
+{
+  "source.title": "Πράκτορες (ACP)",
+  "label": "ACP",
+  "error.exited": "Η γέφυρα ACP τερματίστηκε (κωδικός {{code}}){{output}}",
+  "error.noPort": "Η γέφυρα ACP δεν ξεκίνησε μέσα σε {{timeout}} δ",
+  "error.healthTimeout": "Η γέφυρα ACP δεν απάντησε μέσα σε {{timeout}} δ",
+  "error.settleTimeout": "Το {{name}} δεν ξεκίνησε μέσα σε {{timeout}} δ",
+  "agent.devin": "Devin",
+  "row.detail": "Devin CLI μέσω του Agent Client Protocol"
+}

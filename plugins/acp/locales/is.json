@@ -1,0 +1,10 @@
+{
+  "source.title": "Umboðsmenn (ACP)",
+  "label": "ACP",
+  "error.exited": "ACP-brúin hætti (kóði {{code}}){{output}}",
+  "error.noPort": "ACP-brúin ræstist ekki innan {{timeout}} s",
+  "error.healthTimeout": "ACP-brúin svaraði ekki innan {{timeout}} s",
+  "error.settleTimeout": "{{name}} ræstist ekki innan {{timeout}} s",
+  "agent.devin": "Devin",
+  "row.detail": "Devin CLI í gegnum Agent Client Protocol"
+}

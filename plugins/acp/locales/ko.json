@@ -1,0 +1,10 @@
+{
+  "source.title": "에이전트 (ACP)",
+  "label": "ACP",
+  "error.exited": "ACP 브리지가 종료되었습니다 (코드 {{code}}){{output}}",
+  "error.noPort": "ACP 브리지가 {{timeout}}초 안에 시작되지 않았습니다",
+  "error.healthTimeout": "ACP 브리지가 {{timeout}}초 안에 응답하지 않았습니다",
+  "error.settleTimeout": "{{name}}이(가) {{timeout}}초 안에 시작되지 않았습니다",
+  "agent.devin": "Devin",
+  "row.detail": "Agent Client Protocol을 통한 Devin CLI"
+}

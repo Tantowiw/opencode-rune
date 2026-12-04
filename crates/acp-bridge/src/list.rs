@@ -124,6 +124,9 @@ impl Bridge {
         match effect {
             ListEffect::None => {}
             ListEffect::Request { rpc, cursor } => {
+                if cursor.is_none() {
+                    self.list_seen.clear();
+                }
                 let params = cursor.map_or_else(|| json!({}), |c| json!({ "cursor": c }));
                 self.request_as(rpc, "session/list", params, Purpose::List, Some(Duration::from_secs(30)));
             }
@@ -146,7 +149,9 @@ impl Bridge {
         };
         let mut merged = 0;
         let room = LIST_LIMIT.saturating_sub(self.list.found());
-        for entry in page["sessions"].as_array().into_iter().flatten() {
+        let entries = page["sessions"].as_array().map(Vec::as_slice).unwrap_or_default();
+        self.list_seen.extend(entries.iter().filter_map(|e| e["sessionId"].as_str()).map(str::to_owned));
+        for entry in entries {
             if merged >= room {
                 break;
             }
@@ -159,8 +164,19 @@ impl Bridge {
             }
         }
         let next = page["nextCursor"].as_str().map(str::to_owned);
+        // The agent's whole history was read (its last page, nothing cut at the limit): a
+        // tombstone for a session it no longer has can go.
+        let complete = next.is_none() && merged < room;
         let rpc = self.rpc.reserve();
         let effect = step(&mut self.list, ListEvent::Page { rpc, answered, next, merged, now });
+        if complete && effect == ListEffect::Done {
+            let before = self.deleted.len();
+            let seen = std::mem::take(&mut self.list_seen);
+            self.deleted.retain(|acp| seen.contains(acp));
+            if self.deleted.len() != before {
+                self.save_map();
+            }
+        }
         self.list_effect(effect);
     }
 

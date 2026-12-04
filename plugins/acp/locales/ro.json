@@ -1,0 +1,10 @@
+{
+  "source.title": "Agenți (ACP)",
+  "label": "ACP",
+  "error.exited": "Puntea ACP s-a oprit (cod {{code}}){{output}}",
+  "error.noPort": "Puntea ACP nu a pornit în {{timeout}} s",
+  "error.healthTimeout": "Puntea ACP nu a răspuns în {{timeout}} s",
+  "error.settleTimeout": "{{name}} nu a pornit în {{timeout}} s",
+  "agent.devin": "Devin",
+  "row.detail": "Devin CLI prin Agent Client Protocol"
+}

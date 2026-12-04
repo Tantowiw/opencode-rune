@@ -1,0 +1,10 @@
+{
+  "source.title": "ਏਜੰਟ (ACP)",
+  "label": "ACP",
+  "error.exited": "ACP ਬ੍ਰਿਜ ਬੰਦ ਹੋ ਗਿਆ (ਕੋਡ {{code}}){{output}}",
+  "error.noPort": "ACP ਬ੍ਰਿਜ {{timeout}} ਸਕਿੰਟ ਵਿੱਚ ਸ਼ੁਰੂ ਨਹੀਂ ਹੋਇਆ",
+  "error.healthTimeout": "ACP ਬ੍ਰਿਜ ਨੇ {{timeout}} ਸਕਿੰਟ ਵਿੱਚ ਜਵਾਬ ਨਹੀਂ ਦਿੱਤਾ",
+  "error.settleTimeout": "{{name}} {{timeout}} ਸਕਿੰਟ ਵਿੱਚ ਸ਼ੁਰੂ ਨਹੀਂ ਹੋਇਆ",
+  "agent.devin": "Devin",
+  "row.detail": "Agent Client Protocol ਰਾਹੀਂ Devin CLI"
+}

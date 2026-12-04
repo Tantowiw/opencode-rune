@@ -1,0 +1,10 @@
+{
+  "source.title": "Ejen (ACP)",
+  "label": "ACP",
+  "error.exited": "Jambatan ACP berhenti (kod {{code}}){{output}}",
+  "error.noPort": "Jambatan ACP tidak bermula dalam {{timeout}} s",
+  "error.healthTimeout": "Jambatan ACP tidak menjawab dalam {{timeout}} s",
+  "error.settleTimeout": "{{name}} tidak bermula dalam {{timeout}} s",
+  "agent.devin": "Devin",
+  "row.detail": "Devin CLI melalui Agent Client Protocol"
+}

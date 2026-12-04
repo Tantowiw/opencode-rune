@@ -1,0 +1,10 @@
+{
+  "source.title": "סוכנים (ACP)",
+  "label": "ACP",
+  "error.exited": "גשר ה-ACP נסגר (קוד {{code}}){{output}}",
+  "error.noPort": "גשר ה-ACP לא הופעל תוך {{timeout}} שנ׳",
+  "error.healthTimeout": "גשר ה-ACP לא הגיב תוך {{timeout}} שנ׳",
+  "error.settleTimeout": "{{name}} לא הופעל תוך {{timeout}} שנ׳",
+  "agent.devin": "Devin",
+  "row.detail": "Devin CLI דרך Agent Client Protocol"
+}

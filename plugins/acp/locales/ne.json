@@ -1,0 +1,10 @@
+{
+  "source.title": "एजेन्टहरू (ACP)",
+  "label": "ACP",
+  "error.exited": "ACP ब्रिज बन्द भयो (कोड {{code}}){{output}}",
+  "error.noPort": "ACP ब्रिज {{timeout}} सेकेन्डभित्र सुरु भएन",
+  "error.healthTimeout": "ACP ब्रिजले {{timeout}} सेकेन्डभित्र जवाफ दिएन",
+  "error.settleTimeout": "{{name}} {{timeout}} सेकेन्डभित्र सुरु भएन",
+  "agent.devin": "Devin",
+  "row.detail": "Agent Client Protocol मार्फत Devin CLI"
+}

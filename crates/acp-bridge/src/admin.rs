@@ -277,12 +277,17 @@ impl Bridge {
             reply.send(Response::Empty(204)).ok();
             return;
         };
-        if !self.caps.delete {
-            reply.send(Response::error(501, &format!("{} can't delete sessions", self.title))).ok();
+        // A bridge just started may not know yet what its agent can do: the delete waits for it.
+        if self.agent.pending() {
+            self.defer(Wait::DeleteWhenReady { sid: sid.to_owned() }, reply, DELETE_WAIT);
             return;
         }
         if !self.agent.ready() {
             reply.send(Response::error(503, &self.agent.why(&self.title))).ok();
+            return;
+        }
+        if !self.caps.delete {
+            reply.send(Response::error(501, &format!("{} can't delete sessions", self.title))).ok();
             return;
         }
         // The delete goes ahead: nothing more runs in the session. Waiting prompts are withdrawn and

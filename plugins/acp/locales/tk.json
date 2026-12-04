@@ -1,0 +1,10 @@
+{
+  "source.title": "Agentler (ACP)",
+  "label": "ACP",
+  "error.exited": "ACP köprüsi ýapyldy (kod {{code}}){{output}}",
+  "error.noPort": "ACP köprüsi {{timeout}} s içinde başlamady",
+  "error.healthTimeout": "ACP köprüsi {{timeout}} s içinde jogap bermedi",
+  "error.settleTimeout": "{{name}} {{timeout}} s içinde başlamady",
+  "agent.devin": "Devin",
+  "row.detail": "Agent Client Protocol arkaly Devin CLI"
+}

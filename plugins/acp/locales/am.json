@@ -1,0 +1,10 @@
+{
+  "source.title": "ኤጀንቶች (ACP)",
+  "label": "ACP",
+  "error.exited": "የACP ድልድዩ ተዘግቷል (ኮድ {{code}}){{output}}",
+  "error.noPort": "የACP ድልድዩ በ{{timeout}} ሰከንድ ውስጥ አልጀመረም",
+  "error.healthTimeout": "የACP ድልድዩ በ{{timeout}} ሰከንድ ውስጥ አልመለሰም",
+  "error.settleTimeout": "{{name}} በ{{timeout}} ሰከንድ ውስጥ አልጀመረም",
+  "agent.devin": "Devin",
+  "row.detail": "Devin CLI በAgent Client Protocol"
+}
