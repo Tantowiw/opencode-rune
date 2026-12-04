@@ -7,6 +7,8 @@
   "error.settleTimeout": "{{name}} nu a pornit în {{timeout}} s",
   "agent.devin": "Devin",
   "agent.omp": "omp",
+  "agent.pi": "Pi",
   "row.detail.devin": "Devin CLI prin Agent Client Protocol",
-  "row.detail.omp": "omp prin Agent Client Protocol"
+  "row.detail.omp": "omp prin Agent Client Protocol",
+  "row.detail.pi": "Pi prin Agent Client Protocol"
 }

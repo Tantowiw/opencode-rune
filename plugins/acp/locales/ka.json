@@ -7,6 +7,8 @@
   "error.settleTimeout": "{{name}} არ ჩაირთო {{timeout}} წმ-ში",
   "agent.devin": "Devin",
   "agent.omp": "omp",
+  "agent.pi": "Pi",
   "row.detail.devin": "Devin CLI Agent Client Protocol-ით",
-  "row.detail.omp": "omp Agent Client Protocol-ით"
+  "row.detail.omp": "omp Agent Client Protocol-ით",
+  "row.detail.pi": "Pi Agent Client Protocol-ით"
 }

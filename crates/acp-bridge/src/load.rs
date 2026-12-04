@@ -19,11 +19,13 @@ impl Bridge {
         match effect {
             LinkEffect::None => {}
             LinkEffect::SendNew { rpc } => {
+                self.one_session_for(sid);
                 let Some(s) = self.sessions.get(sid) else { return };
                 let params = json!({ "cwd": s.meta.directory, "mcpServers": [] });
                 self.request_as(rpc, "session/new", params, Purpose::NewSession { sid: sid.to_owned() }, Some(Duration::from_secs(60)));
             }
             LinkEffect::SendLoad { rpc, acp } => {
+                self.one_session_for(sid);
                 let Some(s) = self.sessions.get(sid) else { return };
                 let params = json!({ "sessionId": acp, "cwd": s.meta.directory, "mcpServers": [] });
                 self.request_as(rpc, "session/load", params, Purpose::Load { sid: sid.to_owned() }, Some(Duration::from_secs(120)));
@@ -32,23 +34,31 @@ impl Bridge {
                 self.loads.push_back(sid.to_owned());
                 self.pump_loads();
             }
-            LinkEffect::Created { acp } => self.created(sid, acp),
+            LinkEffect::Created { acp } => {
+                self.created(sid, acp);
+                self.pump_opens();
+            }
             LinkEffect::Renew { old } => {
                 self.by_acp.remove(&old);
                 self.send_new_session(sid);
             }
-            LinkEffect::CreateFailed { message } => self.create_failed(sid, &message),
+            LinkEffect::CreateFailed { message } => {
+                self.create_failed(sid, &message);
+                self.pump_opens();
+            }
             LinkEffect::Ready { replay } => {
                 self.ensure_transcript(sid);
                 // Ignored for a session the bridge owns: its own record wins (R3).
                 self.transcript_event(sid, TranscriptEvent::Replayed(replay));
                 self.pump(sid);
                 self.pump_loads();
+                self.pump_opens();
             }
             LinkEffect::LoadFailed { message } => {
                 eprintln!("acp-bridge: loading {sid} failed: {message}");
                 self.pump(sid);
                 self.pump_loads();
+                self.pump_opens();
             }
         }
     }
@@ -56,7 +66,8 @@ impl Bridge {
     // ---- session/new ---------------------------------------------------------------------------
 
     pub fn send_new_session(&mut self, sid: &str) {
-        if self.agent.ready() {
+        // A one-session agent opens one thing at a time (`single`): it goes when its turn comes.
+        if self.agent.ready() && !self.opening_blocked() {
             let rpc = self.rpc.reserve();
             self.link_event(sid, LinkEvent::Send { rpc, since: 0 });
         }
@@ -64,6 +75,9 @@ impl Bridge {
 
     pub fn on_created(&mut self, sid: &str, rpc: u64, outcome: Outcome) {
         if let Outcome::Answered(Ok(v)) = &outcome {
+            if let (Some(acp), Some(text)) = (v["sessionId"].as_str(), v["_meta"]["piAcp"]["startupInfo"].as_str().filter(|t| !t.is_empty())) {
+                self.preludes.insert(acp.to_owned(), text.to_owned());
+            }
             self.learn_catalog(&v["configOptions"], true);
             self.config_seen(sid, crate::config::Picks::read(&v["configOptions"]));
         }
@@ -73,7 +87,7 @@ impl Bridge {
                 if e.auth_required() {
                     self.auth_needed();
                 }
-                Err(e.message)
+                Err(self.agent_error(&e))
             }
             Outcome::AgentGone => Err(self.agent.why(&self.title)),
             Outcome::TimedOut => Err("session/new timed out".into()),
@@ -105,6 +119,7 @@ impl Bridge {
     /// ([`crate::bridge::Wait::Create`]) and the same id can be created again.
     fn create_failed(&mut self, sid: &str, message: &str) {
         eprintln!("acp-bridge: creating a session failed: {message}");
+        self.create_failed_reply(sid, message);
         self.sessions.remove(sid);
         self.disk.remove_transcript(sid);
     }
@@ -119,7 +134,7 @@ impl Bridge {
     /// Starts the next queued load when the agent is Ready and no load is in flight.
     pub fn pump_loads(&mut self) {
         let in_flight = self.sessions.values().any(|s| matches!(s.link, Link::Loading { phase: Loading::Requested { .. }, .. }));
-        if !self.agent.ready() || in_flight {
+        if !self.agent.ready() || in_flight || self.opening_blocked() {
             return;
         }
         while let Some(sid) = self.loads.pop_front() {
@@ -148,7 +163,7 @@ impl Bridge {
                 if e.auth_required() {
                     self.auth_needed();
                 }
-                Err(e.message)
+                Err(self.agent_error(&e))
             }
             Outcome::AgentGone => Err(self.agent.why(&self.title)),
             Outcome::TimedOut => Err("session/load timed out".into()),

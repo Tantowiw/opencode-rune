@@ -7,6 +7,8 @@
   "error.settleTimeout": "{{name}} không khởi động trong {{timeout}} giây",
   "agent.devin": "Devin",
   "agent.omp": "omp",
+  "agent.pi": "Pi",
   "row.detail.devin": "Devin CLI qua Agent Client Protocol",
-  "row.detail.omp": "omp qua Agent Client Protocol"
+  "row.detail.omp": "omp qua Agent Client Protocol",
+  "row.detail.pi": "Pi qua Agent Client Protocol"
 }

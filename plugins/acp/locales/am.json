@@ -7,6 +7,8 @@
   "error.settleTimeout": "{{name}} በ{{timeout}} ሰከንድ ውስጥ አልጀመረም",
   "agent.devin": "Devin",
   "agent.omp": "omp",
+  "agent.pi": "Pi",
   "row.detail.devin": "Devin CLI በAgent Client Protocol",
-  "row.detail.omp": "omp በAgent Client Protocol"
+  "row.detail.omp": "omp በAgent Client Protocol",
+  "row.detail.pi": "Pi በAgent Client Protocol"
 }

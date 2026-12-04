@@ -7,6 +7,8 @@
   "error.settleTimeout": "{{name}} se ni zagnal v {{timeout}} s",
   "agent.devin": "Devin",
   "agent.omp": "omp",
+  "agent.pi": "Pi",
   "row.detail.devin": "Devin CLI prek Agent Client Protocola",
-  "row.detail.omp": "omp prek Agent Client Protocola"
+  "row.detail.omp": "omp prek Agent Client Protocola",
+  "row.detail.pi": "Pi prek Agent Client Protocola"
 }

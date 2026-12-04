@@ -7,6 +7,8 @@
   "error.settleTimeout": "{{name}} ist nicht innerhalb von {{timeout}} s gestartet",
   "agent.devin": "Devin",
   "agent.omp": "omp",
+  "agent.pi": "Pi",
   "row.detail.devin": "Devin CLI über das Agent Client Protocol",
-  "row.detail.omp": "omp über das Agent Client Protocol"
+  "row.detail.omp": "omp über das Agent Client Protocol",
+  "row.detail.pi": "Pi über das Agent Client Protocol"
 }

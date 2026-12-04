@@ -599,3 +599,36 @@ menjawab `-32603 … ACP session not found`. `session/list` tanpa `cwd` memuat *
 **Batasan omp di app:** tanpa MCP (omp di ACP hanya memakai MCP dari klien; jembatan mengirim `[]`); sign-in hanya di terminal
 omp (`/login`); session tidak bisa dihapus (501); tidak ada penanda session terbuka di TUI omp; mode `always-ask` omp butuh form
 persetujuan omp yang tidak dimiliki jembatan.
+
+## 14. § Pi — agent ACP ketiga lewat `pi-acp` (pi-acp 0.0.35, pi 1.8.0, 4 Des 2026)
+
+Sumber: rekaman JSON-RPC stdio ke `pi-acp` 0.0.35 (dipasang di prefix scratch, bukan global), `HOME` scratch berisi symlink
+`auth.json` pengguna dan salinan `settings.json`/`models-store.json` (session uji dan `~/.pi/pi-acp/session-map.json` pengguna
+tidak tersentuh: jumlah file dan checksum sama sebelum/sesudah), model `anthropic/claude-haiku-4-5`, thinking `off`; dan kode
+sumber pi-acp (gitHead `41fb17a`, review Mythos). Contoh disamarkan.
+
+pi tidak punya ACP sendiri: `pi-acp` (Node, `engines` ≥ 20, README: Node 22+, pi ≥ 0.81) menjalankan `pi --mode rpc` per
+session. Rantai proses: jembatan → node `pi-acp` → `pi`.
+
+| # | pi-acp | Devin/omp (pembanding) | Jembatan |
+|---|---|---|---|
+| P1 | `agentInfo {name:"pi-acp", title:"pi ACP adapter"}` | nama = perintah | `--name pi --title Pi` dari plugin (`name` juga id provider/agent di API dan folder data) |
+| P2 | `authMethods` hanya `{id:"pi_terminal_login", type:"terminal"}`. Tanpa kredensial `session/new` → `-32000` "Authentication required: Configure an API key or log in with an OAuth provider." (pi-acp juga memakai `-32000` untuk teks "permission denied"/"403"/"forbidden") | `-32000` + `authenticate` | Agent tanpa metode sign-in yang bisa dijalankan jembatan **tidak** masuk `AuthRequired` (D6); permintaan gagal dengan pesan agent + "(sign in to Pi in a terminal, then try again)" (`admin.rs` `auth_needed`, `agent_error`) |
+| P3 | `sessionCapabilities {list, delete}`, `loadSession`; tanpa `close`, `fork`, `resume`. `session/close` → `-32601` | ada `close` | Jawaban apa pun diterima; tidak diubah |
+| P4 | `session/delete` → `{}`; file session pi dihapus; hilang dari `session/list` | Devin sama | R9 berlaku |
+| P5 | Izin hanya dari ekstensi pi (`confirm` → opsi ya/tidak, `select` → semua opsi `kind: allow_once`, call `pi-ui-<id>` kind `other`); tool bawaan pi tidak meminta izin | izin per tool | Tidak ada dock untuk tool bawaan (batasan); request tanpa opsi menolak (`select`) dibatalkan (D8) |
+| P6 | `configOptions`: `model` (16, `anthropic/…`), `thought_level` (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` menurut model); **tanpa** kategori `mode`. Field lama `modes` berisi tingkat thinking; `current_mode_update` (tingkat thinking) dikirim setelah tiap `set_config_option` | `mode` ada | Agent cadangan (`pi`) di `/api/agent` bila katalog tanpa mode; `current_mode_update` diabaikan bila katalog tanpa mode (`config.rs` `follows_modes`) |
+| P7 | `tool_call` tanpa `name`; `title` = nama tool (`read`, `edit`, `write`) atau, untuk bash, **perintahnya**; bash tanpa `rawInput`, `content: [{type:"terminal"}]`, output bertahap di `_meta.terminal_output.data`, `_meta.terminal_exit.exit_code` = **1** untuk kode keluar apa pun ≠ 0 (kode asli hanya di teks "Command exited with code 3"), `status:"failed"`. Edit: `rawInput {path, edits:[{oldText,newText}]}`, diff utuh (`content[type=diff]`, path relatif) saat selesai; write: diff dengan `oldText: null` | `rawInput.command`, output di `content` | Perintah dari `title` bila `rawInput` kosong; output dikumpulkan dari `terminal_output.data`; snippet dari `edits` tunggal (`tools.rs`) |
+| P8 | Replay `session/load`: `user_message_chunk`/`agent_message_chunk` tanpa `messageId` dan tanpa waktu; `tool_call` dengan `rawInput: null`, bash ber-`title` `"bash"` (perintah hilang), edit tanpa path (hanya teks `-1 …/+1 …`); `configOptions` di jawaban `session/load` | Devin bertanda waktu, omp `messageId` | Waktu dari UUIDv7 (§13); baris tool replay miskin (batasan) |
+| P9 | Startup info: jawaban `session/new` membawa `_meta.piAcp.startupInfo` (mis. "pi v1.8.0\n---\n"), lalu teks yang **sama persis** dikirim sebagai `agent_message_chunk` tanpa `_meta` sesaat sesudahnya | — | Disaring: chunk pertama yang sama persis dengan teks itu dibuang (`Bridge::preludes`, `stream.rs`) |
+| P10 | Error turn → `stopReason:"end_turn"`; teks adapter ("Retrying…", "Queued message…") sebagai teks asisten | error RPC | Tidak bisa dibedakan (batasan) |
+| P11 | **Satu pi hidup per koneksi**: `session/new`/`session/load` menghentikan pi session lain. Diuji: turn A (`sleep 12`) → `session/new` B → prompt A **tidak pernah dijawab** (timeout 40 s); `session/cancel` ke A tidak berefek | banyak session | `--one-session` (D5, `single.rs`): sebelum `new`/`load`, turn lain dibatalkan dan berakhir gagal "Pi runs one session at a time: opening another session stopped this one", antreannya menunggu pengguna; prompt berikutnya ke session itu dihidupkan lagi oleh pi-acp (`restoreSession`: `session/prompt`, `set_config_option` tanpa `closeAllExcept`); pembukaan (daftar pertama, probe, create, load) satu per satu |
+| P12 | `session/list` → `{sessionId (UUIDv7), cwd, title (prompt pertama, dipotong), updatedAt}`, `nextCursor` (offset, halaman 50); tanpa `cwd` = cwd session terakhir yang dibuka (semua bila belum ada) | semua | Baca pertama tanpa `cwd`; penyegaran per folder session yang dikenal; tombstone hanya dibuang setelah baca pertama (D7, `list.rs`) |
+| P13 | `session_info_update` membawa `title` (prompt pertama) dan `_meta.piAcp {queueDepth, running}`; `usage_update {used, size}` tanpa biaya | | Judul dipakai; `_meta` diabaikan |
+| P14 | pi-acp ada, `pi` tidak di PATH → `session/new` `-32603` "Could not start pi: executable not found (command: pi). … Install it via `npm install -g @earendil-works/pi-coding-agent` …" | | Pesan diteruskan apa adanya |
+| P15 | Latensi: `initialize` ±0,3 s; `session/new` 0,7–0,9 s (`pi --version` ×2 + `npm view`); `session/load` 0,15 s | | Jauh di bawah 12 s / 25 s |
+
+**Batasan Pi di app:** tidak ada dock izin untuk tool bawaan pi; satu session aktif sekaligus (membuka/membuat session Pi lain
+menghentikan turn yang berjalan); tanpa MCP; login hanya di terminal (`pi`, lalu login provider); kode keluar perintah selalu 1
+bila gagal; error pi tampil sebagai balasan biasa; replay tanpa perintah/path; prompt berawalan `/` dicegat pi-acp (slash command
+pi); Windows tidak didukung (`pi-acp.cmd`).

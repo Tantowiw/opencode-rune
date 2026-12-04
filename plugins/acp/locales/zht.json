@@ -7,6 +7,8 @@
   "error.settleTimeout": "{{name}} 未在 {{timeout}} 秒內啟動",
   "agent.devin": "Devin",
   "agent.omp": "omp",
+  "agent.pi": "Pi",
   "row.detail.devin": "透過 Agent Client Protocol 使用 Devin CLI",
-  "row.detail.omp": "透過 Agent Client Protocol 使用 omp"
+  "row.detail.omp": "透過 Agent Client Protocol 使用 omp",
+  "row.detail.pi": "透過 Agent Client Protocol 使用 Pi"
 }
