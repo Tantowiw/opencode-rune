@@ -5,7 +5,6 @@ use serde_json::{Value, json};
 
 use crate::bridge::Bridge;
 use crate::ids;
-use crate::session::canonical;
 
 /// Devin's context window, from its `usage_update.size` (`docs/acp-contract.md` §8.2).
 const CONTEXT: u64 = 262_144;
@@ -60,18 +59,18 @@ impl Bridge {
 
     /// `GET /api/project`: a bare array, one entry per canonical folder (B2).
     pub fn project_list(&self) -> Value {
-        let mut active: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+        let mut active: std::collections::HashMap<&str, i64> = std::collections::HashMap::new();
         for s in self.sessions.values() {
-            let dir = canonical(&s.meta.directory);
-            let at = active.entry(dir).or_insert(0);
+            let at = active.entry(s.meta.project.as_str()).or_insert(0);
             *at = (*at).max(s.meta.updated);
         }
         let list: Vec<Value> = self
             .projects
             .iter()
             .map(|(dir, added)| {
-                let last = active.get(dir).copied().unwrap_or(*added).max(*added);
-                let mut p = json!({ "id": ids::project_id(dir), "canonical": dir, "time": { "created": added, "updated": last, "active": last }, "sandboxes": [] });
+                let id = ids::project_id(dir);
+                let last = active.get(id.as_str()).copied().unwrap_or(*added).max(*added);
+                let mut p = json!({ "id": id, "canonical": dir, "time": { "created": added, "updated": last, "active": last }, "sandboxes": [] });
                 if std::path::Path::new(dir).join(".git").exists() {
                     p["vcs"] = "git".into();
                 }
@@ -85,7 +84,7 @@ impl Bridge {
     /// Only a location the app names becomes a project; the bridge's own folder (no query) doesn't.
     pub fn location(&mut self, asked: Option<&str>) -> Value {
         let dir = asked.map_or_else(|| self.cwd.clone(), str::to_owned);
-        let real = canonical(&dir);
+        let real = self.canonical(&dir);
         if asked.is_some() && self.add_project(&dir) {
             self.save_map();
         }

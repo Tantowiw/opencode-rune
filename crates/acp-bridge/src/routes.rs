@@ -5,14 +5,17 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::bridge::{Bridge, ListState, Wait};
+use crate::bridge::{Bridge, Wait};
 use crate::http::{Reply, Request, Response};
 use crate::ids;
+use crate::link::{Creating, Link};
+use crate::list::Query;
 use crate::rpc::Purpose;
-use crate::session::{Link, Meta, Revert, Session, Transcript};
+use crate::session::{Record, Revert, Session, Transcript, key};
 
-/// How long an operation waits for the agent (`initialize` ±2.1 s; create and prompt caps 15 s).
-const AGENT_WAIT: Duration = Duration::from_secs(15);
+/// How long an operation waits for the agent: under the app's 15 s write timeout, so the app
+/// gets an answer instead of timing out and retrying (`initialize` takes ±2.1 s).
+const AGENT_WAIT: Duration = Duration::from_secs(12);
 /// How long an explicit open waits for its session to load before 503.
 const LOAD_WAIT: Duration = Duration::from_secs(25);
 
@@ -22,7 +25,7 @@ impl Bridge {
         let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
         let dir = req.directory().map(str::to_owned);
         let dir = dir.as_deref();
-        let empty_located = |b: &Bridge, data: Value| Response::ok(json!({ "location": { "directory": dir.unwrap_or(&b.cwd) }, "data": data }));
+        let located = |b: &Bridge, data: Value| Response::ok(json!({ "location": { "directory": dir.unwrap_or(&b.cwd) }, "data": data }));
         let response = match (req.method.as_str(), segs.as_slice()) {
             ("GET", ["api", "info"]) => Response::ok(self.info()),
             ("GET", ["api", "event"]) => Response::Sse(self.hub.subscribe(Instant::now())),
@@ -73,10 +76,11 @@ impl Bridge {
             }
             ("POST", ["api", "session", sid, "revert", "stage"]) => self.revert_stage(sid, &req.json()),
             ("POST", ["api", "session", sid, "revert", "commit"]) => self.revert_commit(sid),
-            ("GET", ["api", "form" | "command" | "shell" | "mcp"]) => empty_located(self, json!([])),
-            ("GET", ["api", "fs", "find"]) => empty_located(self, json!([])),
-            ("GET", ["api", "vcs"]) => empty_located(self, json!({ "branch": {} })),
-            ("GET", ["api", "experimental", "usage", "limits"]) => empty_located(self, Value::Null),
+            ("DELETE", ["api", "session", sid, "revert"]) => self.revert_clear(sid),
+            ("GET", ["api", "form" | "command" | "shell" | "mcp"]) => located(self, json!([])),
+            ("GET", ["api", "fs", "find"]) => located(self, json!([])),
+            ("GET", ["api", "vcs"]) => located(self, json!({ "branch": {} })),
+            ("GET", ["api", "experimental", "usage", "limits"]) => located(self, Value::Null),
             ("GET", ["api", "worktree"]) => Response::ok(json!([])),
             ("POST", ["api", "worktree", "refresh"]) => Response::Empty(204),
             ("GET", ["api", "experimental", "automation" | "job"]) => Response::ok(json!({ "data": [] })),
@@ -92,46 +96,54 @@ impl Bridge {
         if self.sessions.contains_key(sid) { response } else { Response::error(404, "Session not found") }
     }
 
-    /// `GET /api/session`: waits for the agent's first list (15 s), then answers from the map.
+    /// `GET /api/session`: waits for the agent's first list, then answers from the map.
     fn list_sessions(&mut self, req: &Request, reply: Reply) {
         // Agent sessions have no children; a cursor past the single page is empty.
         if req.q("parentID").is_some_and(|p| p != "null") || req.q("cursor").is_some() {
             reply.send(Response::ok(json!({ "data": [], "cursor": {} }))).ok();
             return;
         }
-        self.start_list();
-        let first_read = matches!(self.list, ListState::NotFetched | ListState::Fetching { .. });
-        if first_read && (self.agent.pending() || self.agent.ready()) {
-            self.defer(Wait::List, reply, AGENT_WAIT);
+        self.want_list(Instant::now());
+        let query = Query::of(req);
+        if !self.list.listed() && (self.agent.pending() || self.agent.ready()) {
+            self.defer(Wait::List { query }, reply, AGENT_WAIT);
         } else {
-            reply.send(self.session_list()).ok();
+            reply.send(self.session_list(&query)).ok();
         }
     }
 
-    /// `POST /api/session {id, location, agent, model}`: answered once `session/new` is.
+    /// `POST /api/session {id, location, agent, model}`: answered once `session/new` is. A
+    /// retried create gets the same session; one whose `session/new` failed was dropped and is
+    /// made again.
     fn create(&mut self, req: &Request, reply: Reply) {
         let body = req.json();
-        let sid = body["id"].as_str().filter(|i| i.starts_with("ses_")).map_or_else(ids::session, str::to_owned);
-        if let Some(s) = self.sessions.get(&sid) {
-            reply.send(Response::ok(json!({ "data": s.info(&self.name) }))).ok();
+        let sid = match body["id"].as_str() {
+            Some(id) if crate::store::valid_id(id) => id.to_owned(),
+            Some(_) => {
+                reply.send(Response::error(400, "Invalid session id")).ok();
+                return;
+            }
+            None => ids::session(),
+        };
+        if self.sessions.contains_key(&sid) {
+            // Active answers at once, Creating when it's made (the deferred answer covers both).
+            self.defer(Wait::Create { sid }, reply, AGENT_WAIT);
+            return;
+        }
+        if !self.agent.pending() && !self.agent.ready() {
+            reply.send(Response::error(503, &self.agent.why(&self.title))).ok();
             return;
         }
         let directory = body["location"]["directory"].as_str().filter(|d| !d.is_empty()).map_or_else(|| self.cwd.clone(), str::to_owned);
         let now = ids::now_ms();
-        let meta = Meta { directory: directory.clone(), created: now, updated: now, owned: true, ..Meta::default() };
-        let link = if self.agent.pending() || self.agent.ready() { Link::Creating { rpc: None } } else { Link::Failed { message: self.agent.why() } };
-        let mut session = Session::new(sid.clone(), None, meta, link);
-        session.transcript = Transcript::Known(Vec::new());
-        self.sessions.insert(sid.clone(), session);
+        let mut meta = self.meta(&directory);
+        (meta.created, meta.updated) = (now, now);
+        let transcript = Transcript::Held { messages: Vec::new(), record: Record::Bridge };
+        self.sessions.insert(sid.clone(), Session::new(sid.clone(), None, meta, Link::Creating(Creating::AwaitingAgent), transcript));
         if self.add_project(&directory) {
             self.save_map();
         }
-        if self.agent.ready() {
-            self.send_new_session(&sid);
-        }
-        let project = ids::project_id(&crate::session::canonical(&directory));
-        let model = json!({ "id": self.name, "providerID": self.name });
-        self.emit("session.created", &sid, true, json!({ "sessionID": sid, "projectID": project, "location": { "directory": directory }, "agent": self.name, "model": model }));
+        self.send_new_session(&sid);
         self.defer(Wait::Create { sid }, reply, AGENT_WAIT);
     }
 
@@ -143,7 +155,7 @@ impl Bridge {
         self.ensure_transcript(sid);
         let limit = req.q("limit").and_then(|l| l.parse().ok()).unwrap_or(50usize).max(1);
         let cursor = req.q("cursor").map(str::to_owned);
-        let Some(s) = self.sessions.get_mut(sid) else {
+        let Some(s) = self.sessions.get(sid) else {
             reply.send(Response::error(404, "Session not found")).ok();
             return;
         };
@@ -156,13 +168,10 @@ impl Bridge {
             return;
         }
         if !self.agent.pending() && !self.agent.ready() {
-            reply.send(Response::error(503, &self.agent.why())).ok();
+            reply.send(Response::error(503, &self.agent.why(&self.title))).ok();
             return;
         }
-        // An explicit open retries a load that failed before.
-        if matches!(s.link, Link::Failed { .. }) {
-            s.link = Link::Unloaded;
-        }
+        // An explicit open loads it (and retries a load that failed before).
         self.request_load(sid);
         self.defer(Wait::Page { sid: sid.to_owned(), limit, cursor }, reply, LOAD_WAIT);
     }
@@ -178,7 +187,7 @@ impl Bridge {
     }
 
     /// Deletes the session from the app: the bridge forgets it (and its transcript) and closes it
-    /// in the agent; the agent's own history stays (Devin keeps its sessions until `devin rm`).
+    /// in the agent; the agent's own history stays until R9 (`session/delete`, Fase 3).
     fn delete(&mut self, sid: &str) -> Response {
         let Some(s) = self.sessions.remove(sid) else { return Response::error(404, "Session not found") };
         if let Some(acp) = &s.acp {
@@ -218,6 +227,8 @@ impl Bridge {
         let Some(entry) = self.sessions.get_mut(sid).and_then(|s| s.inbox.iter_mut().find(|i| i["id"] == item)) else { return Response::error(404, "Inbox item not found") };
         entry["delivery"] = delivery.into();
         self.emit("session.inbox.delivery.changed", sid, true, json!({ "sessionID": sid, "inboxID": item, "delivery": delivery }));
+        // A queued prompt turned into a steer can go now.
+        self.pump(sid);
         Response::Empty(204)
     }
 
@@ -230,23 +241,33 @@ impl Bridge {
         Response::ok(json!({ "data": revert }))
     }
 
+    /// `DELETE …/revert`: the staged rewind is dropped and the messages show again.
+    fn revert_clear(&mut self, sid: &str) -> Response {
+        let Some(s) = self.sessions.get_mut(sid) else { return Response::error(404, "Session not found") };
+        if matches!(std::mem::replace(&mut s.revert, Revert::None), Revert::Staged { .. }) {
+            self.emit("session.revert.cleared", sid, true, json!({ "sessionID": sid }));
+        }
+        Response::Empty(204)
+    }
+
     /// Commits a staged rewind by hiding the message and everything after it from the bridge's
-    /// transcript (decision R4). The agent's own history does not go back: ACP has no rewind,
-    /// so Devin still remembers the hidden prompt in later turns.
+    /// transcript (decision R4), and dropping prompts waiting behind it, as the app does
+    /// (`apps/desktop/src/session/events/mod.rs:541-548`). The agent's own history does not go
+    /// back: ACP has no rewind, so Devin still remembers the hidden prompt in later turns.
     fn revert_commit(&mut self, sid: &str) -> Response {
         self.ensure_transcript(sid);
         let Some(s) = self.sessions.get_mut(sid) else { return Response::error(404, "Session not found") };
         let Revert::Staged { message } = std::mem::replace(&mut s.revert, Revert::None) else { return Response::Empty(204) };
-        let key = |m: &Value| (m["time"]["created"].as_i64().unwrap_or(0), m["id"].as_str().unwrap_or("").to_owned());
         let mut dropped = Vec::new();
-        if let Some(messages) = s.messages_mut() {
-            let from = messages.iter().find(|m| m["id"] == message.as_str()).map(key);
-            if let Some(from) = from {
-                dropped = messages.iter().filter(|m| key(m) >= from).map(|m| m["id"].clone()).collect();
-                messages.retain(|m| key(m) < from);
-            }
+        if let Some(messages) = s.messages_mut()
+            && let Some(from) = messages.iter().find(|m| m["id"] == message.as_str()).map(key)
+        {
+            dropped = messages.iter().filter(|m| key(m) >= from).map(|m| m["id"].clone()).collect();
+            messages.retain(|m| key(m) < from);
         }
-        if !dropped.is_empty() && s.meta.owned
+        s.inbox.retain(|i| i["id"].as_str().is_some_and(|id| id < message.as_str()));
+        if !dropped.is_empty()
+            && s.transcript.owned()
             && let Err(error) = self.disk.append(sid, &[json!({ "drop": dropped })])
         {
             eprintln!("acp-bridge: writing {sid}: {error}");

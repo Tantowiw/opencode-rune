@@ -1,16 +1,21 @@
 //! A small HTTP/1.1 server (state machine 11's serving half in `docs/acp-plan.md` §6): one thread
-//! accepts, one thread per connection reads requests (keep-alive, 30 s idle), checks `Host` and
-//! Basic auth on every route, hands the request to the loop and writes the loop's answer.
+//! accepts, one thread per connection reads requests (keep-alive), hands each to the loop and
+//! writes the loop's answer.
 //!
 //! Security (`docs/acp-contract.md` §2): bound to `127.0.0.1` only; `Host` must be
-//! `127.0.0.1:<port>` or `localhost:<port>` (a page in a browser can't reach it through DNS
-//! rebinding); every route, `/api/info` included, needs the password; no CORS headers are sent.
+//! `127.0.0.1:<port>` or `localhost:<port>`; every route, `/api/info` and `/api/event` included,
+//! needs Basic auth as user `opencode`; no CORS headers. A page in a browser can still send
+//! requests here (`fetch` with `no-cors` and a valid `Host`), so nothing is buffered before the
+//! request is known to be authorized: the head is read within [`HEAD_LIMIT`] bytes and
+//! [`HEAD_DEADLINE`], `Host` and auth are checked from it, and only then is a body (at most
+//! [`BODY_LIMIT`]) read. Connections are capped at [`MAX_CONNECTIONS`], and writes time out.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use serde_json::{Value, json};
@@ -19,8 +24,15 @@ use crate::bridge::Event;
 
 /// Idle keep-alive: longer than the 5 s OpenCode's own server keeps (`keep-alive: timeout=5`).
 const IDLE: Duration = Duration::from_secs(30);
+/// From a request's first byte to the end of its head.
+const HEAD_DEADLINE: Duration = Duration::from_secs(10);
 const HEAD_LIMIT: usize = 64 * 1024;
-const BODY_LIMIT: usize = 64 * 1024 * 1024;
+/// A prompt with an attached image is the largest body the app sends.
+const BODY_LIMIT: usize = 8 * 1024 * 1024;
+const BODY_DEADLINE: Duration = Duration::from_secs(30);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The app keeps a handful (reads, the event stream, writes); this bounds threads a page could open.
+const MAX_CONNECTIONS: usize = 64;
 
 pub struct Request {
     pub method: String,
@@ -63,9 +75,11 @@ impl Response {
     /// An error as OpenCode's server shapes one (`{_tag, type, message}`).
     pub fn error(status: u16, message: &str) -> Response {
         let tag = match status {
+            400 => "BadRequest",
             401 => "Unauthorized",
             404 => "NotFound",
             409 => "Conflict",
+            413 => "PayloadTooLarge",
             503 => "Unavailable",
             _ => "Error",
         };
@@ -82,40 +96,68 @@ pub struct Guard {
 
 /// Starts accepting on `listener`.
 pub fn serve(listener: TcpListener, guard: Arc<Guard>, tx: Sender<Event>) -> std::io::Result<()> {
+    let open = Arc::new(AtomicUsize::new(0));
     std::thread::Builder::new().name("acp-http-accept".into()).spawn(move || {
         for stream in listener.incoming() {
-            let Ok(stream) = stream else { continue };
-            let (guard, tx) = (guard.clone(), tx.clone());
-            std::thread::Builder::new().name("acp-http-conn".into()).spawn(move || connection(stream, &guard, &tx)).ok();
+            let Ok(mut stream) = stream else { continue };
+            if open.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                open.fetch_sub(1, Ordering::SeqCst);
+                stream.set_write_timeout(Some(WRITE_TIMEOUT)).ok();
+                write(&mut stream, Response::error(503, "Too many connections"), true).ok();
+                continue;
+            }
+            let (guard, tx, count) = (guard.clone(), tx.clone(), open.clone());
+            let spawned = std::thread::Builder::new().name("acp-http-conn".into()).spawn(move || {
+                connection(stream, &guard, &tx);
+                count.fetch_sub(1, Ordering::SeqCst);
+            });
+            if spawned.is_err() {
+                // The thread never ran, so it never gave its place back.
+                open.fetch_sub(1, Ordering::SeqCst);
+            }
         }
     })?;
     Ok(())
 }
 
 fn connection(stream: TcpStream, guard: &Guard, tx: &Sender<Event>) {
-    stream.set_read_timeout(Some(IDLE)).ok();
     stream.set_nodelay(true).ok();
+    stream.set_write_timeout(Some(WRITE_TIMEOUT)).ok();
     let Ok(read_half) = stream.try_clone() else { return };
     let mut reader = BufReader::new(read_half);
     let mut out = stream;
     loop {
-        let Some(head) = read_head(&mut reader) else { return };
-        let Some(parsed) = parse(&head, &mut reader) else {
+        let head = match read_head(&mut reader) {
+            Head::Lines(lines) => lines,
+            Head::Closed => return,
+            Head::TooLarge => {
+                write(&mut out, Response::error(431, "Request head too large"), true).ok();
+                return;
+            }
+        };
+        let Some(parsed) = parse_head(&head) else {
             write(&mut out, Response::error(400, "Malformed request"), true).ok();
             return;
         };
-        let (request, headers, close) = parsed;
-        let header = |name: &str| headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
-        if !host_allowed(header("host"), guard.port) {
+        if !host_allowed(parsed.header("host"), guard.port) {
             write(&mut out, Response::error(403, "Host not allowed"), true).ok();
             return;
         }
-        if !authorized(header("authorization"), &guard.password) {
-            if write(&mut out, Response::error(401, "Unauthorized"), close).is_err() || close {
+        // The body (if any) is never read for an unauthorized request: the connection closes.
+        if !authorized(parsed.header("authorization"), &guard.password) {
+            write(&mut out, Response::error(401, "Unauthorized"), true).ok();
+            return;
+        }
+        let body = match read_body(&mut reader, &parsed) {
+            Body::Read(body) => body,
+            Body::TooLarge => {
+                write(&mut out, Response::error(413, "Request body too large"), true).ok();
                 return;
             }
-            continue;
-        }
+            Body::Failed => return,
+        };
+        let close = parsed.close;
+        let request = Request { method: parsed.method, segments: parsed.segments, query: parsed.query, body, capabilities: parsed.capabilities };
         let (reply, answer) = mpsc::channel();
         if tx.send(Event::Http(request, reply)).is_err() {
             return;
@@ -131,34 +173,78 @@ fn connection(stream: TcpStream, guard: &Guard, tx: &Sender<Event>) {
     }
 }
 
-/// The request line and headers, up to the blank line; `None` at EOF, idle timeout or overflow.
-fn read_head(reader: &mut BufReader<TcpStream>) -> Option<Vec<String>> {
+enum Head {
+    Lines(Vec<String>),
+    Closed,
+    TooLarge,
+}
+
+/// The request line and headers, up to the blank line. Waits [`IDLE`] for a request to start,
+/// then allows [`HEAD_DEADLINE`] and [`HEAD_LIMIT`] bytes for the whole head, however slowly it
+/// trickles in.
+fn read_head(reader: &mut BufReader<TcpStream>) -> Head {
     let mut lines = Vec::new();
-    let mut size = 0;
+    let mut size = 0usize;
+    let mut deadline: Option<Instant> = None;
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).ok()?;
-        if n == 0 {
-            return None;
+        let mut line = Vec::new();
+        loop {
+            let timeout = match deadline {
+                None => IDLE,
+                Some(at) => match at.checked_duration_since(Instant::now()) {
+                    Some(left) if !left.is_zero() => left,
+                    _ => return Head::Closed,
+                },
+            };
+            if reader.get_ref().set_read_timeout(Some(timeout)).is_err() {
+                return Head::Closed;
+            }
+            let available = match reader.fill_buf() {
+                Ok([]) | Err(_) => return Head::Closed,
+                Ok(bytes) => bytes,
+            };
+            deadline.get_or_insert_with(|| Instant::now() + HEAD_DEADLINE);
+            let (take, done) = match available.iter().position(|b| *b == b'\n') {
+                Some(i) => (i + 1, true),
+                None => (available.len(), false),
+            };
+            if size + take > HEAD_LIMIT {
+                return Head::TooLarge;
+            }
+            line.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            size += take;
+            if done {
+                break;
+            }
         }
-        size += n;
-        if size > HEAD_LIMIT {
-            return None;
-        }
-        let line = line.trim_end_matches(['\r', '\n']).to_owned();
-        if line.is_empty() {
+        let text = String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']).to_owned();
+        if text.is_empty() {
             if lines.is_empty() {
                 continue;
             }
-            return Some(lines);
+            return Head::Lines(lines);
         }
-        lines.push(line);
+        lines.push(text);
     }
 }
 
-type Parsed = (Request, Vec<(String, String)>, bool);
+struct Parsed {
+    method: String,
+    segments: Vec<String>,
+    query: Vec<(String, String)>,
+    headers: Vec<(String, String)>,
+    close: bool,
+    capabilities: bool,
+}
 
-fn parse(head: &[String], reader: &mut BufReader<TcpStream>) -> Option<Parsed> {
+impl Parsed {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+}
+
+fn parse_head(head: &[String]) -> Option<Parsed> {
     let mut parts = head.first()?.split(' ');
     let (method, target, version) = (parts.next()?.to_owned(), parts.next()?, parts.next().unwrap_or("HTTP/1.1"));
     let headers: Vec<(String, String)> = head[1..]
@@ -166,45 +252,59 @@ fn parse(head: &[String], reader: &mut BufReader<TcpStream>) -> Option<Parsed> {
         .filter_map(|l| l.split_once(':'))
         .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned()))
         .collect();
-    let header = |name: &str| headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
-    let close = header("connection").is_some_and(|c| c.eq_ignore_ascii_case("close")) || version == "HTTP/1.0";
-    let body = if header("transfer-encoding").is_some_and(|t| t.to_ascii_lowercase().contains("chunked")) {
-        read_chunked(reader)?
-    } else {
-        let length: usize = header("content-length").map_or(Some(0), |l| l.parse().ok())?;
-        if length > BODY_LIMIT {
-            return None;
-        }
-        let mut body = vec![0; length];
-        reader.read_exact(&mut body).ok()?;
-        body
-    };
+    let find = |name: &str| headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+    let close = find("connection").is_some_and(|c| c.eq_ignore_ascii_case("close")) || version == "HTTP/1.0";
+    let capabilities = find("x-opencode-capabilities").is_some();
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let segments = path.split('/').filter(|s| !s.is_empty()).map(decode).collect();
     let query = query.split('&').filter(|kv| !kv.is_empty()).map(|kv| kv.split_once('=').unwrap_or((kv, ""))).map(|(k, v)| (decode(k), decode(v))).collect();
-    let capabilities = header("x-opencode-capabilities").is_some();
-    Some((Request { method, segments, query, body, capabilities }, headers, close))
+    Some(Parsed { method, segments, query, headers, close, capabilities })
 }
 
-fn read_chunked(reader: &mut BufReader<TcpStream>) -> Option<Vec<u8>> {
+enum Body {
+    Read(Vec<u8>),
+    TooLarge,
+    Failed,
+}
+
+fn read_body(reader: &mut BufReader<TcpStream>, head: &Parsed) -> Body {
+    if reader.get_ref().set_read_timeout(Some(BODY_DEADLINE)).is_err() {
+        return Body::Failed;
+    }
+    if head.header("transfer-encoding").is_some_and(|t| t.to_ascii_lowercase().contains("chunked")) {
+        return read_chunked(reader);
+    }
+    let Some(length) = head.header("content-length").map_or(Some(0usize), |l| l.parse().ok()) else { return Body::Failed };
+    if length > BODY_LIMIT {
+        return Body::TooLarge;
+    }
+    let mut body = vec![0; length];
+    if reader.read_exact(&mut body).is_err() {
+        return Body::Failed;
+    }
+    Body::Read(body)
+}
+
+fn read_chunked(reader: &mut BufReader<TcpStream>) -> Body {
     let mut body = Vec::new();
     loop {
         let mut line = String::new();
-        reader.read_line(&mut line).ok()?;
-        let size = usize::from_str_radix(line.trim().split(';').next()?.trim(), 16).ok()?;
+        if reader.by_ref().take(128).read_line(&mut line).is_err() {
+            return Body::Failed;
+        }
+        let Some(size) = line.trim().split(';').next().and_then(|s| usize::from_str_radix(s.trim(), 16).ok()) else { return Body::Failed };
         if size == 0 {
             let mut end = String::new();
-            reader.read_line(&mut end).ok()?;
-            return Some(body);
+            reader.by_ref().take(128).read_line(&mut end).ok();
+            return Body::Read(body);
         }
-        if body.len() + size > BODY_LIMIT {
-            return None;
-        }
+        let Some(total) = body.len().checked_add(size).filter(|t| *t <= BODY_LIMIT) else { return Body::TooLarge };
         let start = body.len();
-        body.resize(start + size, 0);
-        reader.read_exact(&mut body[start..]).ok()?;
+        body.resize(total, 0);
         let mut crlf = [0u8; 2];
-        reader.read_exact(&mut crlf).ok()?;
+        if reader.read_exact(&mut body[start..]).and_then(|()| reader.read_exact(&mut crlf)).is_err() {
+            return Body::Failed;
+        }
     }
 }
 
@@ -214,7 +314,6 @@ fn decode(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%'
-            && i + 2 < b.len()
             && let Some(v) = s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok())
         {
             out.push(v);
@@ -231,17 +330,18 @@ fn host_allowed(host: Option<&str>, port: u16) -> bool {
     host.is_some_and(|h| h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}"))
 }
 
+/// Basic auth as user `opencode` (`crates/opencode-kit/src/client.rs:205-207`).
 fn authorized(header: Option<&str>, password: &str) -> bool {
     let Some(encoded) = header.and_then(|h| h.strip_prefix("Basic ").or_else(|| h.strip_prefix("basic "))) else { return false };
     let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded.trim()) else { return false };
-    let Some(given) = decoded.iter().position(|b| *b == b':').map(|i| &decoded[i + 1..]) else { return false };
+    let Some((user, given)) = decoded.iter().position(|b| *b == b':').map(|i| (&decoded[..i], &decoded[i + 1..])) else { return false };
     // Constant time over the longer length, so the comparison doesn't tell how much matched.
     let want = password.as_bytes();
     let mut diff = given.len() ^ want.len();
     for i in 0..given.len().max(want.len()) {
         diff |= usize::from(given.get(i).copied().unwrap_or(0) ^ want.get(i).copied().unwrap_or(0));
     }
-    diff == 0
+    diff == 0 && user == b"opencode"
 }
 
 fn reason(status: u16) -> &'static str {
@@ -253,6 +353,8 @@ fn reason(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "Status",
@@ -274,7 +376,7 @@ fn write(out: &mut TcpStream, response: Response, close: bool) -> std::io::Resul
 }
 
 /// Streams `frames` as a chunked `text/event-stream` until the loop drops the sender or the
-/// client goes away.
+/// client goes away (a write that times out ends it too).
 fn stream_events(out: &mut TcpStream, frames: &Receiver<Vec<u8>>) {
     let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache, no-transform\r\nx-accel-buffering: no\r\nconnection: keep-alive\r\ntransfer-encoding: chunked\r\n\r\n";
     if out.write_all(head.as_bytes()).and_then(|()| out.flush()).is_err() {

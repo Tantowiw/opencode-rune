@@ -1,12 +1,18 @@
-//! One session's state: its link to the agent (state machine 9, B1), its turn (4) and streaming
-//! block (5), its transcript and inbox.
+//! One session's state: its record ([`Meta`]), its transcript, its link to the agent
+//! ([`crate::link::Link`]), its turn ([`crate::turn::Turn`]), its inbox and the gate on queued
+//! prompts, and a staged rewind.
 
 use serde_json::{Value, json};
+
+use crate::link::Link;
+use crate::turn::Turn;
 
 /// What the session list and `GET /api/session/:id` say: one record, so the two never differ.
 #[derive(Clone, Debug, Default)]
 pub struct Meta {
     pub directory: String,
+    /// The project of `directory` (`ids::project_id` of its canonical path), worked out once.
+    pub project: String,
     pub title: String,
     pub created: i64,
     pub updated: i64,
@@ -14,191 +20,107 @@ pub struct Meta {
     pub idle: Option<i64>,
     pub viewed: Option<i64>,
     pub outcome: Option<String>,
-    /// The bridge ran a turn in it: its transcript file is the record (store wins over replay).
-    pub owned: bool,
     /// Another agent process holds it (`_meta["cognition.ai/isLocked"]`): listed, not promptable.
     pub locked: bool,
 }
 
-/// The session's link to the agent (B1 in the Fase 0 review).
-#[derive(Debug)]
-pub enum Link {
-    /// `POST /api/session` arrived; `session/new` is request `rpc` (`None` until the agent is Ready).
-    Creating { rpc: Option<u64> },
-    /// Known (from the map or `session/list`) but not loaded into this agent process.
-    Unloaded,
-    /// `session/load` is request `rpc` (`None` while queued behind another load); `replay`
-    /// collects the history the agent streams back before it answers.
-    Loading { rpc: Option<u64>, replay: crate::load::Replay },
-    /// Live in the agent: prompts go straight to it.
-    Active,
-    /// Creating or loading failed.
-    Failed { message: String },
+/// Whose record a transcript in memory is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Record {
+    /// The bridge's own: every message is written to the session's file (R3).
+    Bridge,
+    /// A copy of the agent's replay, held in memory only.
+    Replay,
 }
 
 /// What the bridge holds of the conversation.
 #[derive(Debug)]
 pub enum Transcript {
-    /// Not read yet: an agent session the bridge never ran, before its first load.
-    Unknown,
-    /// Messages as OpenCode's page shapes them (`docs/acp-contract.md` §4.1).
-    Known(Vec<Value>),
+    /// An agent session the bridge never ran, before its first load: unknown, never empty.
+    Absent,
+    /// The bridge's own record, on disk, not read yet.
+    Stored,
+    /// In memory, as OpenCode's page shapes messages (`docs/acp-contract.md` §4.1).
+    Held { messages: Vec<Value>, record: Record },
 }
 
-/// A staged rewind (`revert/stage`), committed or replaced by the next stage.
+pub enum TranscriptEvent {
+    /// The session's file was read (`None`: there is none).
+    Read(Option<Vec<Value>>),
+    /// A load's replay arrived.
+    Replayed(Vec<Value>),
+    /// The bridge runs a turn in it: from now on its own record.
+    Own,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum TranscriptEffect {
+    None,
+    /// Write these messages as the start of the session's file.
+    WriteAll(Vec<Value>),
+}
+
+pub fn step_transcript(t: &mut Transcript, event: TranscriptEvent) -> TranscriptEffect {
+    match (&mut *t, event) {
+        (Transcript::Stored, TranscriptEvent::Read(Some(messages))) => {
+            *t = Transcript::Held { messages, record: Record::Bridge };
+            TranscriptEffect::None
+        }
+        // The file is gone: the transcript is unknown again, and a load will bring the agent's.
+        (Transcript::Stored, TranscriptEvent::Read(None)) => {
+            *t = Transcript::Absent;
+            TranscriptEffect::None
+        }
+        // The bridge's own record wins over the agent's lossy replay (R3).
+        (Transcript::Absent, TranscriptEvent::Replayed(messages)) => {
+            *t = Transcript::Held { messages, record: Record::Replay };
+            TranscriptEffect::None
+        }
+        (Transcript::Absent, TranscriptEvent::Own) => {
+            *t = Transcript::Held { messages: Vec::new(), record: Record::Bridge };
+            TranscriptEffect::None
+        }
+        (Transcript::Held { messages, record: record @ Record::Replay }, TranscriptEvent::Own) => {
+            *record = Record::Bridge;
+            TranscriptEffect::WriteAll(messages.clone())
+        }
+        _ => TranscriptEffect::None,
+    }
+}
+
+impl Transcript {
+    /// Whether the bridge keeps this session's record (its file exists or will).
+    pub fn owned(&self) -> bool {
+        matches!(self, Transcript::Stored | Transcript::Held { record: Record::Bridge, .. })
+    }
+}
+
+/// A staged rewind (`revert/stage`), committed, cleared or replaced by the next stage.
 #[derive(Debug)]
 pub enum Revert {
     None,
     Staged { message: String },
 }
 
+/// Whether queued prompts (`delivery: "queue"`) may go (the inbox, state machine 8). Steers
+/// always go when the session can take one; after a Stop, queued prompts stay parked until a run
+/// ends on its own (`crates/opencode-kit/src/client.rs:484-490`, `resume=true`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    Text,
-    Reasoning,
+pub enum Gate {
+    Open,
+    Parked,
 }
 
-impl Kind {
-    pub fn part(self) -> &'static str {
-        match self {
-            Kind::Text => "text",
-            Kind::Reasoning => "reasoning",
-        }
-    }
+pub enum GateEvent {
+    Stopped,
+    RunSucceeded,
 }
 
-/// The open streaming block of the running step (state machine 5).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Block {
-    None,
-    Open { kind: Kind, ordinal: u32 },
-}
-
-/// A running turn's data: its assistant message and blocks.
-#[derive(Debug)]
-pub struct Live {
-    pub assistant: String,
-    pub block: Block,
-    texts: u32,
-    reasonings: u32,
-}
-
-/// One prompt turn (state machine 4): `Idle → Prompting → Streaming → (Cancelling) → Idle`.
-/// The agent dying ends the turn as failed, back to `Idle` (`Finish::Failed`).
-#[derive(Debug)]
-pub enum Turn {
-    Idle,
-    /// `session/prompt` sent; nothing back yet.
-    Prompting(Live),
-    /// The agent is answering.
-    Streaming(Live),
-    /// `session/cancel` sent; waiting for `stopReason: cancelled`.
-    Cancelling(Live),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Finish {
-    Succeeded,
-    Interrupted,
-    Failed(String),
-}
-
-pub enum TurnEvent {
-    Started { assistant: String },
-    Chunk(Kind),
-    /// Output that isn't text (a tool call): ends the open block.
-    Boundary,
-    Cancel,
-    Ended(Finish),
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum TurnEffect {
-    FirstToken,
-    Open(Kind, u32),
-    Delta(Kind, u32),
-    Close(Kind, u32),
-    SendCancel,
-    Finished(Finish),
-}
-
-pub fn step(turn: &mut Turn, event: TurnEvent) -> Vec<TurnEffect> {
-    let state = std::mem::replace(turn, Turn::Idle);
-    let (next, effects) = match (state, event) {
-        (Turn::Idle, TurnEvent::Started { assistant }) => {
-            (Turn::Prompting(Live { assistant, block: Block::None, texts: 0, reasonings: 0 }), Vec::new())
-        }
-        (Turn::Prompting(mut live), TurnEvent::Chunk(kind)) => {
-            let mut fx = vec![TurnEffect::FirstToken];
-            fx.extend(chunk(&mut live, kind));
-            (Turn::Streaming(live), fx)
-        }
-        (Turn::Prompting(live), TurnEvent::Boundary) => (Turn::Streaming(live), vec![TurnEffect::FirstToken]),
-        (Turn::Streaming(mut live), TurnEvent::Chunk(kind)) => {
-            let fx = chunk(&mut live, kind);
-            (Turn::Streaming(live), fx)
-        }
-        (Turn::Cancelling(mut live), TurnEvent::Chunk(kind)) => {
-            let fx = chunk(&mut live, kind);
-            (Turn::Cancelling(live), fx)
-        }
-        (Turn::Streaming(mut live), TurnEvent::Boundary) => {
-            let fx = close(&mut live);
-            (Turn::Streaming(live), fx)
-        }
-        (Turn::Cancelling(mut live), TurnEvent::Boundary) => {
-            let fx = close(&mut live);
-            (Turn::Cancelling(live), fx)
-        }
-        (Turn::Prompting(live) | Turn::Streaming(live), TurnEvent::Cancel) => (Turn::Cancelling(live), vec![TurnEffect::SendCancel]),
-        (Turn::Prompting(mut live) | Turn::Streaming(mut live) | Turn::Cancelling(mut live), TurnEvent::Ended(finish)) => {
-            let mut fx = close(&mut live);
-            fx.push(TurnEffect::Finished(finish));
-            (Turn::Idle, fx)
-        }
-        (state, _) => (state, Vec::new()),
+pub fn step_gate(gate: &mut Gate, event: GateEvent) {
+    *gate = match event {
+        GateEvent::Stopped => Gate::Parked,
+        GateEvent::RunSucceeded => Gate::Open,
     };
-    *turn = next;
-    effects
-}
-
-fn chunk(live: &mut Live, kind: Kind) -> Vec<TurnEffect> {
-    if let Block::Open { kind: open, ordinal } = live.block
-        && open == kind
-    {
-        return vec![TurnEffect::Delta(kind, ordinal)];
-    }
-    let mut fx = close(live);
-    let count = match kind {
-        Kind::Text => &mut live.texts,
-        Kind::Reasoning => &mut live.reasonings,
-    };
-    let ordinal = *count;
-    *count += 1;
-    live.block = Block::Open { kind, ordinal };
-    fx.push(TurnEffect::Open(kind, ordinal));
-    fx.push(TurnEffect::Delta(kind, ordinal));
-    fx
-}
-
-fn close(live: &mut Live) -> Vec<TurnEffect> {
-    match std::mem::replace(&mut live.block, Block::None) {
-        Block::Open { kind, ordinal } => vec![TurnEffect::Close(kind, ordinal)],
-        Block::None => Vec::new(),
-    }
-}
-
-impl Turn {
-    pub fn live(&self) -> Option<&Live> {
-        match self {
-            Turn::Idle => None,
-            Turn::Prompting(l) | Turn::Streaming(l) | Turn::Cancelling(l) => Some(l),
-        }
-    }
-
-    pub fn idle(&self) -> bool {
-        matches!(self, Turn::Idle)
-    }
 }
 
 pub struct Session {
@@ -209,27 +131,28 @@ pub struct Session {
     pub link: Link,
     pub turn: Turn,
     pub transcript: Transcript,
-    /// Prompts admitted but not yet sent to the agent (`GET …/inbox`).
+    /// Prompts admitted but not yet sent to the agent (`GET …/inbox`), in admission order.
     pub inbox: Vec<Value>,
+    pub gate: Gate,
     pub revert: Revert,
 }
 
 impl Session {
-    pub fn new(id: String, acp: Option<String>, meta: Meta, link: Link) -> Session {
-        Session { id, acp, meta, link, turn: Turn::Idle, transcript: Transcript::Unknown, inbox: Vec::new(), revert: Revert::None }
+    pub fn new(id: String, acp: Option<String>, meta: Meta, link: Link, transcript: Transcript) -> Session {
+        Session { id, acp, meta, link, turn: Turn::Idle, transcript, inbox: Vec::new(), gate: Gate::Open, revert: Revert::None }
     }
 
     pub fn messages(&self) -> Option<&Vec<Value>> {
         match &self.transcript {
-            Transcript::Known(m) => Some(m),
-            Transcript::Unknown => None,
+            Transcript::Held { messages, .. } => Some(messages),
+            Transcript::Absent | Transcript::Stored => None,
         }
     }
 
     pub fn messages_mut(&mut self) -> Option<&mut Vec<Value>> {
         match &mut self.transcript {
-            Transcript::Known(m) => Some(m),
-            Transcript::Unknown => None,
+            Transcript::Held { messages, .. } => Some(messages),
+            Transcript::Absent | Transcript::Stored => None,
         }
     }
 
@@ -237,9 +160,14 @@ impl Session {
         self.messages_mut()?.iter_mut().find(|m| m["id"] == id)
     }
 
-    /// Whether a run is going: a turn, or prompts waiting on a load to send them.
+    /// The next prompt to send: the first steer, else the first queued prompt while the gate is open.
+    pub fn next_item(&self) -> Option<usize> {
+        self.inbox.iter().position(|i| i["delivery"] != "queue").or_else(|| (self.gate == Gate::Open).then(|| self.inbox.iter().position(|i| i["delivery"] == "queue")).flatten())
+    }
+
+    /// Whether a run is going: a turn, or prompts waiting on a create or load to send them.
     pub fn running(&self) -> bool {
-        !self.turn.idle() || (!self.inbox.is_empty() && matches!(self.link, Link::Loading { .. } | Link::Creating { .. }))
+        !self.turn.idle() || (self.next_item().is_some() && matches!(self.link, Link::Loading(_) | Link::Creating(_)))
     }
 
     /// `SessionInfo` (`crates/opencode-kit/src/model/parse.rs:17-38`).
@@ -251,10 +179,9 @@ impl Session {
                 time[key] = v.into();
             }
         }
-        let canonical = canonical(&m.directory);
         let mut info = json!({
             "id": self.id,
-            "projectID": crate::ids::project_id(&canonical),
+            "projectID": m.project,
             "agent": agent,
             "model": { "id": agent, "providerID": agent, "variant": "default" },
             "cost": 0,
@@ -266,18 +193,16 @@ impl Session {
         if let Some(outcome) = &m.outcome {
             info["outcome"] = outcome.clone().into();
         }
+        if let Revert::Staged { message } = &self.revert {
+            info["revert"] = json!({ "messageID": message });
+        }
         info
     }
 }
 
-/// `fs::canonicalize`, falling back to the path as given when it doesn't resolve.
-pub fn canonical(dir: &str) -> String {
-    std::fs::canonicalize(dir).ok().and_then(|p| p.to_str().map(str::to_owned)).unwrap_or_else(|| dir.to_owned())
-}
-
 /// The sort key OpenCode's page uses: `time.created`, then id
 /// (`crates/opencode-kit/src/model/parse.rs:188-200`).
-fn key(m: &Value) -> (i64, String) {
+pub fn key(m: &Value) -> (i64, String) {
     (m["time"]["created"].as_i64().unwrap_or(0), m["id"].as_str().unwrap_or("").to_owned())
 }
 

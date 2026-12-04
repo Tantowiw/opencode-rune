@@ -1,13 +1,14 @@
 //! JSON-RPC 2.0 request correlation (state machine 3 in `docs/acp-plan.md` §6).
 //!
-//! Each request the bridge sends is `Pending` from the moment it is written until exactly one
-//! terminal outcome: `Answered` (a response with its id), `AgentGone` (the agent exited first) or
-//! `TimedOut` (its deadline passed). A call lives in `pending` only while it is `Pending`; every
-//! transition removes it and hands its [`Purpose`] and [`Outcome`] back to the loop.
+//! A call is `Pending` from the moment it is written until exactly one terminal outcome:
+//! `Answered` (a response with its id), `AgentGone` (the agent exited first) or `TimedOut` (its
+//! [`Limit`] passed, reported by a `Tick`). [`step`] is the transition; a terminal outcome removes
+//! the call and hands its [`Purpose`] back to the loop.
 //!
-//! Ids the bridge sends are numbers; ids the agent sends (its own requests, such as
-//! `session/request_permission`) are arbitrary JSON (Devin uses UUID strings) and are echoed back
-//! as `serde_json::Value`.
+//! Ids are reserved before a request is sent ([`Rpc::reserve`]), so a state machine can record
+//! "request `rpc` sent" in the same transition that asks for it to be sent. Ids the bridge sends
+//! are numbers; ids the agent sends (its own requests) are arbitrary JSON (Devin uses UUID
+//! strings) and are echoed back as `serde_json::Value`.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -45,9 +46,34 @@ pub enum Outcome {
     TimedOut,
 }
 
+/// How long a call may stay pending.
+#[derive(Clone, Copy, Debug)]
+pub enum Limit {
+    /// As long as the agent takes (a prompt turn).
+    Unbounded,
+    Until(Instant),
+}
+
+/// A pending call: the only state a call has before its outcome.
 struct Pending {
     purpose: Purpose,
-    deadline: Option<Instant>,
+    limit: Limit,
+}
+
+enum CallEvent {
+    Response(Result<Value, RpcError>),
+    AgentGone,
+    Tick(Instant),
+}
+
+/// The call's transition: `Some(outcome)` ends it, `None` keeps it pending.
+fn step(call: &Pending, event: CallEvent) -> Option<Outcome> {
+    match (call.limit, event) {
+        (_, CallEvent::Response(result)) => Some(Outcome::Answered(result)),
+        (_, CallEvent::AgentGone) => Some(Outcome::AgentGone),
+        (Limit::Until(at), CallEvent::Tick(now)) if now >= at => Some(Outcome::TimedOut),
+        (_, CallEvent::Tick(_)) => None,
+    }
 }
 
 #[derive(Default)]
@@ -57,35 +83,46 @@ pub struct Rpc {
 }
 
 impl Rpc {
-    /// A new request: its id and the line to write. `timeout: None` waits as long as the agent
-    /// takes (a prompt turn).
-    pub fn request(&mut self, method: &str, params: Value, purpose: Purpose, timeout: Option<Duration>) -> (u64, Value) {
+    /// A fresh id for a request about to be sent.
+    pub fn reserve(&mut self) -> u64 {
         self.next += 1;
-        let id = self.next;
-        self.pending.insert(id, Pending { purpose, deadline: timeout.map(|t| Instant::now() + t) });
-        (id, json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
+        self.next
+    }
+
+    /// Records request `id` as pending; the line to write.
+    pub fn start(&mut self, id: u64, method: &str, params: Value, purpose: Purpose, timeout: Option<Duration>) -> Value {
+        let limit = timeout.map_or(Limit::Unbounded, |t| Limit::Until(Instant::now() + t));
+        self.pending.insert(id, Pending { purpose, limit });
+        json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
     }
 
     /// A response from the agent: the call it answers, if it is still pending.
-    pub fn answer(&mut self, msg: &Value) -> Option<(Purpose, Outcome)> {
+    pub fn answer(&mut self, msg: &Value) -> Option<(u64, Purpose, Outcome)> {
         let id = msg["id"].as_u64()?;
-        let call = self.pending.remove(&id)?;
         let result = match msg.get("error") {
             Some(e) => Err(RpcError { code: e["code"].as_i64().unwrap_or(0), message: e["message"].as_str().unwrap_or("agent error").to_owned() }),
             None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
         };
-        Some((call.purpose, Outcome::Answered(result)))
+        let outcome = step(self.pending.get(&id)?, CallEvent::Response(result))?;
+        let call = self.pending.remove(&id)?;
+        Some((id, call.purpose, outcome))
     }
 
-    /// Calls whose deadline passed by `now`.
-    pub fn expire(&mut self, now: Instant) -> Vec<(Purpose, Outcome)> {
-        let late: Vec<u64> = self.pending.iter().filter(|(_, p)| p.deadline.is_some_and(|d| d <= now)).map(|(id, _)| *id).collect();
-        late.into_iter().filter_map(|id| self.pending.remove(&id)).map(|p| (p.purpose, Outcome::TimedOut)).collect()
+    /// Calls whose limit passed by `now`.
+    pub fn tick(&mut self, now: Instant) -> Vec<(u64, Purpose, Outcome)> {
+        let ended: Vec<(u64, Outcome)> = self.pending.iter().filter_map(|(id, call)| step(call, CallEvent::Tick(now)).map(|o| (*id, o))).collect();
+        ended.into_iter().filter_map(|(id, outcome)| self.pending.remove(&id).map(|call| (id, call.purpose, outcome))).collect()
     }
 
-    /// Every pending call, when the agent exited.
-    pub fn gone(&mut self) -> Vec<(Purpose, Outcome)> {
-        self.pending.drain().map(|(_, p)| (p.purpose, Outcome::AgentGone)).collect()
+    /// Every pending call, when the agent is gone.
+    pub fn gone(&mut self) -> Vec<(u64, Purpose, Outcome)> {
+        let ids: Vec<u64> = self.pending.keys().copied().collect();
+        ids.into_iter()
+            .filter_map(|id| {
+                let outcome = step(self.pending.get(&id)?, CallEvent::AgentGone)?;
+                self.pending.remove(&id).map(|call| (id, call.purpose, outcome))
+            })
+            .collect()
     }
 }
 

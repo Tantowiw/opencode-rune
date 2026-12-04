@@ -31,9 +31,21 @@ pub fn session() -> String {
     fresh("ses", now_ms().max(0) as u64, true)
 }
 
-/// A new ascending id stamped `ms` (a replayed message's own time).
-pub fn ascending_at(prefix: &str, ms: i64) -> String {
-    fresh(prefix, ms.max(0) as u64, false)
+/// An ascending id stamped `ms` whose counter and suffix come from `seed`: the same message
+/// gets the same id each time a replay rebuilds it (the app merges pages by id).
+pub fn ascending_seeded(prefix: &str, ms: i64, seed: u64) -> String {
+    let counter = seed % 0xfff + 1;
+    let value = (ms.max(0) as u64).wrapping_mul(0x1000).wrapping_add(counter) & 0xffff_ffff_ffff;
+    let mut out = format!("{prefix}_{value:012x}");
+    let mut r = mix(seed);
+    for k in 0..14 {
+        if k == 7 {
+            r = mix(r ^ seed);
+        }
+        out.push(CHARS[(r % 62) as usize] as char);
+        r /= 62;
+    }
+    out
 }
 
 /// The shared suffix of a pair of ids: an `idle` message `msg_X` and the `session.execution.*`

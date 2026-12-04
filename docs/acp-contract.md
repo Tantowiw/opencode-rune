@@ -526,21 +526,27 @@ satu tool baru tiap update `plan` (yang dibaca app hanya yang Completed, `featur
   (`features/session-menu/src/delete.rs:1-10`), jadi DELETE yang sampai adalah keputusan akhir. Pengaman: session `isLocked` → 409
   tanpa hapus; session yang berjalan/dimuat → cancel, `session/close`, lalu `session/delete`; gagal atau tidak didukung → 5xx
   (app mengembalikan session dengan toast gagal), tanpa jatuh diam-diam ke "lupakan"; tombstone di peta tetap dipakai.
-  Sampai Fase 3, perilaku Fase 1 (lupakan + `session/close`) berlaku.
+  Sampai Fase 3, perilaku Fase 1 (lupakan + `session/close`) berlaku. Syarat dari review: spike dulu nama dan semantik
+  `session/delete` Devin; rantai cancel → close → delete selesai < 15 s dan idempoten; `isLocked` dibaca ulang tepat sebelum
+  hapus (flag daftar bisa basi 30 s); putuskan nasib tombstone Fase 1 yang session-nya masih hidup di Devin; ingat daftar
+  (R8) memuat semua session CLI Devin pengguna, jadi ini menghapus riwayat di luar app.
 - **R10 — Clippy:** error `scripts/clippy.sh` lama di crate lain (408 di Fase 1, mis. `browser-pane`, `browser-policy`,
   `surfaces/browser`) ditangani di luar branch ini. Patokan per fase: `cargo clippy -p acp-bridge --all-targets -- -D warnings`
   bersih; nol error clippy di file `apps/desktop` yang disentuh (grep path di keluaran `clippy.sh`); jumlah error `clippy.sh`
-  tidak naik dari baseline 408 (dicatat di `docs/acp-progress.md` tiap fase). Dicek terpisah apakah `main` upstream juga merah
-  dengan toolchain 1.99.1.
-- **R11 — Izin sebelum Fase 2:** `session/request_permission` dijawab `reject_once` otomatis (fallback `reject_always`, lalu
-  `cancelled`) sebagai batasan sementara yang tercatat; Fase 2 dimulai dari dock izin agar masa ini singkat.
+  tidak naik dari baseline 408 (dicatat di `docs/acp-progress.md` tiap fase). Gerbang sebenarnya: **nol diagnostik di path
+  yang disentuh** (hitungan total hanya pengaman lemah). `rust-toolchain.toml` mem-pin 1.99.1, jadi `dev` upstream dicek dengan
+  toolchain yang sama **sebelum PR** (AGENTS.md menuntut nol), bukan ditunda tanpa batas.
+- **R11 — Izin sebelum Fase 2:** `session/request_permission` dijawab `reject_once` otomatis, lalu `cancelled` (**tanpa**
+  `reject_always`: itu menyimpan aturan tolak permanen yang tidak pernah diputuskan pengguna), sebagai batasan sementara
+  yang fail-closed; digantikan dock izin Fase 2. Bukan jaminan keamanan: edit/tulis file dan perintah "aman" tetap jalan
+  tanpa izin (K11/R6); jangan sampai ke pengguna sebelum Fase 2.
 
 ## 12. Catatan tambahan dari review
 
 - `--dirs-root=` hanya dihormati build debug (`apps/desktop/src/lib.rs:343-349`); untuk verifikasi pakai env `RUNE_DIRS_ROOT`.
-- Pesan `idle` masuk ke transkrip hanya lewat halaman pesan dan lewat `apply_idle`, yang membuat notice dengan id
-  `eventID` dengan `evt_` diganti `msg_` (`crates/opencode-kit/src/model/notice.rs:286-293`; event eksekusi diberi
-  `executionEventID`, `crates/opencode-kit/src/client/sse.rs:102-108`). Jembatan memakai sufiks yang sama untuk id pesan
-  `idle` di store dan id event `session.execution.*` yang menutup eksekusi itu, supaya tidak muncul ganda.
+- Pesan `idle` masuk ke transkrip **hanya lewat halaman pesan**: `apply_idle` membaca `eventID`
+  (`crates/opencode-kit/src/model/notice.rs:287`), sedangkan event `session.execution.*` diberi `executionEventID`
+  (`crates/opencode-kit/src/client/sse.rs:106-107`), jadi tidak ada notice idle dari stream. Jembatan tetap memakai sufiks
+  yang sama untuk id pesan `idle` dan id event penutup eksekusi; tidak merugikan. *(dikoreksi review Fase 1)*
 - **Fase 2 (catat saja):** Stop + antrean — setelah cancel, steer yang menunggu dikirim sebagai eksekusi baru, queue tetap di
   inbox; cancel di tengah eksekusi panjang belum diuji.

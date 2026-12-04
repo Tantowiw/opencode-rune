@@ -4,10 +4,14 @@
 //! It runs from `run_native` before storage, the single-instance claim and any window, and exits
 //! when the bridge ends. The agent command defaults to `devin acp`. The bridge's files go under
 //! this app's data folder (`dirs::data()` + `acp-bridge/<agent>/`), computed here so the crate
-//! never reaches up into the app. The password comes from `OPENCODE_ACP_PASSWORD` or, when that
-//! is unset, the first line of stdin; never the command line, which any local process can read.
+//! never reaches up into the app.
+//!
+//! The password comes first from the first line of stdin, the way the plugin that starts the
+//! bridge passes it; only when stdin is a terminal or says nothing does a development run's
+//! `OPENCODE_ACP_PASSWORD` count. Never the command line, which any local process can read; the
+//! agent the bridge starts never inherits it (`crates/acp-bridge/src/agent.rs`).
 
-use std::io::BufRead;
+use std::io::{BufRead, IsTerminal};
 
 pub fn run_if_asked() {
     let args: Vec<String> = std::env::args().collect();
@@ -24,16 +28,18 @@ pub fn run_if_asked() {
         eprintln!("acp-bridge: no data folder");
         std::process::exit(1);
     };
+    let from_stdin = (!std::io::stdin().is_terminal())
+        .then(|| {
+            let mut line = String::new();
+            std::io::stdin().lock().read_line(&mut line).ok()?;
+            Some(line.trim().to_owned()).filter(|p| !p.is_empty())
+        })
+        .flatten();
     // The process boundary: the one place the bridge's secret is read from the environment.
     #[allow(clippy::disallowed_methods)]
-    let from_env = std::env::var("OPENCODE_ACP_PASSWORD").ok().filter(|p| !p.is_empty());
-    let password = from_env.or_else(|| {
-        let mut line = String::new();
-        std::io::stdin().lock().read_line(&mut line).ok()?;
-        Some(line.trim().to_owned()).filter(|p| !p.is_empty())
-    });
+    let password = from_stdin.or_else(|| std::env::var("OPENCODE_ACP_PASSWORD").ok().filter(|p| !p.is_empty()));
     let Some(password) = password else {
-        eprintln!("acp-bridge: no password (set OPENCODE_ACP_PASSWORD or write it as the first line of stdin)");
+        eprintln!("acp-bridge: no password (write it as the first line of stdin, or set OPENCODE_ACP_PASSWORD)");
         std::process::exit(2);
     };
     let config = acp_bridge::Config { data_dir: data.join("acp-bridge").join(&name), password, agent, name, title };

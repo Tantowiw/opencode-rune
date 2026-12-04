@@ -17,13 +17,18 @@ mod agent;
 mod bridge;
 mod http;
 mod ids;
+mod link;
+mod list;
 mod load;
 mod payload;
+mod prompt;
+mod replay;
 mod routes;
 mod rpc;
 mod session;
 mod sse;
 mod store;
+mod stream;
 mod turn;
 
 use std::io::Write;
@@ -50,6 +55,14 @@ pub struct Config {
 /// Binds `127.0.0.1` on a free port and prints `{"port":N}` as the first stdout line, so the
 /// parent learns the port without racing for one.
 pub fn run(config: Config) -> i32 {
+    // The folder's lock first: a second bridge on the same folder fails before it says a port.
+    let disk = match store::Disk::open(&config.data_dir) {
+        Ok(disk) => disk,
+        Err(error) => {
+            eprintln!("acp-bridge: data folder {}: {error}", config.data_dir.display());
+            return 1;
+        }
+    };
     let listener = match TcpListener::bind(("127.0.0.1", 0)) {
         Ok(listener) => listener,
         Err(error) => {
@@ -69,5 +82,5 @@ pub fn run(config: Config) -> i32 {
         return 1;
     }
     drop(out);
-    bridge::run(config, listener, port)
+    bridge::run(config, disk, listener, port)
 }

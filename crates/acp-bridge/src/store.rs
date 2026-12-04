@@ -1,6 +1,8 @@
 //! The bridge's files (decision R3, `docs/acp-contract.md` §9.6): under the data folder the app
-//! passes in (`<app data>/acp-bridge/<agent>/`, folder 0700, files 0600):
+//! passes in (`<app data>/acp-bridge/<agent>/`, folders created 0700, files 0600):
 //!
+//! - `bridge.lock`: held (an advisory file lock) for the bridge's life, so two bridges never share
+//!   the folder.
 //! - `sessions.json`: the session map (`ses_… ↔` the agent's session id, with each session's
 //!   metadata) and the projects asked for, written whole and atomically (temporary file + rename).
 //! - `<ses_id>.jsonl`: a transcript the bridge owns, one operation per line: `{"msg": {…}}`
@@ -10,20 +12,32 @@
 //! (`docs/acp-contract.md` K14), so for sessions the bridge ran these files are the record.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
 pub struct Disk {
     dir: PathBuf,
+    /// Held open with its lock for the bridge's life.
+    _lock: File,
 }
 
 impl Disk {
+    /// Opens (creating) the folder and takes its lock; an error when another bridge holds it.
     pub fn open(dir: &Path) -> std::io::Result<Disk> {
-        fs::create_dir_all(dir)?;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(dir)?;
         restrict(dir, 0o700)?;
-        Ok(Disk { dir: dir.to_owned() })
+        let lock = create(&dir.join("bridge.lock"), true)?;
+        lock.try_lock().map_err(|_| std::io::Error::other("another bridge is using this folder"))?;
+        Ok(Disk { dir: dir.to_owned(), _lock: lock })
     }
 
     /// The saved map, or an empty one.
@@ -41,13 +55,14 @@ impl Disk {
     }
 
     /// The transcript of `sid` with every operation applied, in file order; `None` when the
-    /// bridge has no file for it.
+    /// bridge has no file for it (then the transcript is unknown, never empty).
     pub fn load_transcript(&self, sid: &str) -> Option<Vec<Value>> {
         let file = File::open(self.transcript(sid)?).ok()?;
         let mut messages: Vec<Value> = Vec::new();
         for line in BufReader::new(file).lines() {
             let Ok(line) = line else { break };
-            // A torn last line (a crash mid-write) is skipped.
+            // A torn line (a crash mid-write) is skipped; `append` starts the next write on a
+            // line of its own.
             let Ok(op) = serde_json::from_str::<Value>(&line) else { continue };
             if let Some(msg) = op.get("msg").filter(|m| m["id"].is_string()) {
                 match messages.iter_mut().find(|m| m["id"] == msg["id"]) {
@@ -66,6 +81,16 @@ impl Disk {
         let path = self.transcript(sid).ok_or_else(|| std::io::Error::other("invalid session id"))?;
         let mut file = create(&path, true)?;
         let mut bytes = Vec::new();
+        // A torn last line (no newline) would swallow the next operation.
+        if file.seek(SeekFrom::End(0))? > 0 {
+            let mut last = [0u8; 1];
+            let mut reader = File::open(&path)?;
+            reader.seek(SeekFrom::End(-1))?;
+            reader.read_exact(&mut last)?;
+            if last[0] != b'\n' {
+                bytes.push(b'\n');
+            }
+        }
         for op in ops {
             bytes.extend(serde_json::to_vec(op).map_err(std::io::Error::other)?);
             bytes.push(b'\n');
@@ -82,14 +107,18 @@ impl Disk {
 
     /// The file of `sid`, refusing anything that isn't a plain id (no path tricks).
     fn transcript(&self, sid: &str) -> Option<PathBuf> {
-        let plain = !sid.is_empty() && sid.len() <= 64 && sid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-        plain.then(|| self.dir.join(format!("{sid}.jsonl")))
+        valid_id(sid).then(|| self.dir.join(format!("{sid}.jsonl")))
     }
+}
+
+/// A session id the bridge accepts: `ses_` and up to 60 letters and digits.
+pub fn valid_id(sid: &str) -> bool {
+    sid.strip_prefix("ses_").is_some_and(|rest| !rest.is_empty() && rest.len() <= 60 && rest.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 fn create(path: &Path, append: bool) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
-    options.create(true).write(true);
+    options.create(true).write(true).read(true);
     if append {
         options.append(true);
     } else {
