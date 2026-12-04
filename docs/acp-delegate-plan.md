@@ -1,6 +1,6 @@
 # Plan: Delegasi ke agent ACP lewat MCP (orchestrator → Devin / omp / Pi)
 
-Status: **rev 3: menunggu persetujuan.** Belum ada kode. Branch: `feat/acp-delegate` (dari `feat/acp-terminal`). Rev 3 memasukkan review Mythos 5.2 High (§12); `B` = `crates/acp-bridge/src`.
+Status: **rev 3: disetujui 5 Des 2026 (semua usulan §9 dipakai), dieksekusi.** Branch: `feat/acp-delegate` (dari `feat/acp-terminal`). Rev 3 memasukkan review Mythos 5.2 High (§12); `B` = `crates/acp-bridge/src`.
 
 ## 1. Tujuan
 
@@ -157,7 +157,7 @@ Peran disetel sekali; orchestrator cukup menyebut perannya. File `~/.config/open
 - **App harus berjalan;** MCP dan app dari build berbeda tidak saling menemukan (pesan jelas).
 - **Pi satu-session:** ditolak saat sibuk kecuali `force`.
 
-## 9. Keputusan yang dibutuhkan
+## 9. Keputusan (disetujui 5 Des 2026: semua usulan di bawah dipakai)
 
 - **D1, orchestrator uji pertama:** setelah Fase 0. Usul: Claude Code (pasti mendukung MCP dan batas waktunya bisa diatur), plus Claude Agent kalau lolos.
 - **D2, mode bawaan per peran:** usul implementer **Accept edits** (aman, butuh persetujuanmu untuk shell), reviewer/explorer `plan`/`ask`. Alternatif implementer: Auto (Devin menyetujui yang ia nilai aman).
