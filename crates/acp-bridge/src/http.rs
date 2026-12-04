@@ -8,7 +8,8 @@
 //! requests here (`fetch` with `no-cors` and a valid `Host`), so nothing is buffered before the
 //! request is known to be authorized: the head is read within [`HEAD_LIMIT`] bytes and
 //! [`HEAD_DEADLINE`], `Host` and auth are checked from it, and only then is a body (at most
-//! [`BODY_LIMIT`]) read. Connections are capped at [`MAX_CONNECTIONS`], and writes time out.
+//! [`BODY_LIMIT`]) read. Connections are capped at [`MAX_CONNECTIONS`], and writes time out. The delegate
+//! token (`crate::endpoint`) passes the same checks but reaches only a short list of routes.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -21,6 +22,7 @@ use base64::Engine;
 use serde_json::{Value, json};
 
 use crate::bridge::Event;
+use crate::endpoint::Scope;
 
 /// Idle keep-alive: longer than the 5 s OpenCode's own server keeps (`keep-alive: timeout=5`).
 const IDLE: Duration = Duration::from_secs(30);
@@ -43,6 +45,8 @@ pub struct Request {
     /// Whether `X-OpenCode-Capabilities` was sent: an explicit open, not a prefetch
     /// (`crates/opencode-kit/src/client/http.rs:150-170`).
     pub capabilities: bool,
+    /// Which credential it carried ([`crate::endpoint::Scope`]).
+    pub scope: crate::endpoint::Scope,
 }
 
 impl Request {
@@ -79,6 +83,7 @@ impl Response {
         let tag = match status {
             400 => "BadRequest",
             401 => "Unauthorized",
+            403 => "Forbidden",
             404 => "NotFound",
             409 => "Conflict",
             413 => "PayloadTooLarge",
@@ -93,6 +98,8 @@ pub type Reply = Sender<Response>;
 
 pub struct Guard {
     pub password: String,
+    /// The delegate token (`crate::endpoint`): opens only the routes the scope lists.
+    pub delegate: String,
     pub port: u16,
     /// The bridge's home folder (`/api/fs/list` is served on the connection thread from it).
     pub home: String,
@@ -185,8 +192,13 @@ fn serve_connection(stream: TcpStream, guard: &Guard, tx: &Sender<Event>, count:
             return true;
         }
         // The body (if any) is never read for an unauthorized request: the connection closes.
-        if !authorized(parsed.header("authorization"), &guard.password) {
+        let Some(scope) = authorize(parsed.header("authorization"), guard) else {
             write(&mut out, Response::error(401, "Unauthorized"), true).ok();
+            return false;
+        };
+        // The delegate token's reach is checked here, before the files and terminal routes answer.
+        if scope == Scope::Delegate && !crate::endpoint::delegate_allows(&parsed.method, &parsed.segments) {
+            write(&mut out, Response::error(403, "Not within the delegation scope"), true).ok();
             return false;
         }
         let body = match read_body(&mut reader, &parsed) {
@@ -198,7 +210,7 @@ fn serve_connection(stream: TcpStream, guard: &Guard, tx: &Sender<Event>, count:
             Body::Failed => return false,
         };
         let close = parsed.close;
-        let request = Request { method: parsed.method, segments: parsed.segments, query: parsed.query, body, capabilities: parsed.capabilities };
+        let request = Request { method: parsed.method, segments: parsed.segments, query: parsed.query, body, capabilities: parsed.capabilities, scope };
         // Disk and git reads that touch no session state stay off the event loop (`files`).
         if let Some(response) = crate::files::serve(&guard.home, &request).or_else(|| guard.terms.serve(&guard.home, &request)) {
             if write(&mut out, response, close).is_err() || close {
@@ -378,18 +390,30 @@ fn host_allowed(host: Option<&str>, port: u16) -> bool {
     host.is_some_and(|h| h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}"))
 }
 
-/// Basic auth as user `opencode` (`crates/opencode-kit/src/client.rs:205-207`).
-fn authorized(header: Option<&str>, password: &str) -> bool {
-    let Some(encoded) = header.and_then(|h| h.strip_prefix("Basic ").or_else(|| h.strip_prefix("basic "))) else { return false };
-    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded.trim()) else { return false };
-    let Some((user, given)) = decoded.iter().position(|b| *b == b':').map(|i| (&decoded[..i], &decoded[i + 1..])) else { return false };
-    // Constant time over the longer length, so the comparison doesn't tell how much matched.
-    let want = password.as_bytes();
+/// Basic auth as user `opencode` (`crates/opencode-kit/src/client.rs:205-207`), with the password
+/// ([`Scope::Full`]) or the delegate token ([`Scope::Delegate`]). Both are compared, so the time
+/// taken doesn't say which one was near.
+fn authorize(header: Option<&str>, guard: &Guard) -> Option<Scope> {
+    let encoded = header.and_then(|h| h.strip_prefix("Basic ").or_else(|| h.strip_prefix("basic ")))?;
+    let decoded = base64::engine::general_purpose::STANDARD.decode(encoded.trim()).ok()?;
+    let i = decoded.iter().position(|b| *b == b':')?;
+    let (user, given) = (&decoded[..i], &decoded[i + 1..]);
+    // A bridge with no delegate token (the OS gave no random bytes) has no delegate scope at all.
+    let (full, delegate) = (same(given, guard.password.as_bytes()), !guard.delegate.is_empty() && same(given, guard.delegate.as_bytes()));
+    match (user == b"opencode", full, delegate) {
+        (true, true, _) => Some(Scope::Full),
+        (true, false, true) => Some(Scope::Delegate),
+        _ => None,
+    }
+}
+
+/// Constant time over the longer length, so the comparison doesn't tell how much matched.
+fn same(given: &[u8], want: &[u8]) -> bool {
     let mut diff = given.len() ^ want.len();
     for i in 0..given.len().max(want.len()) {
         diff |= usize::from(given.get(i).copied().unwrap_or(0) ^ want.get(i).copied().unwrap_or(0));
     }
-    diff == 0 && user == b"opencode"
+    diff == 0
 }
 
 fn reason(status: u16) -> &'static str {

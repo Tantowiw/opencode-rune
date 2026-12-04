@@ -242,7 +242,7 @@ impl Bridge {
         if let Some(s) = self.sessions.get_mut(&sid) {
             let m = &mut s.meta;
             if !title.is_empty() && (!s.transcript.owned() || m.title.is_empty() || updated > m.updated) {
-                m.title = title;
+                m.title = m.titled(&title);
             }
             m.updated = m.updated.max(updated);
             m.locked = locked;

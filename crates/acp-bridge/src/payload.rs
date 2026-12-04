@@ -20,7 +20,9 @@ impl Bridge {
             "paths": {},
             // Session terminals (`term`), as the official server says it has them.
             "capabilities": { "persistentPty": true },
-            "acp": { "agent": self.name, "bridge": env!("CARGO_PKG_VERSION") },
+            // `one_session`: opening a session here stops the other sessions' turns (`single`), which
+            // a delegation must know before it opens one.
+            "acp": { "agent": self.name, "bridge": env!("CARGO_PKG_VERSION"), "one_session": self.one_session, "delegate_api": crate::endpoint::DELEGATE_API },
         })
     }
 

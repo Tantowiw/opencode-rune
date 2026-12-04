@@ -24,6 +24,20 @@ pub struct Meta {
     pub archived: Option<i64>,
     /// Another agent process holds it (`_meta["cognition.ai/isLocked"]`): listed, not promptable.
     pub locked: bool,
+    /// The record of a delegation (`crate::delegate`) when an orchestrator started this session:
+    /// its title shows [`DELEGATED`] first, whatever the agent renames it to.
+    pub delegated: Option<Value>,
+}
+
+/// What a delegation's title starts with, so the session is told from the user's own in the app.
+pub const DELEGATED: &str = "⇢ ";
+
+impl Meta {
+    /// `title` as this session shows it: a delegation keeps its mark through the agent's renames
+    /// and a refreshed listing.
+    pub fn titled(&self, title: &str) -> String {
+        if self.delegated.is_some() && !title.starts_with(DELEGATED) { format!("{DELEGATED}{title}") } else { title.to_owned() }
+    }
 }
 
 /// Whose record a transcript in memory is.

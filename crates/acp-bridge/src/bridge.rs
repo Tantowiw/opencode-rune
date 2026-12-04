@@ -117,6 +117,8 @@ pub struct Bridge {
     pub catalog: crate::config::CatalogState,
     /// Session terminals (`term`): a deleted session's end with it, all end on the way out.
     pub terms: Arc<crate::term::Terminals>,
+    /// The delegation endpoint file, while it is published (`endpoint`).
+    pub published: Option<crate::endpoint::Published>,
 }
 
 pub fn run(config: crate::Config, disk: Disk, listener: TcpListener, port: u16) -> i32 {
@@ -125,11 +127,17 @@ pub fn run(config: crate::Config, disk: Disk, listener: TcpListener, port: u16) 
     // app happened to start in (`/` when macOS opens it from the Finder).
     let home = std::env::home_dir().or_else(|| std::env::current_dir().ok()).and_then(|p| p.to_str().map(str::to_owned)).unwrap_or_else(|| "/".into());
     let terms = Arc::new(crate::term::Terminals::default());
-    let guard = Arc::new(Guard { password: config.password.clone(), port, home: home.clone(), terms: terms.clone() });
+    let delegate = crate::endpoint::new_token();
+    let guard = Arc::new(Guard { password: config.password.clone(), delegate: delegate.clone().unwrap_or_default(), port, home: home.clone(), terms: terms.clone() });
     if let Err(error) = http::serve(listener, guard, tx.clone()) {
         eprintln!("acp-bridge: serve: {error}");
         return 1;
     }
+    // Published once the bridge serves, so a reader never finds an endpoint nobody answers on.
+    let published = delegate.as_deref().and_then(|token| {
+        let endpoint = crate::endpoint::Endpoint { port, token, name: &config.name, title: &config.title, one_session: config.one_session };
+        crate::endpoint::Published::write(&config.data_dir, &endpoint).map_err(|error| eprintln!("acp-bridge: writing {}: {error}", crate::endpoint::FILE)).ok()
+    });
     let ticker = tx.clone();
     std::thread::Builder::new()
         .name("acp-tick".into())
@@ -144,6 +152,7 @@ pub fn run(config: crate::Config, disk: Disk, listener: TcpListener, port: u16) 
     }
     crate::admin::watch_signals(tx.clone());
     let mut bridge = Bridge::new(config, disk, tx, home, terms);
+    bridge.published = published;
     bridge.start_agent();
     // The loop holds a sender itself: it ends when the bridge's life does (state machine 11).
     for event in rx {
@@ -186,6 +195,7 @@ impl Bridge {
             life: crate::admin::Life::Serving,
             deletes: HashMap::new(),
             catalog: crate::config::CatalogState::Unknown,
+            published: None,
         };
         bridge.restore_map();
         bridge
@@ -503,6 +513,7 @@ impl Bridge {
             meta.viewed = entry["viewed"].as_i64();
             meta.archived = entry["archived"].as_i64();
             meta.outcome = entry["outcome"].as_str().map(str::to_owned);
+            meta.delegated = entry["delegated"].as_object().map(|o| Value::Object(o.clone()));
             let transcript = if entry["owned"] == true { Transcript::Stored } else { Transcript::Absent };
             self.by_acp.insert(acp.to_owned(), id.to_owned());
             let mut session = Session::new(id.to_owned(), meta, Link::Unloaded { acp: acp.to_owned() }, transcript);
@@ -553,7 +564,7 @@ impl Bridge {
                 Some(json!({
                     "id": s.id, "acp": s.acp()?, "directory": m.directory, "title": m.title,
                     "created": m.created, "updated": m.updated, "busy": m.busy, "idle": m.idle,
-                    "viewed": m.viewed, "outcome": m.outcome, "archived": m.archived, "owned": s.transcript.owned(), "picks": s.config.current.to_json(),
+                    "viewed": m.viewed, "outcome": m.outcome, "archived": m.archived, "owned": s.transcript.owned(), "picks": s.config.current.to_json(), "delegated": m.delegated,
                 }))
             })
             .collect();

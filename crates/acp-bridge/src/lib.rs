@@ -17,6 +17,8 @@ mod admin;
 mod agent;
 mod bridge;
 mod config;
+mod delegate;
+mod endpoint;
 mod files;
 mod http;
 mod ids;

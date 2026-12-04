@@ -30,6 +30,10 @@ impl Bridge {
             reply.send(Response::error(503, &format!("The {} bridge is closing", self.title))).ok();
             return;
         }
+        if let Some(refusal) = self.delegate_refusal(&req, &segs) {
+            reply.send(refusal).ok();
+            return;
+        }
         let response = match (req.method.as_str(), segs.as_slice()) {
             ("GET", ["api", "info"]) => Response::ok(self.info()),
             ("GET", ["api", "event"]) => Response::Sse(self.hub.subscribe(Instant::now())),
@@ -54,6 +58,8 @@ impl Bridge {
             ("DELETE", ["api", "session", sid]) => return self.delete(sid, reply),
             ("GET", ["acp", "status"]) => Response::ok(self.acp_status()),
             ("POST", ["acp", "authenticate"]) => return self.authenticate(reply),
+            ("POST", ["acp", "delegate", "mark"]) => self.mark(&req.json()),
+            ("GET", ["acp", "delegate", sid]) => self.delegation(sid),
             ("GET", ["api", "session", sid, "message"]) => return self.messages(sid, &req, reply),
             ("GET", ["api", "session", sid, "message", mid]) => {
                 self.ensure_transcript(sid);

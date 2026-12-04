@@ -148,6 +148,10 @@ impl Bridge {
     /// (cancelled and finished, so their partial replies and idle notices are kept), live sessions
     /// close in the agent, the map is saved.
     pub fn quit(&mut self) {
+        // Nobody is sent to a bridge on its way out (the file's token says whose it was).
+        if let Some(published) = self.published.take() {
+            published.retract();
+        }
         let now = Instant::now();
         let live: Vec<String> =
             if self.agent.ready() { self.sessions.values().filter_map(|s| matches!(s.link, Link::Active { .. }).then(|| s.acp()).flatten()).collect() } else { Vec::new() };
