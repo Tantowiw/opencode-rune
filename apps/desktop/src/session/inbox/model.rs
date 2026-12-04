@@ -212,6 +212,11 @@ impl App {
         self.sidebar_inbox.archives.get(crate::servers::runtime::active(self)).map_or(&[], |a| a.list.as_slice())
     }
 
+    /// Whether the last archived page for the active server hit `ARCHIVED_LIMIT`.
+    pub(crate) fn inbox_archived_has_more(&self) -> bool {
+        self.sidebar_inbox.archives.get(crate::servers::runtime::active(self)).is_some_and(|a| a.has_more)
+    }
+
     /// The groups the sidebar shows (`SidebarInbox`'s `sections`).
     pub fn inbox_sections(&self) -> Sections<'_> {
         let ui = self.kernel.slots.get(&crate::restore::RESTORE).inbox;
@@ -301,93 +306,6 @@ impl App {
     pub fn on_inbox_row(&mut self, key: &str, f: impl FnOnce(&mut App, &str)) {
         let (server, id) = self.inbox_target(key);
         crate::servers::runtime::with_server(self, &server, |s| f(s, &id));
-    }
-
-    /// Archive (`inbox.archive`): beyond Desktop, which waits for the server, the session leaves
-    /// the list and its tabs at once; a refusal puts it back (`archive_moves`).
-    pub fn archive_session(&mut self, id: &str, tx: &mut Tx) {
-        let now = *self.now_ms;
-        let here = crate::servers::runtime::active(self).clone();
-        // Capture the pre-archive inbox row order before marking the session archived (`opencode#66558`).
-        self.record_inbox_shown();
-        let gone_key = crate::tabs::session_uid(&here, id);
-        let archive_current = self.nav_current().as_deref() == Some(gone_key.as_str());
-        let Some(info) = self.sessions.iter_mut().find(|s| s.id == id) else { return };
-        info.archived = Some(info.archived.unwrap_or(now));
-        let info = info.clone();
-        self.inbox_file(info);
-        let tab = self.tabs.iter().find(|t| t.is(&here, id) && !t.is_draft()).map(crate::tabs::Tab::uid);
-        let was = match &tab {
-            None => super::moves::TabWas::Absent,
-            Some(uid) if self.current_tab().as_deref() == Some(uid.as_str()) => super::moves::TabWas::Shown,
-            Some(_) => super::moves::TabWas::Behind,
-        };
-        let successor = archive_current
-            .then(|| self.pick_inbox_successor(&here, &[id.to_owned()]))
-            .flatten();
-        let has_successor = successor.is_some();
-        if let Some(next) = successor {
-            // Open the successor before closing the archived tab (`opencode#66558`).
-            self.open_inbox_session(&next, tx);
-        }
-        if let Some(uid) = &tab {
-            self.close_tab(uid, tx);
-        } else {
-            if archive_current && !has_successor {
-                self.go_home(tx);
-            }
-            let routed_family = matches!(&*self.route, Route::Session { id: rid, .. }
-                if rid == id
-                    || self.ancestors(rid).any(|a| a == id)
-                    || self.ancestors(id).any(|a| a == rid.as_str())
-            );
-            if !routed_family {
-                self.hibernate_browser_tabs_for_session(id);
-            }
-        }
-        let sent = crate::servers::runtime::with_server(self, &here, |s| {
-            let sent = s.write(opencode_kit::client::Write::Archive(id.to_owned()));
-            s.archive_move_sent(id, super::moves::Was::Listed { tab: was }, sent, tx);
-            sent
-        })
-        .unwrap_or(false);
-        if sent {
-            // Beyond Desktop: the toast offers it back, tab and all.
-            crate::undo::offer(self, opencode_i18n::t!("rune.undo.sessionArchived"), crate::undo::Undoable::Archived { server: here, session: id.to_owned() });
-        }
-    }
-
-    /// Moves an archived root session to the front of the archived list (`inbox-archive.ts`, `opencode#67546`).
-    pub(crate) fn inbox_file(&mut self, info: SessionInfo) {
-        if info.parent.is_some() { return; }
-        let here = crate::servers::runtime::active(self).clone();
-        self.hide_home_project_sessions(&here, std::slice::from_ref(&info.id));
-        let filed = &mut self.sidebar_inbox.archives.entry(here).or_default().list;
-        filed.retain(|a| a.id != info.id); filed.insert(0, info);
-    }
-
-    /// Unarchive (`inbox.unarchive`): beyond Desktop, which waits for the server, it comes back
-    /// to its group at once; a refusal files it again (`archive_moves`).
-    pub fn unarchive_session(&mut self, id: &str) {
-        let was = self.session(id).or_else(|| self.inbox_archived().iter().find(|a| a.id == id)).and_then(|i| i.archived);
-        self.unarchive_session_locally(id);
-        let sent = self.write(opencode_kit::client::Write::Unarchive(id.to_owned()));
-        if let Some(at) = was {
-            // Putting an archived session back opens no tab: nothing here acts on the window.
-            self.archive_move_sent(id, super::moves::Was::Archived(at), sent, &mut Tx::default());
-        }
-    }
-
-    /// Shows the session as restored: off the archived list, and among the sessions, not
-    /// archived (`inbox-model.ts` `move`).
-    pub(crate) fn unarchive_session_locally(&mut self, id: &str) {
-        let here = crate::servers::runtime::active(self).clone();
-        let filed = self.sidebar_inbox.archives.get_mut(&here).and_then(|a| a.list.iter().position(|a| a.id == id).map(|at| a.list.remove(at)));
-        match self.sessions.iter_mut().find(|s| s.id == id) {
-            Some(info) => info.archived = None,
-            None => if let Some(info) = filed { self.sessions.insert(0, SessionInfo { archived: None, ..info }); },
-        }
-        self.invalidate_home_project_sessions(&here);
     }
 }
 
@@ -482,10 +400,15 @@ struct Heard { sessions: bool, read: HashSet<String> }
 
 type ArchivedSlot = Arc<Mutex<Option<Result<Vec<SessionInfo>, ()>>>>;
 
+/// How many archived root sessions one server page fetches.
+pub(crate) const ARCHIVED_LIMIT: usize = 50;
+
 /// A server's archived root sessions as last read, and the read.
 #[derive(Default)]
 pub(crate) struct Archive {
     pub(crate) list: Vec<SessionInfo>,
+    /// True when the last server page hit `ARCHIVED_LIMIT`, so older archived sessions may exist.
+    pub(crate) has_more: bool,
     fetch: ArchivedFetch,
 }
 
@@ -674,6 +597,7 @@ fn load_archived(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         let archive = s.sidebar_inbox.archives.entry(here).or_default();
         return match archive.fetch.step(ArchivedEvent::Landed { result, now }) {
             Some(ArchivedEffect::Loaded { list, started_ms }) => {
+                archive.has_more = list.len() >= ARCHIVED_LIMIT;
                 // Keep sessions archived locally while the read ran ahead of the fresh server page.
                 let mut next: Vec<SessionInfo> = archive.list.drain(..).filter(|a| a.archived.is_some_and(|t| t >= started_ms) && !list.iter().any(|r| r.id == a.id)).collect();
                 next.extend(list);
@@ -685,13 +609,14 @@ fn load_archived(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         };
     }
     if resting { return false; }
-    let Source::Live { server, .. } = &*s.source else { return false };
+    let Source::Live { server, requests: Some(_), .. } = &*s.source else { return false };
     let (server, wake, now_ms) = (server.clone(), (*s.waker).clone(), *s.now_ms);
     let archive = s.sidebar_inbox.archives.entry(here).or_default();
     match archive.fetch.step(ArchivedEvent::Poll { now, now_ms }) {
         Some(ArchivedEffect::Spawn(slot)) => {
             if rune::task::spawn("inbox-archived", move || {
-                let result = server.get("/api/session?parentID=null&archived=true&order=desc&limit=50").map(|v| opencode_kit::model::parse_sessions(&v)).map_err(|_| ());
+                let path = format!("/api/session?parentID=null&archived=true&order=desc&limit={ARCHIVED_LIMIT}");
+                let result = server.get(&path).map(|v| opencode_kit::model::parse_sessions(&v)).map_err(|_| ());
                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
                 if let Some(w) = wake { w(); }
             }).is_err() { archive.fetch.step(ArchivedEvent::SpawnFailed); }
@@ -702,10 +627,35 @@ fn load_archived(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     false
 }
 
-fn needs_archived(s: &App) -> bool { s.tab_layout() == TabLayout::Inbox || (s.settings.new_navigation_enabled() && s.settings.new_navigation.archived) }
+fn needs_archived(s: &App) -> bool {
+    s.tab_layout() == TabLayout::Inbox
+        || (s.settings.new_navigation_enabled() && s.settings.new_navigation.archived)
+        || crate::shell::view::sidebar::archived::here(s)
+}
 pub(crate) fn reset_archived(s: &mut App) {
     let here = crate::servers::runtime::active(s).clone();
     if let Some(a) = s.sidebar_inbox.archives.get_mut(&here) { a.fetch.step(ArchivedEvent::Reset); }
+}
+
+/// Clears a permanently-failed archived fetch when the server stream opens (`Incoming::Opened`),
+/// so a slow sidecar boot doesn't leave archived sessions stuck empty.
+pub(crate) fn retry_failed_archived(s: &mut App) {
+    let here = crate::servers::runtime::active(s).clone();
+    if let Some(a) = s.sidebar_inbox.archives.get_mut(&here) && matches!(a.fetch, ArchivedFetch::Failed) {
+        a.fetch.step(ArchivedEvent::Reset);
+    }
+}
+
+/// Re-triggers `load_archived` when local unarchives drain a capped (`ARCHIVED_LIMIT`) page.
+pub(crate) fn refill_archived_if_drained(s: &mut App) {
+    let here = crate::servers::runtime::active(s).clone();
+    if let Some(a) = s.sidebar_inbox.archives.get_mut(&here)
+        && a.has_more
+        && a.list.iter().all(|x| crate::view::is_automation(&x.title))
+    {
+        a.has_more = false;
+        a.fetch.step(ArchivedEvent::Reset);
+    }
 }
 /// Snapshots this server's Inbox rows before leaving checkout, for multi-server Inbox rendering.
 pub fn snap(s: &mut App) {
