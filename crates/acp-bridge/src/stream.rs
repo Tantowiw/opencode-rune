@@ -11,10 +11,10 @@ use crate::tools::{self, Tool, ToolEffect, ToolState};
 use crate::turn::{self, Kind, TurnEffect, TurnEvent};
 
 impl Bridge {
-    /// A `session/update` from the agent for `sid` (agent session `acp`).
-    pub fn on_update(&mut self, sid: &str, acp: &str, update: &Value) {
-        if matches!(self.sessions.get(sid).map(|s| &s.link), Some(Link::Loading(Loading::Requested { .. }))) {
-            self.replay_update(sid, acp, update);
+    /// A `session/update` from the agent for `sid`.
+    pub fn on_update(&mut self, sid: &str, update: &Value) {
+        if matches!(self.sessions.get(sid).map(|s| &s.link), Some(Link::Loading { phase: Loading::Requested { .. }, .. })) {
+            self.replay_update(sid, update);
             return;
         }
         match update["sessionUpdate"].as_str() {
@@ -237,7 +237,7 @@ impl Bridge {
                     self.emit(&ty, sid, true, json!({ "sessionID": sid, "assistantMessageID": assistant, "ordinal": ordinal, "text": full }));
                 }
                 TurnEffect::SendCancel => {
-                    if let Some(acp) = self.sessions.get(sid).and_then(|s| s.acp.clone()) {
+                    if let Some(acp) = self.sessions.get(sid).and_then(crate::session::Session::acp) {
                         self.send_line(&crate::rpc::notification("session/cancel", json!({ "sessionId": acp })));
                     }
                     // Waiting permission requests don't wait for the agent's answer to the cancel.

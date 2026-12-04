@@ -11,6 +11,7 @@
 //! The agent's own history (`session/load`) loses diffs and tool inputs on replay
 //! (`docs/acp-contract.md` K14), so for sessions the bridge ran these files are the record.
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -58,22 +59,39 @@ impl Disk {
     /// bridge has no file for it (then the transcript is unknown, never empty).
     pub fn load_transcript(&self, sid: &str) -> Option<Vec<Value>> {
         let file = File::open(self.transcript(sid)?).ok()?;
-        let mut messages: Vec<Value> = Vec::new();
-        for line in BufReader::new(file).lines() {
-            let Ok(line) = line else { break };
-            // A torn line (a crash mid-write) is skipped; `append` starts the next write on a
-            // line of its own.
-            let Ok(op) = serde_json::from_str::<Value>(&line) else { continue };
+        let mut reader = BufReader::new(file);
+        // Messages in first-write order, the last write of each id winning (`None`: dropped).
+        let mut messages: Vec<Option<Value>> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) => break,
+                Ok(_) => {}
+                // An unreadable stretch ends the file as far as it can be read.
+                Err(_) => break,
+            }
+            // A torn or damaged line (a crash mid-write) is skipped, and reading goes on.
+            let Ok(op) = serde_json::from_slice::<Value>(&line) else { continue };
             if let Some(msg) = op.get("msg").filter(|m| m["id"].is_string()) {
-                match messages.iter_mut().find(|m| m["id"] == msg["id"]) {
-                    Some(slot) => *slot = msg.clone(),
-                    None => messages.push(msg.clone()),
+                let id = msg["id"].as_str().unwrap_or("").to_owned();
+                match index.get(&id) {
+                    Some(&i) => messages[i] = Some(msg.clone()),
+                    None => {
+                        index.insert(id, messages.len());
+                        messages.push(Some(msg.clone()));
+                    }
                 }
             } else if let Some(ids) = op["drop"].as_array() {
-                messages.retain(|m| !ids.contains(&m["id"]));
+                for id in ids.iter().filter_map(Value::as_str) {
+                    if let Some(i) = index.remove(id) {
+                        messages[i] = None;
+                    }
+                }
             }
         }
-        Some(messages)
+        Some(messages.into_iter().flatten().collect())
     }
 
     /// Appends operations to `sid`'s transcript.

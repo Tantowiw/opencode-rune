@@ -140,7 +140,7 @@ impl Bridge {
         let mut meta = self.meta(&directory);
         (meta.created, meta.updated) = (now, now);
         let transcript = Transcript::Held { messages: Vec::new(), record: Record::Bridge };
-        self.sessions.insert(sid.clone(), Session::new(sid.clone(), None, meta, Link::Creating(Creating::AwaitingAgent), transcript));
+        self.sessions.insert(sid.clone(), Session::new(sid.clone(), meta, Link::Creating(Creating::AwaitingAgent), transcript));
         if self.add_project(&directory) {
             self.save_map();
         }
@@ -191,10 +191,10 @@ impl Bridge {
     /// in the agent; the agent's own history stays until R9 (`session/delete`, Fase 3).
     fn delete(&mut self, sid: &str) -> Response {
         let Some(s) = self.sessions.remove(sid) else { return Response::error(404, "Session not found") };
-        if let Some(acp) = &s.acp {
-            self.by_acp.remove(acp);
+        if let Some(acp) = s.acp() {
+            self.by_acp.remove(&acp);
             self.deleted.insert(acp.clone());
-            if matches!(s.link, Link::Active) {
+            if matches!(s.link, Link::Active { .. }) {
                 self.request("session/close", json!({ "sessionId": acp }), Purpose::Close, Some(Duration::from_secs(10)));
             }
         }

@@ -13,7 +13,7 @@ use crate::http::Response;
 use crate::ids;
 use crate::link::Link;
 use crate::rpc::{Outcome, Purpose};
-use crate::session::{self, GateEvent, TranscriptEvent};
+use crate::session::{self, GateEvent, Session, TranscriptEvent};
 use crate::turn::{Finish, Live, TurnEvent};
 
 /// How long a cancelled turn may take to answer `stopReason: cancelled` before it is ended.
@@ -73,15 +73,15 @@ impl Bridge {
         }
         let reachable = self.agent.ready() || self.agent.pending();
         match &s.link {
-            Link::Creating(_) | Link::Loading(_) => {}
-            Link::Unloaded if reachable => self.request_load(sid),
-            Link::Active if self.agent.ready() => self.deliver(sid, true),
-            Link::Active if reachable => {}
-            Link::Failed { message } => {
+            Link::Creating(_) | Link::Loading { .. } => {}
+            Link::Unloaded { .. } if reachable => self.request_load(sid),
+            Link::Active { .. } if self.agent.ready() => self.deliver(sid, true),
+            Link::Active { .. } if reachable => {}
+            Link::Failed { message, .. } => {
                 let message = message.clone();
                 self.fail_inbox(sid, &message);
             }
-            Link::Unloaded | Link::Active => {
+            Link::Unloaded { .. } | Link::Active { .. } => {
                 let why = self.agent.why(&self.title);
                 self.fail_inbox(sid, &why);
             }
@@ -137,7 +137,7 @@ impl Bridge {
     /// Sends the next prompt to the agent.
     fn deliver(&mut self, sid: &str, new_run: bool) {
         let Some((rpc, prompt)) = self.begin(sid, new_run, true) else { return };
-        let acp = self.sessions.get(sid).and_then(|s| s.acp.clone()).unwrap_or_default();
+        let acp = self.sessions.get(sid).and_then(Session::acp).unwrap_or_default();
         self.request_as(rpc, "session/prompt", json!({ "sessionId": acp, "prompt": prompt }), Purpose::Prompt { sid: sid.to_owned() }, None);
     }
 
@@ -230,7 +230,7 @@ impl Bridge {
                 Finish::Interrupted => {}
             }
         }
-        let more = self.sessions.get(sid).is_some_and(|s| s.next_item().is_some() && matches!(s.link, Link::Active));
+        let more = self.sessions.get(sid).is_some_and(|s| s.next_item().is_some() && matches!(s.link, Link::Active { .. }));
         if finish == Finish::Succeeded && more && self.agent.ready() {
             self.deliver(sid, false);
             return;
@@ -272,7 +272,7 @@ impl Bridge {
             self.turn_event(sid, TurnEvent::Cancel { deadline: Instant::now() + CANCEL_DEADLINE });
             return Response::ok(json!({ "interrupted": true }));
         }
-        if s.turn.idle() && matches!(s.link, Link::Creating(_) | Link::Loading(_)) {
+        if s.turn.idle() && matches!(s.link, Link::Creating(_) | Link::Loading { .. }) {
             let withdrawn: Vec<String> = s.inbox.iter().filter(|i| i["delivery"] != "queue").filter_map(|i| i["id"].as_str().map(str::to_owned)).collect();
             s.inbox.retain(|i| i["delivery"] == "queue");
             session::step_gate(&mut s.gate, GateEvent::Stopped { resume });

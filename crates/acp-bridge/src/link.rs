@@ -1,8 +1,9 @@
-//! A session's link to the agent (state machine 9, B1 of the Fase 0 review).
+//! A session's link to the agent (state machine 9, B1 of the Fase 0 review). Every state but
+//! `Creating` carries the agent's session id: it exists exactly when the agent has made the session.
 //!
 //! ```text
 //! Creating(AwaitingAgent) --Send--> Creating(Requested) --ok--> Active
-//!                                                       --err/agent lost--> Failed (the bridge drops the session)
+//!                                                       --err/agent lost--> (the bridge drops the session)
 //! Unloaded | Failed --Want--> Loading(Queued) --Send--> Loading(Requested{replay}) --ok--> Active
 //!                                                                                --err/agent lost--> Failed
 //! Active --agent lost--> Unloaded
@@ -36,12 +37,12 @@ pub enum Link {
     /// Made by the app (`POST /api/session`), not yet by the agent.
     Creating(Creating),
     /// Known (from the map or `session/list`) but not loaded into this agent process.
-    Unloaded,
-    Loading(Loading),
+    Unloaded { acp: String },
+    Loading { acp: String, phase: Loading },
     /// Live in the agent: prompts go straight to it.
-    Active,
+    Active { acp: String },
     /// The last load failed (a new `Want` tries again).
-    Failed { message: String },
+    Failed { acp: String, message: String },
 }
 
 pub enum LinkEvent<'a> {
@@ -51,7 +52,7 @@ pub enum LinkEvent<'a> {
     /// A prompt or an explicit open needs the session loaded.
     Want,
     /// A replayed update of the load in flight.
-    Replayed { update: &'a Value, agent: &'a str, acp: &'a str },
+    Replayed { update: &'a Value, agent: &'a str },
     /// `session/new` answered: the agent's session id, or why not.
     Created { rpc: u64, result: Result<String, String> },
     /// `session/load` answered.
@@ -63,7 +64,7 @@ pub enum LinkEvent<'a> {
 pub enum LinkEffect {
     None,
     SendNew { rpc: u64 },
-    SendLoad { rpc: u64 },
+    SendLoad { rpc: u64, acp: String },
     /// Put the session in the load queue.
     Enqueue,
     Created { acp: String },
@@ -75,28 +76,41 @@ pub enum LinkEffect {
 }
 
 pub fn step(link: &mut Link, event: LinkEvent) -> LinkEffect {
-    let state = std::mem::replace(link, Link::Unloaded);
+    let state = std::mem::replace(link, Link::Creating(Creating::AwaitingAgent));
     let (next, effect) = match (state, event) {
         (Link::Creating(Creating::AwaitingAgent), LinkEvent::Send { rpc }) => (Link::Creating(Creating::Requested { rpc }), LinkEffect::SendNew { rpc }),
         (Link::Creating(Creating::Requested { rpc: sent }), LinkEvent::Created { rpc, result }) if sent == rpc => match result {
-            Ok(acp) => (Link::Active, LinkEffect::Created { acp }),
-            Err(message) => (Link::Failed { message: message.clone() }, LinkEffect::CreateFailed { message }),
+            Ok(acp) => (Link::Active { acp: acp.clone() }, LinkEffect::Created { acp }),
+            Err(message) => (Link::Creating(Creating::AwaitingAgent), LinkEffect::CreateFailed { message }),
         },
-        (Link::Creating(_), LinkEvent::AgentLost { why }) => (Link::Failed { message: why.clone() }, LinkEffect::CreateFailed { message: why }),
-        (Link::Unloaded | Link::Failed { .. }, LinkEvent::Want) => (Link::Loading(Loading::Queued), LinkEffect::Enqueue),
-        (Link::Loading(Loading::Queued), LinkEvent::Send { rpc }) => (Link::Loading(Loading::Requested { rpc, replay: Replay::default() }), LinkEffect::SendLoad { rpc }),
-        (Link::Loading(Loading::Requested { rpc, mut replay }), LinkEvent::Replayed { update, agent, acp }) => {
-            replay.push(update, agent, acp);
-            (Link::Loading(Loading::Requested { rpc, replay }), LinkEffect::None)
+        (Link::Creating(_), LinkEvent::AgentLost { why }) => (Link::Creating(Creating::AwaitingAgent), LinkEffect::CreateFailed { message: why }),
+        (Link::Unloaded { acp } | Link::Failed { acp, .. }, LinkEvent::Want) => (Link::Loading { acp, phase: Loading::Queued }, LinkEffect::Enqueue),
+        (Link::Loading { acp, phase: Loading::Queued }, LinkEvent::Send { rpc }) => {
+            let effect = LinkEffect::SendLoad { rpc, acp: acp.clone() };
+            (Link::Loading { acp, phase: Loading::Requested { rpc, replay: Replay::default() } }, effect)
         }
-        (Link::Loading(Loading::Requested { rpc: sent, replay }), LinkEvent::Loaded { rpc, result }) if sent == rpc => match result {
-            Ok(()) => (Link::Active, LinkEffect::Ready { replay: replay.finish() }),
-            Err(message) => (Link::Failed { message: message.clone() }, LinkEffect::LoadFailed { message }),
+        (Link::Loading { acp, phase: Loading::Requested { rpc, mut replay } }, LinkEvent::Replayed { update, agent }) => {
+            replay.push(update, agent, &acp);
+            (Link::Loading { acp, phase: Loading::Requested { rpc, replay } }, LinkEffect::None)
+        }
+        (Link::Loading { acp, phase: Loading::Requested { rpc: sent, replay } }, LinkEvent::Loaded { rpc, result }) if sent == rpc => match result {
+            Ok(()) => (Link::Active { acp }, LinkEffect::Ready { replay: replay.finish() }),
+            Err(message) => (Link::Failed { acp, message: message.clone() }, LinkEffect::LoadFailed { message }),
         },
-        (Link::Loading(_), LinkEvent::AgentLost { why }) => (Link::Failed { message: why.clone() }, LinkEffect::LoadFailed { message: why }),
-        (Link::Active, LinkEvent::AgentLost { .. }) => (Link::Unloaded, LinkEffect::None),
+        (Link::Loading { acp, .. }, LinkEvent::AgentLost { why }) => (Link::Failed { acp, message: why.clone() }, LinkEffect::LoadFailed { message: why }),
+        (Link::Active { acp }, LinkEvent::AgentLost { .. }) => (Link::Unloaded { acp }, LinkEffect::None),
         (state, _) => (state, LinkEffect::None),
     };
     *link = next;
     effect
+}
+
+impl Link {
+    /// The agent's session id, once the agent has made the session.
+    pub fn acp(&self) -> Option<&str> {
+        match self {
+            Link::Creating(_) => None,
+            Link::Unloaded { acp } | Link::Loading { acp, .. } | Link::Active { acp } | Link::Failed { acp, .. } => Some(acp),
+        }
+    }
 }

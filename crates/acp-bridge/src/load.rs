@@ -24,9 +24,9 @@ impl Bridge {
                 let params = json!({ "cwd": s.meta.directory, "mcpServers": [] });
                 self.request_as(rpc, "session/new", params, Purpose::NewSession { sid: sid.to_owned() }, Some(Duration::from_secs(60)));
             }
-            LinkEffect::SendLoad { rpc } => {
+            LinkEffect::SendLoad { rpc, acp } => {
                 let Some(s) = self.sessions.get(sid) else { return };
-                let params = json!({ "sessionId": s.acp.clone().unwrap_or_default(), "cwd": s.meta.directory, "mcpServers": [] });
+                let params = json!({ "sessionId": acp, "cwd": s.meta.directory, "mcpServers": [] });
                 self.request_as(rpc, "session/load", params, Purpose::Load { sid: sid.to_owned() }, Some(Duration::from_secs(120)));
             }
             LinkEffect::Enqueue => {
@@ -77,8 +77,6 @@ impl Bridge {
 
     /// The agent made the session: only now is it announced (`session.created`).
     fn created(&mut self, sid: &str, acp: String) {
-        let Some(s) = self.sessions.get_mut(sid) else { return };
-        s.acp = Some(acp.clone());
         self.by_acp.insert(acp, sid.to_owned());
         self.save_map();
         let Some(s) = self.sessions.get(sid) else { return };
@@ -102,19 +100,17 @@ impl Bridge {
 
     /// Queues `sid` to load; a no-op unless it is `Unloaded` or `Failed`.
     pub fn request_load(&mut self, sid: &str) {
-        if self.sessions.get(sid).is_some_and(|s| s.acp.is_some()) {
-            self.link_event(sid, LinkEvent::Want);
-        }
+        self.link_event(sid, LinkEvent::Want);
     }
 
     /// Starts the next queued load when the agent is Ready and no load is in flight.
     pub fn pump_loads(&mut self) {
-        let in_flight = self.sessions.values().any(|s| matches!(s.link, Link::Loading(Loading::Requested { .. })));
+        let in_flight = self.sessions.values().any(|s| matches!(s.link, Link::Loading { phase: Loading::Requested { .. }, .. }));
         if !self.agent.ready() || in_flight {
             return;
         }
         while let Some(sid) = self.loads.pop_front() {
-            if self.sessions.get(&sid).is_some_and(|s| matches!(s.link, Link::Loading(Loading::Queued))) {
+            if self.sessions.get(&sid).is_some_and(|s| matches!(s.link, Link::Loading { phase: Loading::Queued, .. })) {
                 let rpc = self.rpc.reserve();
                 self.link_event(&sid, LinkEvent::Send { rpc });
                 return;
@@ -123,9 +119,9 @@ impl Bridge {
     }
 
     /// A replayed update of a loading session: into its replay, never broadcast.
-    pub fn replay_update(&mut self, sid: &str, acp: &str, update: &Value) {
+    pub fn replay_update(&mut self, sid: &str, update: &Value) {
         let agent = self.name.clone();
-        self.link_event(sid, LinkEvent::Replayed { update, agent: &agent, acp });
+        self.link_event(sid, LinkEvent::Replayed { update, agent: &agent });
     }
 
     pub fn on_loaded(&mut self, sid: &str, rpc: u64, outcome: Outcome) {

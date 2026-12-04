@@ -67,11 +67,11 @@ impl Bridge {
         let list: Vec<Value> = self
             .projects
             .iter()
-            .map(|(dir, added)| {
+            .map(|(dir, project)| {
                 let id = ids::project_id(dir);
-                let last = active.get(id.as_str()).copied().unwrap_or(*added).max(*added);
-                let mut p = json!({ "id": id, "canonical": dir, "time": { "created": added, "updated": last, "active": last }, "sandboxes": [] });
-                if std::path::Path::new(dir).join(".git").exists() {
+                let last = active.get(id.as_str()).copied().unwrap_or(project.added).max(project.added);
+                let mut p = json!({ "id": id, "canonical": dir, "time": { "created": project.added, "updated": last, "active": last }, "sandboxes": [] });
+                if project.git {
                     p["vcs"] = "git".into();
                 }
                 p

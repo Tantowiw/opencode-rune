@@ -133,8 +133,6 @@ pub fn step_gate(gate: &mut Gate, event: GateEvent) {
 
 pub struct Session {
     pub id: String,
-    /// The agent's session id, once known.
-    pub acp: Option<String>,
     pub meta: Meta,
     pub link: Link,
     pub turn: Turn,
@@ -146,8 +144,13 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn new(id: String, acp: Option<String>, meta: Meta, link: Link, transcript: Transcript) -> Session {
-        Session { id, acp, meta, link, turn: Turn::Idle, transcript, inbox: Vec::new(), gate: Gate::Open, revert: Revert::None }
+    pub fn new(id: String, meta: Meta, link: Link, transcript: Transcript) -> Session {
+        Session { id, meta, link, turn: Turn::Idle, transcript, inbox: Vec::new(), gate: Gate::Open, revert: Revert::None }
+    }
+
+    /// The agent's session id (from the link), once the agent has made the session.
+    pub fn acp(&self) -> Option<String> {
+        self.link.acp().map(str::to_owned)
     }
 
     pub fn messages(&self) -> Option<&Vec<Value>> {
@@ -181,7 +184,7 @@ impl Session {
 
     /// Whether a run is going: a turn, or prompts waiting on a create or load to send them.
     pub fn running(&self) -> bool {
-        !self.turn.idle() || (self.next_item().is_some() && matches!(self.link, Link::Loading(_) | Link::Creating(_)))
+        !self.turn.idle() || (self.next_item().is_some() && matches!(self.link, Link::Loading { .. } | Link::Creating(_)))
     }
 
     /// `SessionInfo` (`crates/opencode-kit/src/model/parse.rs:17-38`).

@@ -21,6 +21,19 @@ use crate::sse::Hub;
 use crate::store::Disk;
 use crate::turn::TurnEvent;
 
+pub struct Project {
+    pub added: i64,
+    pub git: bool,
+}
+
+/// Whether the map on disk is behind memory. Changes (a view, a rename, a new session) mark it
+/// due; the next tick writes it once, so a burst of changes is one write.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MapSave {
+    Saved,
+    Due,
+}
+
 pub enum Event {
     Http(Request, Reply),
     Agent(Incoming),
@@ -51,20 +64,21 @@ pub struct Bridge {
     pub title: String,
     command: Vec<String>,
     pub disk: Disk,
-    process: Option<Process>,
     pub agent: AgentState,
     pub rpc: Rpc,
     pub hub: Hub,
     pub sessions: BTreeMap<String, Session>,
     pub by_acp: HashMap<String, String>,
-    /// Canonical project directories and when each was first seen.
-    pub projects: BTreeMap<String, i64>,
+    /// Canonical project directories: when each was first seen, and whether it is a git
+    /// checkout (looked at once, not per request).
+    pub projects: BTreeMap<String, Project>,
     /// Agent sessions deleted from the app: not listed again.
     pub deleted: BTreeSet<String>,
     pub list: ListState,
     /// Sessions waiting their turn to load (loads run one at a time).
     pub loads: VecDeque<String>,
     waiting: Vec<Waiting>,
+    map: MapSave,
     /// `fs::canonicalize` per directory, worked out once (it touches the disk).
     canon: HashMap<String, String>,
     /// The bridge's own folder: the answer to `/api/location` without a location.
@@ -106,7 +120,6 @@ impl Bridge {
             title: config.title,
             command: config.agent,
             disk,
-            process: None,
             agent: AgentState::Spawning,
             rpc: Rpc::default(),
             hub: Hub::default(),
@@ -117,6 +130,7 @@ impl Bridge {
             list: ListState::NotFetched,
             loads: VecDeque::new(),
             waiting: Vec::new(),
+            map: MapSave::Saved,
             canon: HashMap::new(),
             cwd,
         };
@@ -127,7 +141,7 @@ impl Bridge {
     fn start_agent(&mut self) {
         match Process::spawn(&self.command, self.tx.clone()) {
             Ok(process) => {
-                self.process = Some(process);
+                agent::step(&mut self.agent, AgentEvent::Spawned { process });
                 let params = json!({
                     "protocolVersion": 1,
                     // The bridge serves no files or terminals to the agent (`docs/acp-plan.md` §9).
@@ -135,15 +149,13 @@ impl Bridge {
                     "clientInfo": { "name": "opencode-rune-acp-bridge", "version": env!("CARGO_PKG_VERSION") },
                 });
                 self.request("initialize", params, Purpose::Initialize, Some(Duration::from_secs(60)));
-                agent::step(&mut self.agent, AgentEvent::InitializeSent);
             }
             Err(error) => self.agent_gone(format!("could not start {}: {error}", self.command.join(" "))),
         }
     }
 
     fn agent_gone(&mut self, reason: String) {
-        let ended = self.process.as_mut().map(Process::stop);
-        eprintln!("acp-bridge: agent gone: {reason}{}", ended.map(|e| format!(" [{e}]")).unwrap_or_default());
+        eprintln!("acp-bridge: agent gone: {reason}");
         let effect = agent::step(&mut self.agent, AgentEvent::Gone { reason });
         self.agent_effect(effect);
     }
@@ -164,6 +176,9 @@ impl Bridge {
                     self.turn_event(&sid, TurnEvent::Tick(now));
                 }
                 self.hub.tick(now);
+                if self.map == MapSave::Due {
+                    self.write_map();
+                }
             }
         }
         self.resolve_waits();
@@ -180,7 +195,7 @@ impl Bridge {
     /// the call at once, as if the agent had gone.
     pub fn request_as(&mut self, id: u64, method: &str, params: Value, purpose: Purpose, timeout: Option<Duration>) {
         let line = self.rpc.start(id, method, params, purpose, timeout);
-        if !self.process.as_ref().is_some_and(|p| p.send(&line))
+        if !self.agent.process().is_some_and(|p| p.send(&line))
             && let Some((id, purpose, _)) = self.rpc.answer(&json!({ "id": id, "result": null }))
         {
             self.on_outcome(id, purpose, Outcome::AgentGone);
@@ -188,7 +203,7 @@ impl Bridge {
     }
 
     pub fn send_line(&mut self, line: &Value) {
-        if let Some(p) = self.process.as_ref() {
+        if let Some(p) = self.agent.process() {
             p.send(line);
         }
     }
@@ -202,9 +217,9 @@ impl Bridge {
                 }
             }
             (Some("session/update"), None) => {
-                let acp = msg["params"]["sessionId"].as_str().unwrap_or("").to_owned();
-                if let Some(sid) = self.by_acp.get(&acp).cloned() {
-                    self.on_update(&sid, &acp, &msg["params"]["update"]);
+                let acp = msg["params"]["sessionId"].as_str().unwrap_or("");
+                if let Some(sid) = self.by_acp.get(acp).cloned() {
+                    self.on_update(&sid, &msg["params"]["update"]);
                 }
             }
             // Other notifications (`_cognition.ai/*` and the like) carry nothing the app shows.
@@ -260,7 +275,10 @@ impl Bridge {
                     self.pump(&sid);
                 }
             }
-            AgentEffect::Unusable => {
+            AgentEffect::Unusable { stop } => {
+                if let Some(mut process) = stop {
+                    eprintln!("acp-bridge: agent process ended: {}", process.stop());
+                }
                 let why = self.agent.why(&self.title);
                 for (id, purpose, outcome) in self.rpc.gone() {
                     self.on_outcome(id, purpose, outcome);
@@ -298,7 +316,7 @@ impl Bridge {
     fn answer_wait(&mut self, wait: &Wait, late: bool) -> Option<Response> {
         match wait {
             Wait::Create { sid } => match self.sessions.get(sid) {
-                Some(s) if matches!(s.link, Link::Active) => Some(Response::ok(json!({ "data": s.info(&self.name) }))),
+                Some(s) if matches!(s.link, Link::Active { .. }) => Some(Response::ok(json!({ "data": s.info(&self.name) }))),
                 Some(_) if late => Some(Response::error(503, &format!("{} did not create the session in time", self.title))),
                 Some(_) => None,
                 // Dropped because `session/new` failed (`create_failed`).
@@ -308,7 +326,7 @@ impl Bridge {
                 let Some(s) = self.sessions.get(sid) else { return Some(Response::error(404, "Session not found")) };
                 match (s.messages(), &s.link) {
                     (Some(messages), _) => Some(Response::ok(crate::session::page(messages, *limit, cursor.as_deref()))),
-                    (None, Link::Failed { message }) => Some(Response::error(503, message)),
+                    (None, Link::Failed { message, .. }) => Some(Response::error(503, message)),
                     _ if late => Some(Response::error(503, "The session is still loading")),
                     _ => None,
                 }
@@ -364,7 +382,8 @@ impl Bridge {
         if self.projects.contains_key(&canonical) {
             return false;
         }
-        self.projects.insert(canonical, ids::now_ms());
+        let git = std::path::Path::new(&canonical).join(".git").exists();
+        self.projects.insert(canonical, Project { added: ids::now_ms(), git });
         true
     }
 
@@ -387,30 +406,37 @@ impl Bridge {
             meta.outcome = entry["outcome"].as_str().map(str::to_owned);
             let transcript = if entry["owned"] == true { Transcript::Stored } else { Transcript::Absent };
             self.by_acp.insert(acp.to_owned(), id.to_owned());
-            self.sessions.insert(id.to_owned(), Session::new(id.to_owned(), Some(acp.to_owned()), meta, Link::Unloaded, transcript));
+            self.sessions.insert(id.to_owned(), Session::new(id.to_owned(), meta, Link::Unloaded { acp: acp.to_owned() }, transcript));
         }
         for p in map["projects"].as_array().into_iter().flatten() {
             if let Some(dir) = p["canonical"].as_str() {
-                self.projects.insert(dir.to_owned(), p["added"].as_i64().unwrap_or(0));
+                let git = std::path::Path::new(dir).join(".git").exists();
+                self.projects.insert(dir.to_owned(), Project { added: p["added"].as_i64().unwrap_or(0), git });
             }
         }
         self.deleted = map["deleted"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
     }
 
-    pub fn save_map(&self) {
+    /// Marks the map due for the next tick's write.
+    pub fn save_map(&mut self) {
+        self.map = MapSave::Due;
+    }
+
+    fn write_map(&mut self) {
+        self.map = MapSave::Saved;
         let sessions: Vec<Value> = self
             .sessions
             .values()
             .filter_map(|s| {
                 let m = &s.meta;
                 Some(json!({
-                    "id": s.id, "acp": s.acp.as_ref()?, "directory": m.directory, "title": m.title,
+                    "id": s.id, "acp": s.acp()?, "directory": m.directory, "title": m.title,
                     "created": m.created, "updated": m.updated, "busy": m.busy, "idle": m.idle,
                     "viewed": m.viewed, "outcome": m.outcome, "owned": s.transcript.owned(),
                 }))
             })
             .collect();
-        let projects: Vec<Value> = self.projects.iter().map(|(dir, added)| json!({ "canonical": dir, "added": added })).collect();
+        let projects: Vec<Value> = self.projects.iter().map(|(dir, p)| json!({ "canonical": dir, "added": p.added })).collect();
         let map = json!({ "version": 1, "sessions": sessions, "projects": projects, "deleted": self.deleted });
         if let Err(error) = self.disk.save_map(&map) {
             eprintln!("acp-bridge: saving the session map: {error}");

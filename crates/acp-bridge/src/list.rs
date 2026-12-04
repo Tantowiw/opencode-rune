@@ -183,7 +183,7 @@ impl Bridge {
             let mut meta = self.meta(&directory);
             (meta.title, meta.created, meta.updated, meta.locked) = (title, created, updated, locked);
             self.by_acp.insert(acp.to_owned(), sid.clone());
-            self.sessions.insert(sid.clone(), Session::new(sid.clone(), Some(acp.to_owned()), meta, Link::Unloaded, Transcript::Absent));
+            self.sessions.insert(sid.clone(), Session::new(sid.clone(), meta, Link::Unloaded { acp: acp.to_owned() }, Transcript::Absent));
         }
         self.add_project(&directory);
         true
@@ -199,7 +199,7 @@ impl Bridge {
         let mut list: Vec<&Session> = self
             .sessions
             .values()
-            .filter(|s| s.acp.is_some())
+            .filter(|s| s.link.acp().is_some())
             .filter(|s| project.as_ref().is_none_or(|p| s.meta.project == *p))
             .filter(|s| query.search.as_ref().is_none_or(|q| s.meta.title.to_lowercase().contains(q.as_str())))
             .collect();

@@ -32,81 +32,82 @@ pub enum Incoming {
     WriteFailed(String),
 }
 
-/// Where the agent is in its life.
+/// Where the agent is in its life. The running process lives in the states that have one.
 #[derive(Debug)]
 pub enum AgentState {
-    /// Started, `initialize` not sent yet.
+    /// Not started yet.
     Spawning,
-    /// `initialize` sent.
-    Initializing,
+    /// Started; `initialize` sent.
+    Initializing { process: Process },
     /// Initialized: sessions can be made, loaded and prompted.
-    Ready,
+    Ready { process: Process },
     /// The agent says it needs a sign-in before it makes sessions (handled in Fase 3).
-    AuthRequired,
+    AuthRequired { process: Process },
     /// Gone (or never started), with why.
     Exited { reason: String },
 }
 
 pub enum AgentEvent {
-    InitializeSent,
+    Spawned { process: Process },
     Initialized(Result<Value, RpcError>),
     AuthNeeded,
     Gone { reason: String },
 }
 
 /// What a transition asks the loop to do.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum AgentEffect {
     None,
     /// Now `Ready`: start the work that waited (session list, creates, loads).
     Ready,
-    /// Now unusable: fail what waits on it.
-    Unusable,
+    /// Now unusable: fail what waits on it, and stop `stop` when the process is still around.
+    Unusable { stop: Option<Process> },
 }
 
 pub fn step(state: &mut AgentState, event: AgentEvent) -> AgentEffect {
-    match (&*state, event) {
-        (AgentState::Exited { .. }, _) => AgentEffect::None,
-        (_, AgentEvent::Gone { reason }) => {
-            *state = AgentState::Exited { reason };
-            AgentEffect::Unusable
+    let current = std::mem::replace(state, AgentState::Spawning);
+    let (next, effect) = match (current, event) {
+        (exited @ AgentState::Exited { .. }, _) => (exited, AgentEffect::None),
+        (AgentState::Spawning, AgentEvent::Spawned { process }) => (AgentState::Initializing { process }, AgentEffect::None),
+        (AgentState::Initializing { process }, AgentEvent::Initialized(Ok(_))) => (AgentState::Ready { process }, AgentEffect::Ready),
+        (AgentState::Initializing { process }, AgentEvent::Initialized(Err(e))) => {
+            (AgentState::Exited { reason: format!("initialize failed: {}", e.message) }, AgentEffect::Unusable { stop: Some(process) })
         }
-        (AgentState::Spawning, AgentEvent::InitializeSent) => {
-            *state = AgentState::Initializing;
-            AgentEffect::None
+        (AgentState::Ready { process }, AgentEvent::AuthNeeded) => (AgentState::AuthRequired { process }, AgentEffect::Unusable { stop: None }),
+        (AgentState::Initializing { process } | AgentState::Ready { process } | AgentState::AuthRequired { process }, AgentEvent::Gone { reason }) => {
+            (AgentState::Exited { reason }, AgentEffect::Unusable { stop: Some(process) })
         }
-        (AgentState::Initializing, AgentEvent::Initialized(Ok(_))) => {
-            *state = AgentState::Ready;
-            AgentEffect::Ready
-        }
-        (AgentState::Initializing, AgentEvent::Initialized(Err(e))) => {
-            *state = AgentState::Exited { reason: format!("initialize failed: {}", e.message) };
-            AgentEffect::Unusable
-        }
-        (AgentState::Ready, AgentEvent::AuthNeeded) => {
-            *state = AgentState::AuthRequired;
-            AgentEffect::Unusable
-        }
-        _ => AgentEffect::None,
-    }
+        (AgentState::Spawning, AgentEvent::Gone { reason }) => (AgentState::Exited { reason }, AgentEffect::Unusable { stop: None }),
+        (other, _) => (other, AgentEffect::None),
+    };
+    *state = next;
+    effect
 }
 
 impl AgentState {
     pub fn ready(&self) -> bool {
-        matches!(self, AgentState::Ready)
+        matches!(self, AgentState::Ready { .. })
     }
 
     /// Whether work that waits for `Ready` can still hope for it.
     pub fn pending(&self) -> bool {
-        matches!(self, AgentState::Spawning | AgentState::Initializing)
+        matches!(self, AgentState::Spawning | AgentState::Initializing { .. })
+    }
+
+    /// The running process, in the states that have one.
+    pub fn process(&self) -> Option<&Process> {
+        match self {
+            AgentState::Initializing { process } | AgentState::Ready { process } | AgentState::AuthRequired { process } => Some(process),
+            AgentState::Spawning | AgentState::Exited { .. } => None,
+        }
     }
 
     /// Why the agent can't take work, for an error the app shows.
     pub fn why(&self, title: &str) -> String {
         match self {
-            AgentState::Spawning | AgentState::Initializing => format!("{title} is starting"),
-            AgentState::Ready => format!("{title} is unavailable"),
-            AgentState::AuthRequired => format!("{title} needs you to sign in (run `devin auth login`)"),
+            AgentState::Spawning | AgentState::Initializing { .. } => format!("{title} is starting"),
+            AgentState::Ready { .. } => format!("{title} is unavailable"),
+            AgentState::AuthRequired { .. } => format!("{title} needs you to sign in (run `devin auth login`)"),
             AgentState::Exited { reason } => format!("{title} stopped ({reason})"),
         }
     }
@@ -117,6 +118,12 @@ pub struct Process {
     child: Child,
     /// Lines for the writer thread; dropping it closes the agent's stdin.
     writer: Option<Sender<Vec<u8>>>,
+}
+
+impl std::fmt::Debug for Process {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Process({})", self.child.id())
+    }
 }
 
 impl Process {
