@@ -1,0 +1,507 @@
+# Kontrak jembatan ACP → API OpenCode (hasil Fase 0)
+
+Status: **Fase 0 selesai, menunggu review** · Branch: `feat/acp-client` · Acuan Fase 1–3 bersama `docs/acp-plan.md` (rev 2).
+Bila dokumen ini bertentangan dengan plan, dokumen ini yang berlaku (bagian 1 merangkum koreksinya).
+
+Semua payload di bawah adalah rekaman nyata yang disamarkan: direktori proyek uji → `<proj>`, folder sementara → `<tmp>`,
+folder rumah → `~`, ID session/pesan/izin/event → `ses_<n>` / `msg_<n>` / `per_<n>` / `evt_<n>`, hash proyek → `<project-hash>`.
+Teks panjang dipotong (`…`).
+
+## 0. Cara rekaman
+
+- **Server:** `opencode serve` v2.3.2 lokal (password lewat `OPENCODE_SERVER_PASSWORD`), model gratis "Seaglass Alpha Free",
+  proyek uji git kecil dengan `opencode.json` `{"permission":{"edit":"ask","bash":"ask"}}` supaya izin muncul.
+- **Proxy pencatat** (Bun, di `$TMPDIR/acp-work/`, tidak di-commit): meneruskan setiap request ke server dan mencatat
+  request/response serta setiap potongan SSE `/api/event` sebagai JSONL.
+- **App:** `target/dev-fast/opencode-desktop` dijalankan dalam **mode Drive** (`OPENCODE_DRIVE`, `crates/rune-drive`,
+  `apps/desktop/src/workspace/lifecycle/launch/drive.rs`) dengan `--server <proxy>`, `--directory <proj>` dan `RUNE_DIRS_ROOT`
+  terpisah. Mode ini menjalankan app tanpa jendela dan menyajikan protokol simulasi lewat WebSocket (`ui.snapshot`, `ui.click`,
+  `ui.type`, `ui.enter`, `ui.captureImage`), jadi skenario UI bisa dijalankan dari skrip dan ditangkap layarnya.
+  **Mode ini juga dipakai untuk verifikasi Fase 1–3** (lihat bagian 10).
+- **Skenario:** boot → session baru di proyek → prompt (baca + edit + tulis file, 2 izin edit, keduanya *Allow once*) →
+  prompt shell (izin *Deny*) → prompt panjang + susulan saat sibuk (steer) → Stop sebelum ada output → Stop di tengah stream →
+  Home → buka session dari daftar → restart app → buka session lama lagi. Ditambah `curl` langsung untuk izin tertunda,
+  antrean `delivery:"queue"` dan `/api/fs/list`.
+- **Devin:** skrip JSON-RPC stdio ke `devin acp` (v3000.16.11): initialize, session/new, prompt baca+edit+tulis, izin
+  allow/reject, plan, cancel, cancel dengan izin tertunda, session/list, session/load.
+
+## 1. Koreksi atas plan (rev 2)
+
+| # | Plan bilang | Rekaman menunjukkan | Dampak |
+|---|---|---|---|
+| K1 | `session.prompted` saat prompt diterima (§4.3) | Server 2.3.2 **tidak** mengirim `session.prompted`. Urutannya `session.inbox.enqueued` → `session.execution.started` → `session.inbox.delivered`; pesan user masuk ke transkrip lewat `GET …/message` yang dipicu `session.step.started` | Jembatan meniru urutan inbox; pesan user wajib ada di halaman pesan. `session.prompted` boleh dikirim tambahan (app masih menanganinya, `crates/opencode-kit/src/model/transcript.rs:183`), tapi tidak wajib |
+| K2 | `server.heartbeat` tiap ≤15 s (§4.1) | Server mengirim **komentar SSE** `: heartbeat` segera setelah `server.connected` lalu tiap 15 s. `server.connected` tanpa `created`. App menerima keduanya (`crates/opencode-kit/src/client/sse.rs:93-100`) | Jembatan kirim `: heartbeat\n\n` |
+| K3 | `id` event "unik monoton" | `id` adalah **string** `evt_…` (app membaca `v["id"].as_str()`, `sse.rs:102`) | Pakai `evt_` + format id menaik (bagian 7) |
+| K4 | Nama tool `bash`, input `filePath` (§4.4) | API v2 memakai nama **`shell`** (input `command`, `timeout`) dan kunci **`path`** untuk read/write/edit. App menerima `bash`/`filePath` juga (`parse.rs:44-50`, `session-view/src/activity/rules.rs:43-52`) | Pakai nama/kunci v2 |
+| K5 | Satu prompt turn = satu langkah asisten | Server membuat **satu pesan asisten per langkah LLM** (giliran 1: 3 pesan asisten), dan **pesan `idle`** (`{type:"idle", outcome}`) setelah tiap eksekusi | Satu langkah per turn tetap boleh (ACP tidak memberi batas langkah), tapi jembatan **wajib** menambah pesan `idle` di halaman pesan. Lihat keputusan R2 |
+| K6 | Interrupt: `step.ended` → `execution.interrupted` (§4.3) | Interrupt: `session.step.failed` (`error:{type:"aborted",message:"Step interrupted"}`) → `session.execution.interrupted` (`reason:"user"`) | Ikuti rekaman |
+| K7 | Stop hanya `interrupt` | Stop **sebelum ada output** juga memanggil `POST /api/experimental/session/:id/wait`, `POST …/revert/stage {messageID,files:false}`, `POST …/revert/commit` (prompt dikembalikan ke composer) | `wait`, `revert/stage`, `revert/commit` naik dari stub ke wajib-minimal (bagian 3) |
+| K8 | Diff ACP: `oldText` ada / null (§4.4) | Devin: `content[].diff.oldText`/`newText` berisi **seluruh isi file** sebelum/sesudah; potongan edit ada di `rawInput.old_string`/`new_string`; file baru: `oldText` **tidak ada** (bukan null). Nama alat asli di `_meta["cognition.ai/inferenceToolName"]` (`read`, `edit`, `write`, `exec`, `todo_write`) | Pemetaan bagian 8.3 |
+| K9 | `usage_update` punya `cost.amount` | Devin `usage_update` = `{used, size}` (token konteks) + `_meta` input/output tokens; **tidak ada biaya** | `cost: 0`; token dari respons `session/prompt` (`usage`) |
+| K10 | Izin: `optionId` dari kind, fallback `reject_always` | Opsi Devin: `allow_once`, `allow_session`/`allow_always`/`allow_always_global`/`switch_bypass` (semua kind `allow_always`), `reject_once`. Request izin hanya membawa `toolCallId` + `_meta` (tanpa title/kind/rawInput) | "Allow always" → opsi pertama ber-kind `allow_always` (= `allow_session`); `action`/`resources` diambil dari tool_call yang sudah tersimpan |
+| K11 | Edit file dengan izin dari dock | Mode bawaan Devin **`accept-edits`**: edit/tulis file **tidak pernah** minta izin; yang minta izin adalah perintah shell (kecuali yang dianggap aman, mis. `echo`, `ls`) | Skenario uji izin Fase 2 memakai perintah shell (mis. `touch`) |
+| K12 | Tolak izin → turn berhenti | OpenCode: tolak → turn **interrupted**. Devin: tolak → tool `failed` ("Tool execution was rejected…"), turn **lanjut** sampai `end_turn` | Ikuti Devin (perilaku agent apa adanya) |
+| K13 | ID session lama = `sessionId` ACP apa adanya (§4.2) | `sessionId` Devin berupa slug dua kata (`<kata-sifat>-<kata-benda>`), tanpa `/`, **tanpa awalan `ses_`**. Beberapa fitur app mengandalkan `ses_` (pencarian Home `features/workspace-tools/src/home_search.rs:360-365`, indeks switcher `features/switcher/src/session_index.rs:17-27`, mention `features/mentions/src/lib.rs:550-555`, kunci tab `apps/desktop/src/shell/tabs/mod.rs:161`) | **Semua** session ACP (termasuk dari `session/list`) diberi ID `ses_…` sintetis di peta ID persisten. Lihat keputusan R1 |
+| K14 | `session/load` dulu lalu baca store | Replay `session/load` Devin **kehilangan diff dan input edit/tulis** (diff `newText:""`, `rawInput` hanya `file_path`), dan `plan` muncul sebagai `tool_call` `todo_write`, bukan update `plan` | Jembatan **menyimpan transkripnya sendiri di disk** untuk session yang ia jalankan; replay hanya untuk session yang belum pernah dilihat jembatan. Lihat keputusan R3 |
+| K15 | Boot cukup membaca session yang dibuka | Saat boot app **mem-prefetch** `GET /api/session/:id/message?limit=12&order=desc` untuk ±5 session terbaru | Session yang belum dimuat: jangan picu `session/load` beruntun tanpa batas (bagian 8.6) |
+| K16 | `…/view`, `…/agent`, `…/model`, `/api/session/:id/message/:id`, `/api/fs/list` dipanggil | Tidak terlihat di rekaman (`--server` lokal memakai dialog folder native; agent/model tidak diganti) | Tetap diimplementasikan murah sesuai plan (bentuk di bagian 3), diverifikasi di Fase 1 |
+| K17 | — | Beberapa respons berbentuk **array polos** (`/api/project`, `/api/config`, `/api/worktree`), lainnya `{data}` atau `{location, data}` | Ikuti bentuk per endpoint di bagian 3 persis |
+
+## 2. Koneksi dan SSE
+
+- **Auth:** `Authorization: Basic base64("opencode:<password>")`; tanpa/salah → `401`.
+- **`GET /api/info`** dipanggil berkala (±10 s) sebagai cek hidup. Bentuk:
+  `{"version":"2.3.2","pid":N,"hostname":"…","urls":["http://127.0.0.1:N"],"paths":{"tmp":"…"},"capabilities":{"persistentPty":true}}`.
+  Untuk jembatan: `capabilities: {}` (tanpa `persistentPty`, tidak ada PTY).
+- **`GET /api/event`** (global, tanpa query). Header respons server:
+  `content-type: text/event-stream`, `cache-control: no-cache, no-transform`, `x-accel-buffering: no`, `connection: keep-alive`.
+- **Format kawat:** hanya baris `data:`; tiap frame diakhiri baris kosong. Tidak ada `event:`/`id:` SSE.
+  ```text
+  data: {"id":"evt_<1>","type":"server.connected","data":{}}
+
+  : heartbeat
+
+  data: {"id":"evt_<2>","created":1796352794707,"type":"session.created","location":{"directory":"<proj>"},"data":{…},"durable":{"aggregateID":"ses_<1>","seq":0,"version":1}}
+  ```
+- **Amplop:** `{id, created, type, location?, data, durable?, metadata?}`. App hanya membaca `id`, `type`, `created`, `location`, `data`
+  (`sse.rs:94-121`); `durable`/`metadata` boleh dihilangkan. `location` dikirim untuk event yang menyangkut direktori
+  (hampir semua `session.*`); `session.execution.*` dan `session.usage.updated` tidak membawanya.
+- **Heartbeat:** `: heartbeat` segera setelah `server.connected`, lalu tiap 15 s (terukur 15 001–15 036 ms).
+- **Reconnect:** tidak ada replay; app menyinkronkan ulang lewat GET.
+
+## 3. Endpoint
+
+Kolom "Kelas": **W** = wajib, bentuk harus tepat; **M** = wajib-minimal (balas bentuk kosong yang benar); **S** = stub aman
+(boleh kosong/404, diverifikasi di Fase 1); **—** = tidak dipanggil di rekaman. `{L}` = query `location[directory]=<dir>`.
+
+### 3.1 Dipanggil saat boot (urutan nyata, ms relatif)
+
+```text
+  0  GET /api/info
+400  GET /api/session?parentID=null&archived=false&order=desc&limit=500
+400  GET /api/model · /api/provider · /api/agent · /api/session/active · /api/project · /api/config   (paralel)
+425  POST /api/rpc/experimental.browser/state{L}        → 400 dari server asli
+425  GET /api/experimental/automation
+440  GET /api/location                                  (tanpa query: direktori bawaan server)
+3020 GET /api/event                                     (SSE dibuka setelah bacaan pertama)
+3020 GET /api/worktree?projectID=…  (per proyek) · GET /api/provider{L} · /api/model{L} · /api/command{L}
+     GET /api/agent{L} · /api/location{L} · /api/config{L} · /api/experimental/usage/limits{L} · /api/vcs{L}
+     GET /api/session/:id/message?limit=12&order=desc   (prefetch ±5 session terbaru)
+     GET /api/experimental/client-mcp{L}&name=rune      (upgrade WebSocket, 101)
+     GET /api/experimental/flag{L}                       → 404 dari server asli
+```
+Gerbang boot: `/api/project` (`apps/desktop/src/workspace/lifecycle/launch/boot.rs:258-266`, `FIRST_READS`).
+
+### 3.2 Tabel
+
+| Kelas | Method + path | Query | Respons (bentuk minimal) |
+|---|---|---|---|
+| W | `GET /api/info` | — | lihat bagian 2 |
+| W | `GET /api/event` | — | SSE, bagian 2 |
+| W | `GET /api/project` | — | **array** `[{id, canonical, vcs?, icon?:{url}, time:{created,updated,active}, sandboxes:[]}]` |
+| W | `GET /api/location` | `{L}` opsional | `{directory, project:{id, directory, canonical}}` |
+| W | `GET /api/session` | `parentID=null&archived=false&order=desc&limit=500`; `parentID=<sid>&order=desc&limit=200` (anak → `data:[]`); `cursor=` | `{data:[SessionInfo], cursor:{previous?, next?}}` |
+| W | `POST /api/session` | — | body `{id:"ses_…", location:{directory}, agent, model:{id,providerID}}` → `{data: SessionInfo}` |
+| W | `GET /api/session/:id` | — | `{data: SessionInfo}` |
+| W | `GET /api/session/active` | — | `{data:{"<sid>":{type:"running"}}}`; kosong `{data:{}}` |
+| W | `GET /api/session/:id/message` | `limit=12&order=desc`, lalu `limit=68&cursor=<opaque>` | `{data:[Message…] (terbaru dulu), cursor:{previous, next}}`; halaman terakhir boleh tanpa `next` (app berhenti bila `data.len() < limit`) |
+| W | `POST /api/session/:id/prompt` | — | body `{text, id:"msg_…", metadata?:{agent,model}, delivery?:"steer"/"queue", files?}` → **segera** `{data: InboxItem}` (bagian 4.3) |
+| W | `POST /api/session/:id/interrupt` | `resume=true` | body `{}` → `{interrupted:true}` |
+| W | `GET /api/session/:id/permission` | — | `{data:[PermissionRequest]}` (bagian 4.4) |
+| W | `POST /api/session/:id/permission/:per/reply` | — | body `{decision:"once"\|"always"\|"reject"}` → **204** |
+| W | `GET /api/session/:id/inbox` | — | `{data:[InboxItem]}` |
+| W | `GET /api/agent` | `{L}` opsional | `{location:{directory}, data:[{id, name, description, mode:"primary", hidden:false, permissions:[], request:{settings:{},headers:{},body:{}}}]}` |
+| W | `GET /api/model` | `{L}` opsional | `{location, data:[{id, modelID, providerID, type:"chat", name, capabilities:{tools:true,input:["text","image"],output:["text"]}, variants:[], status:"active", enabled:true, limit:{context, output}, cost:[{input:0,output:0,cache:{read:0,write:0}}], time:{released}}]}` |
+| W | `GET /api/provider` | `{L}` opsional | `{location, data:[{id, integrationID, name, activation:"enabled", package, settings:{}}]}` |
+| W | `GET /api/config` | `{L}` opsional | **array** `[{type:"document", path, info:{…}}]`; jembatan: `[]` |
+| M | `GET /api/session/:id/form` | — | `{data:[]}` |
+| M | `GET /api/form` | `{L}` | `{location, data:[]}` |
+| M | `GET /api/command` | `{L}` | `{location, data:[]}` (opsional: perintah dari `available_commands_update`) |
+| M | `GET /api/worktree` | `projectID` | **array** `[]` |
+| M | `POST /api/worktree/refresh` | — | body `{projectID}` → 204 |
+| M | `GET /api/vcs` | `{L}` | `{location, data:{branch:{}}}` (Fase 2.5 mengisi) |
+| M | `GET /api/shell` | `{L}` | `{location, data:[]}` |
+| M | `GET /api/mcp` | — | `{location, data:[]}` |
+| M | `GET /api/fs/find` | `{L}&query&type=file&limit=200` | `{location, data:[{path (relatif), type:"file"}]}` (dipakai saat membuka session: mencari file yang disebut) |
+| M | `GET /api/fs/list` | `{L}&path=<abs>` atau `path=<abs>` | `{location:{directory}, data:[{path, type:"directory"\|"file"}]}`; `path` relatif ke `location.directory`, direktori diakhiri `/` (pemilih folder plugin, `features/projects/src/remote_picker/mod.rs:366-388`) |
+| M | `GET /api/experimental/automation` | — | `{data:[]}` |
+| M | `GET /api/experimental/job` | `sessionID&status=running&descendants=true` | `{data:[]}` |
+| M | `GET /api/experimental/usage/limits` | `{L}` | `{location, data:null}` |
+| M | `POST /api/rpc/opencode.goal/get` | `{L}` | body `{input:{sessionID}}` → `{output:null}` |
+| M | `POST /api/experimental/session/:id/wait` | — | 204 setelah turn Idle (dipanggil Stop) |
+| M | `POST /api/session/:id/revert/stage` | — | body `{messageID, files:false}` → `{data:{messageID, snapshot:"", files:[]}}` + event `session.revert.staged` |
+| M | `POST /api/session/:id/revert/commit` | — | 204 + event `session.revert.committed {to}`; jembatan membuang pesan ≥ `messageID` dari store (session ACP sendiri tidak bisa di-rewind; lihat R4) |
+| S | `GET /api/experimental/flag` | `{L}` | 404 (server asli juga 404) |
+| S | `POST /api/rpc/experimental.browser/state`, `/attach` | `{L}` | 400/404 (server asli membalas 400 untuk `state` tanpa session) |
+| S | `GET /api/experimental/client-mcp` | `{L}&name=rune` | 404 (WebSocket; tanpa hub MCP klien) |
+| — | `…/view`, `…/agent`, `…/model`, `…/message/:id`, `PATCH/DELETE /api/session/:id`, `DELETE/PATCH …/inbox/:id` | — | Tidak terlihat; implementasi sesuai plan §5 (2xx/bentuk `{data}`) |
+
+`SessionInfo` (dari `GET /api/session`, yang dibaca app: `crates/opencode-kit/src/model/parse.rs:17-38`):
+```json
+{"id":"ses_<1>","projectID":"<project-hash>","agent":"build",
+ "model":{"id":"seaglass-alpha-free","providerID":"opencode","variant":"default"},
+ "cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+ "outcome":"succeeded",
+ "time":{"created":1796352794707,"updated":1796352794707,"busy":0,"idle":0,"viewed":0},
+ "title":"greet() f-string in hello.py","location":{"directory":"<proj>"}}
+```
+(`time.busy/idle/viewed/archived`, `parentID`, `outcome`, `revert`, `metadata`, `permissions` opsional.)
+
+## 4. Model data
+
+### 4.1 Halaman pesan (`GET …/message?limit=12&order=desc`, dipotong)
+
+```json
+{"data":[
+  {"id":"msg_<1>","time":{"created":1796352975318},"type":"idle","outcome":"interrupted"},
+  {"id":"msg_<2>","type":"assistant","agent":"build",
+   "model":{"id":"seaglass-alpha-free","providerID":"opencode","variant":"default"},
+   "time":{"created":1796352954641,"firstToken":1796352956935,"streamed":1796352975310,"completed":1796352975316},
+   "content":[
+     {"type":"reasoning","text":"The user wants a very long …","time":{"created":1796352956937,"completed":1796352975309}},
+     {"type":"text","text":"**The History of Operating Systems** …"}],
+   "snapshot":{"start":"…","end":"…","files":[]},
+   "finish":"error","error":{"type":"aborted","message":"Step interrupted"}},
+  {"id":"msg_<3>","time":{"created":1796352954635},"type":"user",
+   "text":"Write a very long 2000-word essay about the history of operating systems. No tools."},
+  {"id":"msg_<4>","time":{"created":1796352920365},"type":"idle","outcome":"succeeded"},
+  {"id":"msg_<5>","type":"assistant", …,
+   "content":[{"type":"reasoning",…},{"type":"text","text":"Four"}],
+   "finish":"stop","rawFinish":"stop","cost":0,
+   "tokens":{"input":277,"output":3,"reasoning":62,"cache":{"read":31744,"write":0}}}
+ ],
+ "cursor":{"previous":"<opaque>","next":"<opaque>"}}
+```
+Bagian tool di `content[]`:
+```json
+{"type":"tool","id":"call_<1>","name":"edit","executed":false,
+ "state":{"status":"completed",
+   "input":{"path":"hello.py","oldString":"    return \"Hello, \" + name","newString":"    return f\"Hello, {name}\""},
+   "content":[{"type":"text","text":"Edited hello.py (1 replacement)"}],
+   "metadata":{"files":[{"file":"hello.py","patch":"Index: hello.py\n===…\n--- hello.py\n+++ hello.py\n@@ -1,4 +1,4 @@\n def greet(name):\n-    return \"Hello, \" + name\n+    return f\"Hello, {name}\"\n \n print(greet(\"world\"))\n","status":"modified","additions":1,"deletions":1}],"truncated":false}},
+ "time":{"created":1796352800232,"ran":1796352800238,"completed":1796352832393}}
+{"type":"tool","id":"call_<2>","name":"write","executed":false,
+ "state":{"status":"completed","input":{"path":"notes.txt","content":"done"},
+   "content":[{"type":"text","text":"Created file successfully: notes.txt"}],"metadata":{"truncated":false}}, "time":{…}}
+{"type":"tool","id":"call_<3>","name":"shell","executed":false,
+ "state":{"status":"error","input":{"command":"sleep 20 && echo hi","timeout":60000},
+   "error":{"type":"aborted","message":"The user declined this tool call"}}, "time":{…}}
+```
+- `state.status`: `pending` / `running` / `completed` / `error` (`parse.rs:62-69`).
+- `metadata.files[]`: kelima field `file`, `patch`, `additions`, `deletions`, `status` (`added`/`modified`/`deleted`) wajib
+  (`crates/session-view/src/tools/files.rs:158-170`). Untuk `edit` tanpa `metadata.files`, kartu dihitung dari
+  `oldString`/`newString`; `write` dari `content` (`files.rs:135-156`).
+- `finish`: `stop`, `tool-calls`, `error`. `idle.outcome`: `succeeded`, `interrupted`, `failed`.
+- **Urutan:** app mengurutkan halaman menurut `time.created`, lalu `id` (`crates/opencode-kit/src/model/parse.rs:188-200`).
+  Pesan user yang di-steer/antre memakai id kirimannya tetapi `time.created` = **waktu terkirim**, jadi jatuh setelah kerja
+  yang ditunggunya. ID juga dibandingkan sebagai string untuk batas revert (`transcript.rs:170-173`): jembatan membuat
+  `msg_…` dengan format `Identifier.ascending` yang sama dengan app (`crates/opencode-kit/src/client/ids.rs:3-60`).
+- Pesan `idle` diparse sebagai notice (`crates/opencode-kit/src/model/notice.rs:180`).
+
+### 4.2 Pesan user
+
+`{"id":"msg_<id dari klien>","time":{"created":…},"type":"user","text":"…","metadata":{"agent":"build","model":{…}}}`
+(`files` untuk lampiran, opsional).
+
+### 4.3 InboxItem (respons prompt dan `GET …/inbox`)
+
+```json
+{"id":"msg_<id klien>","sessionID":"ses_<1>","time":{"created":1796353172053},"type":"user",
+ "payload":{"text":"Then say ok.","metadata":{…}},"delivery":"queue"}
+```
+`delivery` default `"steer"` bila body tidak menyebutnya. `GET …/inbox` hanya berisi item yang **belum terkirim**
+(steer/queue yang menunggu); item hilang setelah `session.inbox.delivered`.
+
+### 4.4 PermissionRequest (`GET …/permission` dan `permission.asked`)
+
+```json
+{"id":"per_<1>","sessionID":"ses_<1>","action":"shell","resources":["echo hello-spike"],"save":["echo *"],
+ "source":{"type":"tool","messageID":"msg_<1>","id":"call_<1>"}}
+{"id":"per_<2>","sessionID":"ses_<1>","action":"edit","resources":["hello.py"],"save":["*"],
+ "metadata":{"files":[{"file":"hello.py","patch":"…","status":"modified","additions":1,"deletions":1}]},
+ "source":{"type":"tool","messageID":"msg_<3>","id":"call_<2>"}}
+```
+Dock menampilkan "Allow always" hanya bila ada `save` (plan §4.3). Balasan `reject` di OpenCode menutup turn (K12).
+
+## 5. Urutan event per skenario (dari `/api/event`)
+
+`×n` = event berulang. Event non-session (`mcp.*`, `command.updated`, `project.updated`, `vcs.branch.updated`, …) diabaikan.
+
+**Session baru + prompt dengan tool dan 2 izin (1 eksekusi, 3 langkah):**
+```text
+session.created → session.permissions → session.inbox.enqueued → session.execution.started → session.instructions.updated
+→ session.inbox.delivered
+→ session.step.started → session.step.first-token → session.reasoning.started → session.reasoning.delta ×3
+  → session.tool.input.started(read) → session.reasoning.ended → session.tool.input.ended → session.tool.called
+  → session.step.streamed → session.tool.success → session.step.ended → session.usage.updated
+→ session.step.started → … → session.tool.input.started(edit) → session.tool.input.started(write) → … → session.tool.called ×2
+  → session.step.streamed → permission.asked ×2 → session.usage.updated → session.renamed
+  → permission.replied → session.tool.success → permission.replied → session.tool.success → session.step.ended → session.usage.updated
+→ session.step.started → … → session.text.started → session.text.delta … → session.text.ended → session.step.streamed
+  → session.step.ended → session.usage.updated
+→ session.execution.succeeded
+```
+**Izin ditolak (OpenCode):** `… permission.asked → permission.replied → session.tool.failed → session.step.failed →
+session.usage.updated → session.execution.interrupted(reason:"shutdown")`.
+
+**Susulan saat sibuk (steer):** `session.inbox.enqueued(delivery:"steer")` datang di tengah stream; setelah
+`session.step.ended` langkah berjalan → `session.inbox.delivered` → `session.step.started` (langkah baru, **tanpa**
+`execution.started` baru) → … → `session.execution.succeeded`. Composer menampilkan "Pending" sampai terkirim.
+
+**Stop di tengah stream:** `POST …/interrupt?resume=true` → `session.reasoning.ended`/`session.text.ended` →
+`session.step.streamed → session.step.failed(error.type:"aborted") → session.execution.interrupted(reason:"user")`.
+
+**Stop sebelum ada output:** seperti di atas, lalu app memanggil `wait`, `revert/stage`, `revert/commit` →
+`session.revert.staged → session.revert.committed`; pesan user hilang dari timeline dan teksnya kembali ke composer.
+
+## 6. Contoh payload event (dipotong, `durable` dihapus)
+
+```json
+{"id":"evt_<2>","created":1796352794707,"type":"session.created","location":{"directory":"<proj>"},"data":{"sessionID":"ses_<1>","projectID":"<project-hash>","location":{"directory":"<proj>"},"agent":"build","model":{"id":"seaglass-alpha-free","providerID":"opencode"}}}
+{"id":"evt_<4>","created":1796352794747,"type":"session.inbox.enqueued","location":{…},"data":{"inboxID":"msg_<1>","sessionID":"ses_<1>","item":{"type":"user","payload":{"text":"Read hello.py, …","metadata":{"agent":"build","model":{…}}},"delivery":"steer"}}}
+{"id":"evt_<5>","created":1796352794750,"type":"session.execution.started","data":{"sessionID":"ses_<1>"}}
+{"id":"evt_<7>","created":1796352794776,"type":"session.inbox.delivered","location":{…},"data":{"sessionID":"ses_<1>","inboxID":"msg_<1>"}}
+{"id":"evt_<8>","created":1796352796673,"type":"session.step.started","location":{…},"data":{"sessionID":"ses_<1>","agent":"build","model":{"id":"seaglass-alpha-free","providerID":"opencode","variant":"default"},"assistantMessageID":"msg_<2>","snapshot":"…","started":1796352794807}}
+{"id":"evt_<9>","created":1796352796677,"type":"session.step.first-token","location":{…},"data":{"sessionID":"ses_<1>","assistantMessageID":"msg_<2>"}}
+{"id":"evt_<10>","created":1796352796680,"type":"session.reasoning.started","location":{…},"data":{"sessionID":"ses_<1>","assistantMessageID":"msg_<2>","ordinal":0}}
+{"id":"evt_<11>","created":1796352796782,"type":"session.reasoning.delta","location":{…},"data":{"sessionID":"ses_<1>","assistantMessageID":"msg_<2>","ordinal":0,"delta":"The user wants me to:\n1. Read hello.py …"}}
+{"id":"evt_<13>","created":1796352797722,"type":"session.reasoning.ended","location":{…},"data":{"sessionID":"ses_<1>","assistantMessageID":"msg_<2>","ordinal":0,"text":"<teks penuh>"}}
+{"id":"evt_<12>","created":1796352797702,"type":"session.tool.input.started","location":{…},"data":{"sessionID":"ses_<1>","assistantMessageID":"msg_<2>","id":"call_<1>","name":"read"}}
+{"id":"evt_<14>","created":1796352797725,"type":"session.tool.input.ended","location":{…},"data":{"sessionID":"ses_<1>","assistantMessageID":"msg_<2>","id":"call_<1>","text":"{\"path\": \"hello.py\"}"}}
+{"id":"evt_<15>","created":1796352797727,"type":"session.tool.called","location":{…},"data":{"sessionID":"ses_<1>","assistantMessageID":"msg_<2>","id":"call_<1>","input":{"path":"hello.py"},"executed":false}}
+{"id":"evt_<16>","created":1796352797730,"type":"session.step.streamed","location":{…},"data":{"sessionID":"ses_<1>","assistantMessageID":"msg_<2>"}}
+{"id":"evt_<17>","created":1796352797737,"type":"session.tool.success","location":{…},"data":{"sessionID":"ses_<1>","assistantMessageID":"msg_<2>","id":"call_<1>","content":[{"type":"text","text":"Read file hello.py, lines 1-4\n…"}],"metadata":{"truncated":false},"executed":false}}
+{"id":"evt_<18>","created":1796352797756,"type":"session.step.ended","location":{…},"data":{"sessionID":"ses_<1>","assistantMessageID":"msg_<2>","finish":"tool-calls","rawFinish":"tool_calls","tokens":{"input":14273,"output":12,"reasoning":68,"cache":{"read":14336,"write":0}},"cost":0,"snapshot":"…","files":[]}}
+{"id":"evt_<19>","created":1796352797758,"type":"session.usage.updated","data":{"sessionID":"ses_<1>","cost":0,"tokens":{"input":14273,"output":12,"reasoning":68,"cache":{"read":14336,"write":0}}}}
+{"id":"evt_<20>","created":1796352800252,"type":"permission.asked","location":{…},"data":{"id":"per_<1>","sessionID":"ses_<1>","action":"edit","resources":["notes.txt"],"save":["*"],"metadata":{"files":[{"file":"notes.txt","patch":"…","status":"added","additions":1,"deletions":0}]},"source":{"type":"tool","messageID":"msg_<3>","id":"call_<3>"}}}
+{"id":"evt_<21>","created":1796352805177,"type":"session.renamed","location":{…},"data":{"sessionID":"ses_<1>","title":"greet() f-string in hello.py"}}
+{"id":"evt_<22>","created":1796352826402,"type":"permission.replied","location":{…},"data":{"sessionID":"ses_<1>","requestID":"per_<1>","reply":"once"}}
+{"id":"evt_<23>","created":1796352835251,"type":"session.text.started","location":{…},"data":{"sessionID":"ses_<1>","assistantMessageID":"msg_<4>","ordinal":0}}
+{"id":"evt_<24>","created":1796352835355,"type":"session.text.delta","location":{…},"data":{"sessionID":"ses_<1>","assistantMessageID":"msg_<4>","ordinal":0,"delta":"Done. `hello.py` now returns"}}
+{"id":"evt_<25>","created":1796352835446,"type":"session.text.ended","location":{…},"data":{"sessionID":"ses_<1>","assistantMessageID":"msg_<4>","ordinal":0,"text":"Done. `hello.py` now returns `f\"Hello, {name}\"`, and `notes.txt` contains `done`."}}
+{"id":"evt_<26>","created":1796352835460,"type":"session.execution.succeeded","data":{"sessionID":"ses_<1>"}}
+{"id":"evt_<27>","created":1796352882969,"type":"session.tool.failed","location":{…},"data":{"sessionID":"ses_<1>","assistantMessageID":"msg_<5>","id":"call_<3>","error":{"type":"aborted","message":"The user declined this tool call"},"executed":false}}
+{"id":"evt_<28>","created":1796352882980,"type":"session.step.failed","location":{…},"data":{"sessionID":"ses_<1>","assistantMessageID":"msg_<5>","error":{"type":"aborted","message":"Step interrupted"},"rawFinish":"tool_calls","tokens":{…},"cost":0,"snapshot":"…","files":[]}}
+{"id":"evt_<29>","created":1796352882982,"type":"session.execution.interrupted","data":{"sessionID":"ses_<1>","reason":"user"}}
+{"id":"evt_<30>","created":1796352940575,"type":"session.revert.staged","location":{…},"data":{"sessionID":"ses_<1>","revert":{"messageID":"msg_<6>","snapshot":"…","files":[]}}}
+{"id":"evt_<31>","created":1796352940577,"type":"session.revert.committed","data":{"sessionID":"ses_<1>","to":"msg_<6>"}}
+```
+Catatan: `session.tool.called` **tidak membawa `name`**; nama hanya ada di `session.tool.input.started`. `ordinal` mulai dari 0,
+dihitung per jenis (teks/reasoning) per pesan asisten. `session.execution.failed` tidak terekam (lihat plan §4.3 untuk bentuknya:
+`data.error.message`).
+
+## 7. ID dan waktu
+
+- `ses_…` (descending), `msg_…` (ascending): format `crates/opencode-kit/src/client/ids.rs`. `per_…`, `evt_…`, `call_…`:
+  pakai format ascending yang sama dengan awalan masing-masing.
+- `created`, `time.*`: milidetik epoch.
+- `cursor` halaman: string opaque buatan jembatan (server memakai base64 JSON).
+
+## 8. Devin (`devin acp`)
+
+### 8.1 Handshake dan session
+
+- `initialize` (≈2,1 s, menunggu koneksi MCP global milik pengguna):
+  ```json
+  {"protocolVersion":1,
+   "agentCapabilities":{"loadSession":true,
+     "promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},
+     "mcpCapabilities":{"http":true,"sse":true},
+     "sessionCapabilities":{"list":{},"delete":{},"additionalDirectories":{},"close":{}},
+     "auth":{},"_meta":{"cognition.ai/…":true, …}},
+   "authMethods":[{"id":"devin-browser","name":"Log in with browser","description":"Sign in via your browser"}],
+   "agentInfo":{"name":"affogato","title":"Devin Agent","version":"3000.16.11"}}
+  ```
+- `session/new {cwd, mcpServers:[]}` (≈0,7 s) → `{sessionId:"<session-id>", modes:{currentModeId:"accept-edits", availableModes:[accept-edits, smart, ask, plan, bypass]}, configOptions:[mode, model (122 pilihan, default "swe-2-1-medium"), thought_level, …]}`.
+  Segera diikuti `config_option_update`, `current_mode_update`, `session_info_update` (`_meta` saja), `available_commands_update` (84 perintah).
+- `session/prompt` → `{stopReason:"end_turn", usage:{totalTokens, inputTokens, outputTokens, cachedReadTokens}, _meta:{"cognition.ai/userMessageId":"<uuid>"}}`.
+- stderr: log tracing yang sangat ramai (puluhan baris per detik) → simpan hanya ekor 8 baris (plan §3).
+
+### 8.2 Notifikasi yang diterima
+
+| Update / method | Contoh (dipotong) | Perlakuan |
+|---|---|---|
+| `agent_thought_chunk` | `{"content":{"type":"text","text":"I need to perform file operations …"}}` — potongan besar, tanpa `messageId` | reasoning |
+| `agent_message_chunk` | `{"content":{"type":"text","text":" rejected.txt` was rejected and"}}` | teks |
+| `tool_call` / `tool_call_update` | bagian 8.3 | tool |
+| `plan` | `{"entries":[{"content":"Run `touch rejected.txt`","priority":"medium","status":"in_progress"}, …]}` | `todowrite` |
+| `usage_update` | `{"used":17711,"size":262144,"_meta":{"cognition.ai/inputTokens":17426,"cognition.ai/outputTokens":285}}` (sering dobel, satu dengan `_meta.subagent_context`) | konteks/token; **tanpa biaya** |
+| `session_info_update` | `{"title":"Update hello.py, create notes.txt, and modify calc.py"}`; varian lain hanya `_meta` (`plugins_activated`, `daemon/sessionStatus`) | hanya bila ada `title` → `session.renamed` |
+| `config_option_update`, `current_mode_update`, `available_commands_update` | — | simpan/abaikan; datang juga saat Idle |
+| `_cognition.ai/output`, `_cognition.ai/mcp/serversChanged`, `_cognition.ai/thinking_complete`, `_cognition.ai/turn_stats`, `_cognition.ai/agent_stopped` | notifikasi (tanpa `id`) | abaikan |
+| request agent→klien | hanya `session/request_permission` yang terlihat (`fs`/`terminal` diiklankan false) | lainnya → `-32601` |
+
+### 8.3 Tool call
+
+```json
+{"sessionUpdate":"tool_call","toolCallId":"read:0#03584633…","title":"Read file","kind":"read",
+ "locations":[{"path":"<proj>/hello.py"}],"rawInput":{"file_path":"<proj>/hello.py"},
+ "_meta":{"cognition.ai/inferenceToolName":"read","cognition.ai/timestamp":"2026-12-04T03:00:36.890407+00:00"}}
+{"sessionUpdate":"tool_call_update","toolCallId":"read:0#03584633…","status":"completed",
+ "content":[{"type":"content","content":{"type":"text","text":"4 lines"}}]}
+
+{"sessionUpdate":"tool_call","toolCallId":"edit:0#f1d45ba8…","title":"Edit file","kind":"edit",
+ "content":[{"type":"diff","path":"<proj>/hello.py",
+   "oldText":"def greet(name):\n    return \"Hello, \" + name\n\nprint(greet(\"world\"))\n",
+   "newText":"def greet(name):\n    return f\"Hello, {name}\"\n\nprint(greet(\"world\"))\n",
+   "_meta":{"cognition.ai/linesAdded":1,"cognition.ai/linesRemoved":1}}],
+ "locations":[{"path":"<proj>/hello.py"}],
+ "rawInput":{"file_path":"<proj>/hello.py","old_string":"    return \"Hello, \" + name","new_string":"    return f\"Hello, {name}\""},
+ "_meta":{"cognition.ai/inferenceToolName":"edit"}}
+
+{"sessionUpdate":"tool_call","toolCallId":"write:1#7be749ae…","title":"Wrote ./notes.txt","kind":"edit",
+ "content":[{"type":"diff","path":"<proj>/notes.txt","newText":"done\n","_meta":{"cognition.ai/linesAdded":1,"cognition.ai/linesRemoved":0}}],
+ "rawInput":{"file_path":"<proj>/notes.txt","content":"done\n"},"_meta":{"cognition.ai/inferenceToolName":"write"}}
+
+{"sessionUpdate":"tool_call","toolCallId":"exec:0#2677c0fb…","title":"Ran touch","kind":"execute",
+ "content":[{"type":"content","content":{"type":"resource","resource":{"mimeType":"text/x-shellscript","text":"touch spike-created.txt","uri":"tool://preview"}}}],
+ "rawInput":{"command":"touch spike-created.txt"},"_meta":{"cognition.ai/commandNames":["touch"],"cognition.ai/inferenceToolName":"exec"}}
+{"sessionUpdate":"tool_call_update","toolCallId":"exec:0#…","status":"in_progress","content":[{"type":"content","content":{"type":"text","text":"first-spike"}}],"_meta":{"cognition.ai/terminalPreview":true}}
+{"sessionUpdate":"tool_call_update","toolCallId":"exec:0#…","status":"in_progress","_meta":{"terminal_exit":{"terminal_id":"…","exit_code":0,"signal":null}}}
+{"sessionUpdate":"tool_call_update","toolCallId":"exec:0#…","status":"completed","content":[{"type":"content","content":{"type":"text","text":"Exited with code 0"}}]}
+{"sessionUpdate":"tool_call_update","toolCallId":"exec:0#…","status":"failed","content":[{"type":"content","content":{"type":"text","text":"Tool execution was rejected: User rejected this tool call"}}],"_meta":{"cognition.ai/rejected":true}}
+```
+- `toolCallId` mengandung `:` dan `#`; format berubah-ubah (`call_<hex>#<hex>` juga terlihat). Jembatan memetakannya ke
+  `call_…` buatan sendiri (peta per session) supaya aman di URL/JSON.
+- Banyak `tool_call_update` `in_progress` berulang dengan isi parsial (preview terminal, `cognition.ai/cwd`); `completed`/`failed`
+  sering **tanpa** `content` (isi terakhir ada di update sebelumnya) → simpan konten terakhir yang tidak kosong.
+- Beberapa tool_call bisa terbuka paralel (2 read, lalu write + 2 edit sekaligus).
+
+### 8.4 Izin
+
+```json
+{"jsonrpc":"2.0","id":"504147aa-…","method":"session/request_permission","params":{"sessionId":"<session-id>",
+ "toolCall":{"toolCallId":"exec:0#2677c0fb…","_meta":{"cognition.ai/editableCommand":"touch spike-created.txt","cognition.ai/permissionRule":"Exec(touch)"}},
+ "options":[{"optionId":"allow_once","name":"Allow","kind":"allow_once"},
+   {"optionId":"allow_session","name":"Yes, allow `touch` commands (this session)","kind":"allow_always"},
+   {"optionId":"allow_always","name":"Yes, always allow `touch` commands in `proj2`","kind":"allow_always"},
+   {"optionId":"allow_always_global","name":"Yes, always allow `touch` commands in all projects","kind":"allow_always"},
+   {"optionId":"switch_bypass","name":"Yes, switch to bypass mode","kind":"allow_always"},
+   {"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}}
+```
+- `id` request dari agent berupa **string UUID** → jembatan memakai `serde_json::Value` untuk id, bukan angka.
+- Request datang tepat setelah `tool_call` yang bersangkutan (tool_call sudah tersimpan).
+- `allow_once` → tool jalan; `reject_once` → `tool_call_update failed` + turn lanjut (K12).
+- **Cancel saat izin tertunda:** setelah `session/cancel`, agent sendiri langsung mengirim `tool_call_update failed`
+  ("Canceled due to user interrupt") dan respons prompt `stopReason:"cancelled"` (4 ms), **tanpa menunggu** jawaban izin.
+  Jawaban `{"outcome":{"outcome":"cancelled"}}` yang dikirim belakangan tidak menimbulkan error.
+
+### 8.5 Cancel
+
+`session/cancel` (notifikasi) → respons `session/prompt` `{"stopReason":"cancelled","usage":{"totalTokens":0,…}}` dalam ±8 ms,
+lalu `_cognition.ai/agent_stopped {cause:"cancelled"}`. Tidak ada `agent_message_chunk` setelahnya.
+
+### 8.6 `session/list` dan `session/load`
+
+- `session/list {cwd}` → `{"sessions":[{"sessionId":"<session-id>","cwd":"<proj>","title":"Create an empty held.txt file",
+  "updatedAt":"2026-12-04T03:03:08+00:00","_meta":{"cognition.ai/createdAt":"2026-12-04T03:02:55.000Z","cognition.ai/hasUserMessages":true,
+  "cognition.ai/isLocked":false,"cognition.ai/lockHolderPid":null, …}}]}`. Tanpa `cwd`: semua direktori, **50 per halaman**
+  dengan `nextCursor`. `updatedAt` presisi detik. Tidak ada `sessionId` yang mengandung `/`.
+- `session/load {sessionId, cwd, mcpServers:[]}`: **semua replay datang sebelum respons**; durasi 412–508 ms untuk 4 session uji
+  kecil (9–25 update) di proses baru, didominasi startup. Session besar belum diukur (tidak memakai session nyata pengguna).
+- Replay: `user_message_chunk` (dengan `_meta["cognition.ai/timestamp"]`, `clientMessageId`), `agent_thought_chunk`, `agent_message_chunk`,
+  `tool_call`/`tool_call_update` (status akhir saja), `usage_update`, `config_option_update`, dst. **Hilang di replay:** isi diff
+  (`newText:""`, tanpa `oldText`), `rawInput.old_string/new_string/content`; `plan` muncul sebagai tool_call `todo_write`.
+  Stempel waktu asli tersedia di `_meta["cognition.ai/timestamp"]` → dipakai untuk `time.created` (fallback: sintetis monoton).
+
+## 9. Pemetaan final ACP → OpenCode (menggantikan plan §4.3–§4.5 bila berbeda)
+
+### 9.1 Prompt dan turn
+
+| ACP / app | Jembatan |
+|---|---|
+| `POST …/prompt` saat Idle | simpan pesan user (id klien) → balas `{data: InboxItem}` → `session.inbox.enqueued` → `session.execution.started` → `session.inbox.delivered` → `session/prompt` → `session.step.started` (`assistantMessageID` baru) |
+| update pertama dari agent | `session.step.first-token` (sekali per langkah) |
+| `POST …/prompt` saat sibuk (`steer` atau `queue`) | simpan ke antrean, balas InboxItem, `session.inbox.enqueued`; setelah turn berjalan selesai (`end_turn`): `session.inbox.delivered` → `session/prompt` berikutnya dalam **eksekusi yang sama** (langkah baru, tanpa `execution.started` baru). ACP tidak punya steer di tengah turn → steer diperlakukan sebagai queue (R5) |
+| `stopReason: end_turn` | tutup blok terbuka (`*.ended`) → `session.step.streamed` → `session.step.ended {finish:"stop", tokens, cost:0}` → `session.usage.updated` → bila antrean kosong: pesan `idle{outcome:"succeeded"}` di store + `session.execution.succeeded` |
+| `stopReason: cancelled` | tool terbuka → `session.tool.failed {error:{type:"aborted",message:"Step interrupted"}}`; izin tertunda → jawab `cancelled` + `permission.replied`; `session.step.failed {error:{type:"aborted",message:"Step interrupted"}}` → `idle{outcome:"interrupted"}` + `session.execution.interrupted {reason:"user"}` |
+| `refusal`, `max_tokens`, `max_turn_requests`, error JSON-RPC, agent mati | `session.step.failed {error:{type:"error",message}}` → `idle{outcome:"failed"}` + `session.execution.failed {error:{message}}` |
+| token | `usage` dari respons `session/prompt` → `tokens:{input, output, reasoning:0, cache:{read:cachedReadTokens, write:0}}`; `usage_update.size` → `limit.context` model |
+
+### 9.2 Blok streaming
+
+`agent_thought_chunk` → reasoning, `agent_message_chunk` → teks. Blok baru bila jenis berganti atau setelah tool_call;
+`ordinal` per jenis per pesan asisten mulai 0. Tulis store dulu, baru siarkan (plan §4.3).
+
+### 9.3 Tool
+
+Nama alat dipilih dari `_meta["cognition.ai/inferenceToolName"]`, fallback `kind`:
+
+| Devin | Nama OpenCode | Input | Hasil |
+|---|---|---|---|
+| `read` / kind `read` | `read` | `{path: relatif ke cwd dari rawInput.file_path / locations[0]}` | `content` teks terakhir |
+| `edit` / kind `edit` + `oldText` ada | `edit` | `{path, oldString: rawInput.old_string, newString: rawInput.new_string}` (fallback: oldText/newText penuh) | `metadata.files:[{file, patch: unified diff(oldText→newText), status:"modified", additions: linesAdded, deletions: linesRemoved}]` |
+| `write` / kind `edit` tanpa `oldText` | `write` | `{path, content: rawInput.content ?? newText}` | `metadata.files:[{…, status:"added"}]` |
+| kind `edit` dengan >1 diff | `patch` | `{}` | `metadata.files[]` satu per diff |
+| `exec` / kind `execute` | `shell` | `{command: rawInput.command, description: title}` | `content` = teks keluaran terakhir; `metadata:{status:"exited", exit: terminal_exit.exit_code}` (dibaca `crates/session-view/src/tools/mod.rs:191,281`) |
+| `search`/`grep`, `fetch` | `grep` (`pattern`), `webfetch` (`url`) | dari `rawInput` | — |
+| `todo_write` (replay) | `todowrite` | `{todos:[…]}` bila ada, else abaikan | — |
+| lainnya (`delete`, `move`, `think`, `switch_mode`, `other`) | nilai `kind` | `rawInput` apa adanya | — |
+
+Urutan event: `tool_call` → `session.tool.input.started {id, name}` → `session.tool.input.ended {text: JSON input}` →
+`session.tool.called {id, input}`; `in_progress` dengan konten → `session.tool.progress` (metadata penuh);
+`completed` → kirim ulang `session.tool.called` bila input berubah → `session.tool.success {content, metadata}`;
+`failed` → `session.tool.failed {error:{type: rejected? "aborted" : "error", message: teks konten}}`.
+Patch: generator unified diff kecil di jembatan (format `--- a/<file>\n+++ b/<file>\n@@ …` sudah cukup; app mem-parse hunk).
+
+### 9.4 Plan
+
+`plan.entries[{content, status}]` → tool sintetis `todowrite` `input:{todos:[{content, status}]}`; `called` + `success` sekaligus,
+satu tool baru tiap update `plan` (yang dibaca app hanya yang Completed, `features/timeline-extras/src/todos.rs:93-110`).
+
+### 9.5 Izin
+
+| Langkah | Jembatan |
+|---|---|
+| `session/request_permission` | ambil tool_call tersimpan → `permission.asked {id:"per_…", sessionID, action: nama tool (§9.3), resources: [command] untuk shell / [path] untuk file, save: ada opsi allow_always ? ["*"] : absen, metadata: edit/write → {files:[…]}, source:{type:"tool", messageID, id: call_…}}` |
+| `POST …/reply {decision}` | `once` → opsi kind `allow_once`; `always` → opsi **pertama** ber-kind `allow_always` (Devin: `allow_session`), fallback `allow_once`; `reject` → opsi kind `reject_once`, fallback `reject_always`, fallback outcome `cancelled`. Balas 204, lalu `permission.replied {requestID, reply}` |
+| turn berakhir / cancel saat tertunda | jawab `{"outcome":{"outcome":"cancelled"}}`, `permission.replied {reply:"reject"}`; hapus dari `GET …/permission` |
+
+### 9.6 Session dan ID
+
+- Peta persisten di disk: `ses_… ↔ sessionId ACP` (dua arah) + metadata (cwd, title, created, updated).
+- Session baru dari app: `ses_` dari klien. Session dari `session/list`: `ses_` sintetis **deterministik** dari
+  `_meta.createdAt` (format descending) + hash `sessionId`, disimpan di peta.
+- `GET /api/session` → `session/list` tanpa `cwd`, ikuti `nextCursor` (50/halaman), gabung dengan session yang dibuat jembatan;
+  `updatedAt` ISO → ms; `projectID` = id proyek dari cwd; `location.directory` = `cwd`.
+- `GET …/message`: dari store jembatan bila ada; bila belum: `session/load` (replay hanya ke store, tidak disiarkan),
+  serialisasi satu load sekaligus, hasil di-cache di disk. Prefetch boot (K15) bisa memicu beberapa load → antre, dan halaman
+  yang belum siap dibalas `{data:[]}` + `session.updated`-tidak-ada → app membaca ulang saat dibuka (diverifikasi Fase 3).
+- `/api/project`: satu proyek per cwd unik dari peta + session list (`id` = hash stabil dari path, `canonical` = path).
+- `/api/location?location[directory]=d` → `{directory:d, project:{id, directory:d, canonical:d}}`; tanpa query: direktori kerja jembatan.
+
+## 10. Spike alias exe dan titik masuk
+
+- **`resolve_program`** (`apps/desktop/src/plugin_host/services/process.rs:21-44`): hanya `"opencode"` yang di-resolve khusus
+  (ke CLI sidecar); program lain dikembalikan apa adanya dengan `login_env()` sebagai env dasar, lalu dicari di `PATH`.
+  Alias `"opencode-desktop"` → `std::env::current_exe()` cukup ditambah sebagai cabang kedua di fungsi ini (sebelum fallback),
+  dengan `prefix_args: []` dan `base_env` dari `login_env()` (supaya `devin` di `PATH` login shell ditemukan oleh jembatan).
+  `keepStdin` sudah ada di layanan proses (`crates/opencode-plugin-runtime/src/process/service.rs:154`, `process/mod.rs:307`).
+- **`run_native`** (`apps/desktop/src/lib.rs:326-460`): mode CLI yang sudah ada (`askpass::run_if_asked` :353,
+  `plugin_host::types::from_args` :363, `genui::skill::maybe_cli` :366) semuanya sebelum `storage::start()` (:375) dan
+  single-instance (:381). Cabang `--acp-bridge` diletakkan **tepat setelah `askpass::run_if_asked()`** (sebelum `init_features`):
+  sebelumnya hanya ada `commit_pages_on_demand`, `launch::trace::begin`, `telemetry::launched` (hanya menyimpan `Instant`) dan
+  `attach_console` (Windows) — aman untuk proses jembatan. Exe tipis Windows ikut karena masuk lewat `run_native`.
+- **Drive untuk verifikasi:** `OPENCODE_DRIVE=<nama> DRIVE_REGISTRY_DIR=<dir> RUNE_DIRS_ROOT=<dir> OPENCODE_SERVER_PASSWORD=<pw>
+  opencode-desktop --server http://127.0.0.1:<port> --directory <proj>` dengan manifest
+  `{"endpoints":{"ui":"ws://127.0.0.1:<port>"},"viewport":{"cols":1280,"rows":800},"display":{"scale":1,"theme":"dark"}}`;
+  klien WebSocket tanpa header `Origin`, `simulation.handshake` lalu `ui.snapshot`/`ui.focus`/`ui.type`/`ui.enter`/`ui.captureImage`.
+  Untuk server plugin (Fase 3) skenario yang sama dijalankan tanpa `--server`.
+
+## 11. Keputusan untuk reviewer
+
+- **R1 — ID session lama:** beri `ses_` sintetis ke semua session ACP (rekomendasi, K13) atau pakai slug Devin apa adanya
+  (lebih sederhana, tapi pencarian Home/switcher/mention tidak mengenalinya)?
+- **R2 — Langkah per turn:** satu pesan asisten per turn (plan) atau pecah langkah baru tiap `agent_thought_chunk` yang datang
+  setelah tool selesai (lebih mirip OpenCode, judul aktivitas per langkah)? Rekomendasi: satu per turn di Fase 1–2.
+- **R3 — Penyimpanan transkrip:** jembatan menyimpan transkrip lengkapnya sendiri di disk (rekomendasi, K14; perlu folder data
+  jembatan, mis. `<data app>/acp-bridge/`), atau terima diff hilang untuk session yang dibuka ulang?
+- **R4 — Rewind (Stop sebelum output):** app memanggil `revert/stage`+`revert/commit`. Jembatan cukup menyembunyikan pesan dari
+  store (riwayat Devin tetap memuat prompt itu) atau balas 404 supaya app tidak me-rewind? Rekomendasi: sembunyikan dari store
+  + komentar bahwa riwayat agent tidak ikut mundur.
+- **R5 — Steer:** ACP tidak bisa menyisipkan pesan di tengah turn; jembatan memperlakukan steer sebagai queue (terkirim setelah
+  `end_turn`). Devin mengiklankan `_meta["cognition.ai/midTurnPrompts"]` (ekstensi privat) — tidak dipakai di MVP. Setuju?
+- **R6 — Mode Devin:** biarkan `accept-edits` (edit tanpa izin, K11) atau set mode `ask`/lainnya lewat `session/set_mode` agar
+  edit juga lewat dock? Rekomendasi: biarkan bawaan; mode bisa jadi pilihan di Fase 4.
+- **R7 — Stub 404 vs bentuk kosong:** untuk `client-mcp` (WebSocket), `experimental/flag`, `rpc/experimental.browser/*` dipakai 404;
+  sisanya bentuk kosong. Dipastikan saat app terhubung ke jembatan di Fase 1.
