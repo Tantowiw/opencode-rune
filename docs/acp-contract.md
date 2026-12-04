@@ -1,6 +1,6 @@
 # Kontrak jembatan ACP → API OpenCode (hasil Fase 0)
 
-Status: **Fase 0 direview (LANJUT DENGAN PERUBAHAN), keputusan R1–R8 dan koreksi review sudah dimasukkan** · Branch: `feat/acp-client` · Acuan Fase 1–3 bersama `docs/acp-plan.md` (rev 2).
+Status: **Fase 0 direview (LANJUT DENGAN PERUBAHAN), keputusan R1–R11 dan koreksi review sudah dimasukkan** · Branch: `feat/acp-client` · Acuan Fase 1–3 bersama `docs/acp-plan.md` (rev 2).
 Bila dokumen ini bertentangan dengan plan, dokumen ini yang berlaku (bagian 1 merangkum koreksinya).
 
 Semua payload di bawah adalah rekaman nyata yang disamarkan: direktori proyek uji → `<proj>`, folder sementara → `<tmp>`,
@@ -506,7 +506,7 @@ satu tool baru tiap update `plan` (yang dibaca app hanya yang Completed, `featur
   klien WebSocket tanpa header `Origin`, `simulation.handshake` lalu `ui.snapshot`/`ui.focus`/`ui.type`/`ui.enter`/`ui.captureImage`.
   Untuk server plugin (Fase 3) skenario yang sama dijalankan tanpa `--server`.
 
-## 11. Keputusan review Fase 0
+## 11. Keputusan review Fase 0 dan Fase 1
 
 - **R1 — ID session:** semua session ACP memakai `ses_` sintetis (bagian 9.6), format persis `ids.rs`, deterministik.
 - **R2 — Langkah:** satu pesan asisten per turn.
@@ -521,6 +521,19 @@ satu tool baru tiap update `plan` (yang dibaca app hanya yang Completed, `featur
   untuk `client-mcp`, `experimental/flag`, `rpc/experimental.browser/*`.
 - **R8 — Daftar session:** `session/list` tanpa `cwd`, hanya `hasUserMessages:true`, maks 500; `isLocked` tampil, prompt ditolak
   dengan error jelas; `session/close` saat keluar/hapus; kunci diuji di Fase 3.
+- **R9 — Hapus session (Fase 3):** `DELETE /api/session/:id` menghapus juga di agent (`session/delete`, Devin mengiklankan
+  `sessionCapabilities.delete`). App sudah mengonfirmasi dan memberi Undo 8 s sebelum mengirim DELETE
+  (`features/session-menu/src/delete.rs:1-10`), jadi DELETE yang sampai adalah keputusan akhir. Pengaman: session `isLocked` → 409
+  tanpa hapus; session yang berjalan/dimuat → cancel, `session/close`, lalu `session/delete`; gagal atau tidak didukung → 5xx
+  (app mengembalikan session dengan toast gagal), tanpa jatuh diam-diam ke "lupakan"; tombstone di peta tetap dipakai.
+  Sampai Fase 3, perilaku Fase 1 (lupakan + `session/close`) berlaku.
+- **R10 — Clippy:** error `scripts/clippy.sh` lama di crate lain (408 di Fase 1, mis. `browser-pane`, `browser-policy`,
+  `surfaces/browser`) ditangani di luar branch ini. Patokan per fase: `cargo clippy -p acp-bridge --all-targets -- -D warnings`
+  bersih; nol error clippy di file `apps/desktop` yang disentuh (grep path di keluaran `clippy.sh`); jumlah error `clippy.sh`
+  tidak naik dari baseline 408 (dicatat di `docs/acp-progress.md` tiap fase). Dicek terpisah apakah `main` upstream juga merah
+  dengan toolchain 1.99.1.
+- **R11 — Izin sebelum Fase 2:** `session/request_permission` dijawab `reject_once` otomatis (fallback `reject_always`, lalu
+  `cancelled`) sebagai batasan sementara yang tercatat; Fase 2 dimulai dari dock izin agar masa ini singkat.
 
 ## 12. Catatan tambahan dari review
 
