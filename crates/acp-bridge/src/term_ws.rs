@@ -5,55 +5,26 @@
 //! `controller_changed`, `title_changed`, `exited`); a gone terminal closes with 4404 before
 //! `attached`, as the official server does. In: binary frames of `input_protocol=1` (`term`).
 //!
-//! One thread reads the socket's bytes and the connection's thread runs the WebSocket, woken by
-//! one channel for both the client's bytes and the terminal's output, so it never polls.
+//! Two threads: the reader decodes the client's frames and hands their input straight to the
+//! terminal, so keys never wait behind output; the connection's thread sends, pulling output from
+//! its own position when poked ([`crate::term::Wake`]), so a slow client holds only itself back.
 
-use std::collections::VecDeque;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::sync::mpsc;
+use std::sync::mpsc::{self, Sender};
 
 use tungstenite::protocol::frame::CloseFrame;
 use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::protocol::{Role, WebSocket};
-use tungstenite::{Error, Message};
+use tungstenite::Message;
 
-use crate::term::{Attach, Terminals, Wake};
-
-/// Largest binary frame a replay is cut into.
-const CHUNK: usize = 64 * 1024;
+use crate::term::{Attach, Pull, Slot, Term, Terminals, Wake};
 
 /// The terminal a request upgrades to, when it is a connect.
 pub fn target(method: &str, segments: &[String]) -> Option<String> {
     match segments {
         [api, exp, pp, id, connect] if method == "GET" && api == "api" && exp == "experimental" && pp == "persistent-pty" && connect == "connect" => Some(id.clone()),
         _ => None,
-    }
-}
-
-/// The socket's bytes: what the reader thread handed over, then the stream to write to.
-struct Pipe {
-    incoming: VecDeque<u8>,
-    out: TcpStream,
-}
-
-impl Read for Pipe {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.incoming.is_empty() {
-            return Err(io::ErrorKind::WouldBlock.into());
-        }
-        let n = self.incoming.read(buf)?;
-        Ok(n)
-    }
-}
-
-impl Write for Pipe {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.out.write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.out.flush()
     }
 }
 
@@ -66,82 +37,147 @@ pub struct Connect {
     pub takeover: bool,
 }
 
+/// The sending side: writes only.
+struct Out(TcpStream);
+
+impl Read for Out {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::WouldBlock.into())
+    }
+}
+
+impl Write for Out {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// The reading side: what was read with the request's head first, then the socket. What it
+/// writes (a pong, a close reply) goes to the sending side to send between frames.
+struct In {
+    early: io::Cursor<Vec<u8>>,
+    socket: TcpStream,
+    send: Sender<Wake>,
+}
+
+impl Read for In {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.early.read(buf)? {
+            0 => self.socket.read(buf),
+            n => Ok(n),
+        }
+    }
+}
+
+impl Write for In {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.send.send(Wake::Raw(buf.to_vec())).map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Answers the upgrade (`key` is `Sec-WebSocket-Key`) and runs the socket until either side ends.
-pub fn serve(reader: BufReader<TcpStream>, mut out: TcpStream, key: &str, terms: &Terminals, c: &Connect) {
+/// `early` is what was read past the request's head; `slot` is the socket's place, held till then.
+pub fn serve(socket: TcpStream, early: Vec<u8>, key: &str, terms: &Terminals, c: &Connect, slot: Slot<'_>) {
     let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
     let head = format!("HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {accept}\r\n\r\n");
+    let Ok(mut out) = socket.try_clone() else { return };
     if out.write_all(head.as_bytes()).and_then(|()| out.flush()).is_err() {
         return;
     }
-    let early: VecDeque<u8> = reader.buffer().iter().copied().collect();
-    let mut socket = reader.into_inner();
-    let Ok(writer) = out.try_clone() else { return };
+    let mut ws = WebSocket::from_raw_socket(Out(out), Role::Server, None);
     let (tx, rx) = mpsc::channel();
-    let client = tx.clone();
-    let spawned = std::thread::Builder::new().name("acp-pty-socket".into()).spawn(move || {
-        socket.set_read_timeout(None).ok();
-        let mut buf = vec![0u8; 16 * 1024];
-        while let Ok(n @ 1..) = socket.read(&mut buf) {
-            if client.send(Wake::Client(buf[..n].to_vec())).is_err() {
-                return;
-            }
-        }
-        client.send(Wake::ClientGone).ok();
-    });
-    if spawned.is_err() {
-        return;
-    }
-    let mut ws = WebSocket::from_raw_socket(Pipe { incoming: early, out: writer }, Role::Server, None);
-    match terms.attach(&c.pty, &c.attachment, c.cursor, c.observer, c.takeover, tx) {
+    match terms.attach(&c.pty, &c.attachment, c.observer, c.takeover, tx.clone()) {
         Attach::Gone => close(&mut ws, 4404),
-        Attach::Live { attached, replay } => {
-            let sent = ws.send(Message::text(attached)).is_ok()
-                && replay.chunks(CHUNK).all(|chunk| ws.send(Message::binary(chunk.to_vec())).is_ok())
-                && ws.send(Message::text(r#"{"type":"replay_complete"}"#)).is_ok();
-            if sent {
-                run(&mut ws, &rx, terms, c);
+        Attach::Live { term, serial, attached, poked } => {
+            let (reads, socket_read) = (term.clone(), socket.try_clone());
+            let reader = socket_read.ok().and_then(|socket| {
+                std::thread::Builder::new().name("acp-pty-socket".into()).spawn(move || read(&reads, serial, In { early: io::Cursor::new(early), socket, send: tx })).ok()
+            });
+            if reader.is_some() {
+                let mut sent = c.cursor;
+                let started = ws.send(Message::text(attached)).is_ok() && drain(&mut ws, &term, &mut sent) && ws.send(Message::text(r#"{"type":"replay_complete"}"#)).is_ok();
+                if started {
+                    run(&mut ws, &rx, &term, &mut sent, &poked);
+                }
             }
-            terms.detach(&c.pty, &c.attachment);
+            term.detach(serial);
         }
     }
-    out.shutdown(Shutdown::Both).ok();
+    socket.shutdown(Shutdown::Both).ok();
+    drop(slot);
 }
 
-fn run(ws: &mut WebSocket<Pipe>, rx: &mpsc::Receiver<Wake>, terms: &Terminals, c: &Connect) {
-    for wake in rx {
-        let sent = match wake {
-            Wake::Bytes(bytes) => ws.send(Message::binary(bytes)),
-            Wake::Text(text) => ws.send(Message::text(text)),
-            Wake::Close(code) => return close(ws, code),
-            Wake::ClientGone => return,
-            Wake::Client(bytes) => {
-                ws.get_mut().incoming.extend(bytes);
-                loop {
-                    match ws.read() {
-                        Ok(Message::Binary(frame)) => terms.frame(&c.pty, &c.attachment, &frame),
-                        Ok(Message::Close(_)) => {
-                            ws.flush().ok();
-                            return;
-                        }
-                        Ok(_) => {}
-                        Err(Error::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(_) => return,
-                    }
-                }
-                // A pong or a close reply the reads queued.
-                match ws.flush() {
-                    Err(Error::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
-                    other => other,
-                }
+/// The reader: the client's frames until it closes or the socket ends.
+fn read(term: &Term, serial: u64, input: In) {
+    let send = input.send.clone();
+    let mut ws = WebSocket::from_raw_socket(input, Role::Server, None);
+    loop {
+        match ws.read() {
+            Ok(Message::Binary(frame)) => term.frame(serial, &frame),
+            Ok(Message::Close(_)) => {
+                ws.flush().ok();
+                break;
             }
+            // A ping's pong goes out through `In`.
+            Ok(_) => drop(ws.flush()),
+            Err(_) => break,
+        }
+    }
+    send.send(Wake::ClientGone).ok();
+}
+
+fn run(ws: &mut WebSocket<Out>, rx: &mpsc::Receiver<Wake>, term: &Term, sent: &mut u64, poked: &std::sync::atomic::AtomicBool) {
+    for wake in rx {
+        let ok = match wake {
+            Wake::Poke => {
+                poked.store(false, std::sync::atomic::Ordering::Release);
+                drain(ws, term, sent)
+            }
+            // A message comes after the output written before it.
+            Wake::Text(text) => drain(ws, term, sent) && ws.send(Message::text(text)).is_ok(),
+            Wake::Close(code) => {
+                drain(ws, term, sent);
+                return close(ws, code);
+            }
+            Wake::Raw(bytes) => ws.get_mut().0.write_all(&bytes).is_ok(),
+            Wake::ClientGone => return,
         };
-        if sent.is_err() {
+        if !ok {
             return;
         }
     }
 }
 
-fn close(ws: &mut WebSocket<Pipe>, code: u16) {
+/// Sends the output from `sent` on; false when the socket failed.
+fn drain(ws: &mut WebSocket<Out>, term: &Term, sent: &mut u64) -> bool {
+    loop {
+        let result = match term.pull(*sent) {
+            Pull::UpToDate => return true,
+            Pull::Bytes(bytes) => {
+                *sent += bytes.len() as u64;
+                ws.send(Message::binary(bytes))
+            }
+            Pull::Behind { reset, tail } => {
+                *sent = tail;
+                ws.send(Message::text(reset))
+            }
+        };
+        if result.is_err() {
+            return false;
+        }
+    }
+}
+
+fn close(ws: &mut WebSocket<Out>, code: u16) {
     ws.close(Some(CloseFrame { code: CloseCode::from(code), reason: "".into() })).ok();
     ws.flush().ok();
 }

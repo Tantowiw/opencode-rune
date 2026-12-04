@@ -95,6 +95,7 @@ name = "acp-bridge"
 version = "0.0.1"
 dependencies = [
  "base64 0.22.1",
+ "getrandom 0.2.17",
  "portable-pty",
  "serde_json",
  "signal-hook",

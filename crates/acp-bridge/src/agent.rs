@@ -21,7 +21,7 @@ use crate::bridge::Event;
 use crate::rpc::RpcError;
 
 /// Variables the agent must not inherit.
-const SECRETS: [&str; 2] = ["OPENCODE_ACP_PASSWORD", "OPENCODE_SERVER_PASSWORD"];
+pub const SECRETS: [&str; 2] = ["OPENCODE_ACP_PASSWORD", "OPENCODE_SERVER_PASSWORD"];
 
 /// What the agent's threads send the loop.
 pub enum Incoming {

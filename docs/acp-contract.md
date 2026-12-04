@@ -577,7 +577,7 @@ Tab Terminal di session jembatan. Bentuk kawat diambil dari klien app karena sum
 | Rute | Jawaban |
 |---|---|
 | `GET /api/experimental/session/:sid/terminal` | `{data:[Info]}` |
-| `POST /api/experimental/session/:sid/terminal` `{title, cwd?, command?, args, env, size?}` | `{data:Info}`. Tanpa `command`: `$SHELL -l` (Windows: `%COMSPEC%`). Ada `TERM=xterm-256color` dan `COLORTERM=truecolor`. Maksimal 64 terminal. |
+| `POST /api/experimental/session/:sid/terminal` `{title, cwd?, command?, args, env, size?}` | `{data:Info}`. Tanpa `command`: shell pertama dari `GET /api/config/shell` (Windows: pwsh, powershell, Git Bash, cmd; selain itu `$SHELL -l`). Ada `TERM=xterm-256color` dan `COLORTERM=truecolor`; rahasia jembatan dihapus dari env. Maksimal 32 terminal dan 48 socket. |
 | `PUT /api/experimental/persistent-pty/:id` `{title: str\|null}` | `{data:Info}`. `null` mengembalikan judul awal. Event socket `title_changed`. |
 | `DELETE /api/experimental/persistent-pty/:id` | 204. Shell dimatikan, socket ditutup 4404. |
 | `GET …/:id/snapshot` | `{data:{info, checkpoint}}`. `checkpoint` berisi `""` selama `head == 0`. |
@@ -585,7 +585,7 @@ Tab Terminal di session jembatan. Bentuk kawat diambil dari klien app karena sum
 | `GET …/:id/connect?ticket&cursor&attachment_id&role=observer\|takeover=true&input_protocol=1` (upgrade) | Socket. Tanpa `Authorization`, karena tiket adalah satu-satunya kredensial. Tiket salah atau terpakai → 401 sebelum upgrade. |
 
 - **Info:** `{id:"pty_…", sessionID, title, userTitle, cwd, status:"running"|"exited", exitCode, size:{cols,rows}, output:{head,tail}, command}`.
-- **Output:** disimpan mentah hingga 4 MB. `head` adalah jumlah byte yang sudah dibuang, `tail = head + panjang`. Tanpa emulator VT, replay berasal dari byte mentah. Setelah ada byte yang dibuang, `checkpoint` berisi sisa output yang dipotong di batas baris.
+- **Output:** model pull. Tiap socket mengirim dari posisinya sendiri saat di-poke, sehingga klien lambat hanya menahan dirinya sendiri. Socket yang tertinggal dari `head` mendapat reset `resized` dengan checkpoint. Output disimpan mentah hingga 4 MB. `head` adalah jumlah byte yang sudah dibuang, `tail = head + panjang`. Tanpa emulator VT, replay berasal dari byte mentah. Setelah ada byte yang dibuang, `checkpoint` berisi sisa output yang dipotong di batas baris.
 - **Socket keluar:**
   - urutannya `attached {role, inputProtocol:1, info}`, lalu replay biner dari `cursor`, lalu `replay_complete`, lalu output live;
   - pesan kendali: `resized {cols, rows, checkpoint}` (≤ 256 KB terakhir, karena klien mereset layar), `controller_changed {attachmentID|null}`, `title_changed`, dan `exited {exitCode}` yang diikuti close 1000;
@@ -595,6 +595,7 @@ Tab Terminal di session jembatan. Bentuk kawat diambil dari klien app karena sum
   - input dari selain pengendali dibuang, dan observer tidak pernah mengendalikan;
   - ukuran baru dari pengendali → PTY di-resize, lalu `resized` disiarkan.
 - **Pengendali:** `takeover=true`, atau attachment pertama, menjadi pengendali. Saat pengendali lepas, `controller_changed null` dikirim.
-- **Umur terminal:** shell hidup bersama jembatan. Session dihapus → terminalnya diakhiri. Jembatan keluar → semua shell diakhiri. Terminal tidak bertahan setelah app di-restart, berbeda dengan server resmi yang hidup terpisah.
+- **Kueri terminal:** dijawab jembatan (`term::answers`): DA1, DSR 5n, dan CPR di Windows (ConPTY). Klien membuang jawaban emulatornya sendiri.
+- **Umur terminal:** shell yang keluar langsung hilang dari daftar, dan token atau snapshot berikutnya mendapat 404, karena app menutup tab tanpa DELETE. Shell hidup bersama jembatan. Session dihapus → terminalnya diakhiri. Jembatan keluar → semua shell diakhiri. Terminal tidak bertahan setelah app di-restart, berbeda dengan server resmi yang hidup terpisah.
 - **Event SSE** `persistent-pty.*` tidak dikirim: app sudah menambah tab dari jawaban POST (`features/terminal-surface/src/calls.rs:255-272`).
 - **Crate:** `portable-pty 0.9` (PTY Unix dan ConPTY Windows, dengan `unsafe` di dalam crate itu, sehingga jembatan tetap `forbid(unsafe_code)`) dan `tungstenite 0.28` (handshake ditulis sendiri lewat `derive_accept_key`).

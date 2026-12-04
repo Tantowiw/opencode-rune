@@ -541,3 +541,40 @@ Regresi lolos (fase2, fase21, fase3, fixes4, files25, alur UI Add project → ch
 - Terminal tidak bertahan setelah app di-restart, karena jembatan hidup bersama app.
 - Tanpa emulator VT, judul dari shell (OSC) tidak dibaca; tab memakai "Terminal N" atau nama dari pengguna.
 - Checkpoint saat resize atau buffer terpotong berupa output mentah, jadi bisa terlihat sedikit berbeda sampai shell menggambar ulang.
+
+### Review Fase 5 dan perbaikannya (4 Des 2026)
+
+Review independen menemukan 4 masalah High, 6 Medium dan 11 Low. Semua kecuali satu diperbaiki di `term.rs` dan `term_ws.rs`, yang kini disusun ulang:
+
+- **H1 (terminal yang keluar tidak pernah dibuang):** shell yang keluar kini dibuang dari daftar (`forget`) dan PTY-nya dilepas. App memang menutup tab tanpa DELETE; token atau snapshot berikutnya mendapat 404, yang dibaca klien sebagai "exited".
+- **H2 dan M4 (kueri terminal tak dijawab):** `answers` menjawab DA1 (`CSI c`), DSR (`CSI 5n`), dan di Windows CPR (`CSI 6n`, yang ditanyakan ConPTY saat mulai karena `INHERIT_CURSOR`). Kueri yang terpotong di antara dua kali baca tetap terlihat (`carry`).
+- **H3 (handle PTY tak pernah dilepas):** handle PTY (`Pty`) kini hanya ada di `Life::Running`. Saat keluar atau berakhir, handle dilepas (`Effect::Release`). Thread pembaca dan penunggu hanya memegang `Weak`, sehingga ConPTY tertutup dan pembacanya berhenti.
+- **H4 (tanpa backpressure, Ctrl+C tertahan):** output kini memakai model pull. Output disimpan di `VecDeque`, tiap socket mengirim dari posisinya sendiri saat di-*poke* (paling banyak satu poke tertunda per socket), dan socket yang tertinggal mendapat reset `resized` dengan checkpoint. Input klien didekode di thread pembaca socket, sehingga tidak antre di belakang output.
+- **M1 (checkpoint mulai di tengah escape sequence):** checkpoint kini selalu disejajarkan ke batas baris saat ada byte yang hilang.
+- **M2 (pemangkasan output mahal):** `VecDeque` memangkas dari depan tanpa memindahkan 4 MB.
+- **M3 (socket menghabiskan slot HTTP):** socket mengembalikan slot HTTP saat upgrade dan punya batas sendiri, `MAX_SOCKETS` 48. Batas terminal kini 32.
+- **M5 (bukan state machine eksplisit):** `Life {Running{pty, control, attachments}, Exited{code}}` dengan satu `step(&mut State, given, Event) -> Vec<Effect>`. `Control {Nobody, Held}` dan `Title {Given, User}` menggantikan field ganda. Efeknya (Tell/Close/Resize/Input/Release) dijalankan di luar lock.
+- **M6 (input hilang saat tak ada pengendali):** saat tidak ada pengendali, frame pertama dari non-observer mengambil kendali.
+- **Low:**
+  - L1: rahasia dihapus dari env shell (`agent::SECRETS`);
+  - L2: tiket dari `getrandom`;
+  - L3: resize di luar lock, dan sisi grid dibatasi ≤ 1000;
+  - L5: child dimatikan saat spawn gagal;
+  - L6: `EINTR` diulang;
+  - L7: batas terminal dicek dan dimasukkan di bawah satu lock;
+  - L8: `Gate::Closed` setelah `end_all`;
+  - L9: `GET /api/config/shell` (Windows: pwsh, powershell, Git Bash, cmd; selain itu `$SHELL`), dipakai juga sebagai shell default;
+  - L10: socket dikunci dengan serial jembatan;
+  - L11: tertangani oleh reset `Behind`.
+- **Tidak diubah, L4:** pembunuhan di Unix hanya memakai SIGHUP dari portable-pty. Setelah H3, master ditutup saat berakhir, sehingga shell tetap menerima SIGHUP. Program yang sengaja mengabaikan HUP (`nohup`) dibiarkan hidup, seperti di terminal biasa.
+
+**Verifikasi ulang:**
+- clippy `acp-bridge` bersih dan guardrails 11/11.
+- Uji protokol: semua yang sebelumnya lolos tetap lolos, ditambah:
+  - terminal yang sudah keluar hilang dari daftar (token dan snapshot 404);
+  - DA1 dijawab (`da-len=8`);
+  - banjir `cat /dev/urandom | base64` (8 MB dalam 1,5 detik) lalu Ctrl+C: prompt kembali dalam **53 ms**, RSS jembatan 31 MB;
+  - 5 kali attach ulang berturut-turut;
+  - `/api/config/shell` → `[{zsh, /bin/zsh}]`.
+- Uji UI ulang: terminal berjalan, lalu `exit` menutup tabnya.
+- Windows (H2, ConPTY) belum diuji di mesin Windows.

@@ -114,8 +114,7 @@ pub fn serve(listener: TcpListener, guard: Arc<Guard>, tx: Sender<Event>) -> std
             }
             let (guard, tx, count) = (guard.clone(), tx.clone(), open.clone());
             let spawned = std::thread::Builder::new().name("acp-http-conn".into()).spawn(move || {
-                connection(stream, &guard, &tx);
-                count.fetch_sub(1, Ordering::SeqCst);
+                connection(stream, &guard, &tx, &count);
             });
             if spawned.is_err() {
                 // The thread never ran, so it never gave its place back.
@@ -126,28 +125,38 @@ pub fn serve(listener: TcpListener, guard: Arc<Guard>, tx: Sender<Event>) -> std
     Ok(())
 }
 
-fn connection(stream: TcpStream, guard: &Guard, tx: &Sender<Event>) {
+/// Serves one connection, then gives its place under [`MAX_CONNECTIONS`] back (a terminal socket
+/// gives it back as it upgrades: sockets have their own limit, `term`).
+fn connection(stream: TcpStream, guard: &Guard, tx: &Sender<Event>, count: &AtomicUsize) {
+    let upgraded = serve_connection(stream, guard, tx, count);
+    if !upgraded {
+        count.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// True when it became a terminal socket (its place already given back).
+fn serve_connection(stream: TcpStream, guard: &Guard, tx: &Sender<Event>, count: &AtomicUsize) -> bool {
     stream.set_nodelay(true).ok();
     stream.set_write_timeout(Some(WRITE_TIMEOUT)).ok();
-    let Ok(read_half) = stream.try_clone() else { return };
+    let Ok(read_half) = stream.try_clone() else { return false };
     let mut reader = BufReader::new(read_half);
     let mut out = stream;
     loop {
         let head = match read_head(&mut reader) {
             Head::Lines(lines) => lines,
-            Head::Closed => return,
+            Head::Closed => return false,
             Head::TooLarge => {
                 write(&mut out, Response::error(431, "Request head too large"), true).ok();
-                return;
+                return false;
             }
         };
         let Some(parsed) = parse_head(&head) else {
             write(&mut out, Response::error(400, "Malformed request"), true).ok();
-            return;
+            return false;
         };
         if !host_allowed(parsed.header("host"), guard.port) {
             write(&mut out, Response::error(403, "Host not allowed"), true).ok();
-            return;
+            return false;
         }
         // A terminal's socket carries no Authorization: its single-use ticket, minted behind the
         // password, is its pass (`crates/opencode-kit/src/persistent_pty.rs:168-191`).
@@ -155,13 +164,13 @@ fn connection(stream: TcpStream, guard: &Guard, tx: &Sender<Event>) {
             let upgrade = parsed.header("upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket"));
             let Some(key) = parsed.header("sec-websocket-key").filter(|_| upgrade).map(str::to_owned) else {
                 write(&mut out, Response::error(400, "Expected a WebSocket upgrade"), true).ok();
-                return;
+                return false;
             };
             let q = |k: &str| parsed.query.iter().find(|(name, _)| name == k).map(|(_, v)| v.as_str());
-            if !guard.terms.redeem(q("ticket").unwrap_or(""), &pty) {
+            let Some(slot) = guard.terms.redeem(q("ticket").unwrap_or(""), &pty) else {
                 write(&mut out, Response::error(401, "Unauthorized"), true).ok();
-                return;
-            }
+                return false;
+            };
             let attachment = q("attachment_id").filter(|a| !a.is_empty()).map_or_else(|| crate::ids::ascending("att"), str::to_owned);
             let connect = crate::term_ws::Connect {
                 pty,
@@ -170,42 +179,44 @@ fn connection(stream: TcpStream, guard: &Guard, tx: &Sender<Event>) {
                 observer: q("role") == Some("observer"),
                 takeover: q("takeover") == Some("true"),
             };
-            crate::term_ws::serve(reader, out, &key, &guard.terms, &connect);
-            return;
+            count.fetch_sub(1, Ordering::SeqCst);
+            let early = reader.buffer().to_vec();
+            crate::term_ws::serve(out, early, &key, &guard.terms, &connect, slot);
+            return true;
         }
         // The body (if any) is never read for an unauthorized request: the connection closes.
         if !authorized(parsed.header("authorization"), &guard.password) {
             write(&mut out, Response::error(401, "Unauthorized"), true).ok();
-            return;
+            return false;
         }
         let body = match read_body(&mut reader, &parsed) {
             Body::Read(body) => body,
             Body::TooLarge => {
                 write(&mut out, Response::error(413, "Request body too large"), true).ok();
-                return;
+                return false;
             }
-            Body::Failed => return,
+            Body::Failed => return false,
         };
         let close = parsed.close;
         let request = Request { method: parsed.method, segments: parsed.segments, query: parsed.query, body, capabilities: parsed.capabilities };
         // Disk and git reads that touch no session state stay off the event loop (`files`).
         if let Some(response) = crate::files::serve(&guard.home, &request).or_else(|| guard.terms.serve(&guard.home, &request)) {
             if write(&mut out, response, close).is_err() || close {
-                return;
+                return false;
             }
             continue;
         }
         let (reply, answer) = mpsc::channel();
         if tx.send(Event::Http(request, reply)).is_err() {
-            return;
+            return false;
         }
-        let Ok(response) = answer.recv() else { return };
+        let Ok(response) = answer.recv() else { return false };
         if let Response::Sse(frames) = response {
             stream_events(&mut out, &frames);
-            return;
+            return false;
         }
         if write(&mut out, response, close).is_err() || close {
-            return;
+            return false;
         }
     }
 }
