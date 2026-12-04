@@ -57,7 +57,7 @@ impl Bridge {
                 }
             }
             ("POST", ["api", "session", sid, "prompt"]) => self.admit(sid, &req.json()),
-            ("POST", ["api", "session", sid, "interrupt"]) => self.interrupt(sid),
+            ("POST", ["api", "session", sid, "interrupt"]) => self.interrupt(sid, req.q("resume") == Some("true")),
             // One agent and one model: switching is a no-op that must still succeed
             // (`crates/opencode-kit/src/client.rs:428-454`).
             ("POST", ["api", "session", sid, "agent" | "model" | "background"]) => self.known(sid, Response::Empty(204)),

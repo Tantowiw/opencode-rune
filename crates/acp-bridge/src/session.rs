@@ -102,24 +102,32 @@ pub enum Revert {
     Staged { message: String },
 }
 
-/// Whether queued prompts (`delivery: "queue"`) may go (the inbox, state machine 8). Steers
-/// always go when the session can take one; after a Stop, queued prompts stay parked until a run
-/// ends on its own (`crates/opencode-kit/src/client.rs:484-490`, `resume=true`).
+/// Which waiting prompts may go (the inbox, state machine 8). After a Stop with `resume=true`
+/// steers go on and queued prompts (`delivery: "queue"`) stay parked until a run ends on its own;
+/// after a Stop without it nothing goes until the user sends again
+/// (`crates/opencode-kit/src/client.rs:484-490`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gate {
     Open,
     Parked,
+    Halted,
 }
 
 pub enum GateEvent {
-    Stopped,
+    Stopped { resume: bool },
     RunSucceeded,
+    RunFailed,
+    /// A new prompt arrived.
+    Admitted,
 }
 
 pub fn step_gate(gate: &mut Gate, event: GateEvent) {
-    *gate = match event {
-        GateEvent::Stopped => Gate::Parked,
-        GateEvent::RunSucceeded => Gate::Open,
+    *gate = match (*gate, event) {
+        (_, GateEvent::Stopped { resume: true }) => Gate::Parked,
+        (_, GateEvent::Stopped { resume: false }) => Gate::Halted,
+        (_, GateEvent::RunSucceeded) => Gate::Open,
+        (Gate::Halted, GateEvent::Admitted) => Gate::Parked,
+        (gate, GateEvent::RunFailed | GateEvent::Admitted) => gate,
     };
 }
 
@@ -160,9 +168,15 @@ impl Session {
         self.messages_mut()?.iter_mut().find(|m| m["id"] == id)
     }
 
-    /// The next prompt to send: the first steer, else the first queued prompt while the gate is open.
+    /// The next prompt to send, as the gate allows: the first steer, else the first queued prompt.
     pub fn next_item(&self) -> Option<usize> {
-        self.inbox.iter().position(|i| i["delivery"] != "queue").or_else(|| (self.gate == Gate::Open).then(|| self.inbox.iter().position(|i| i["delivery"] == "queue")).flatten())
+        let steer = || self.inbox.iter().position(|i| i["delivery"] != "queue");
+        let queued = || self.inbox.iter().position(|i| i["delivery"] == "queue");
+        match self.gate {
+            Gate::Open => steer().or_else(queued),
+            Gate::Parked => steer(),
+            Gate::Halted => None,
+        }
     }
 
     /// Whether a run is going: a turn, or prompts waiting on a create or load to send them.

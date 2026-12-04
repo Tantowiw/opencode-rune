@@ -123,7 +123,15 @@ pub fn step(turn: &mut Turn, event: TurnEvent) -> Vec<TurnEffect> {
             fx.push(TurnEffect::Finished { live, finish: Finish::Interrupted });
             (Turn::Idle, fx)
         }
-        (Turn::Prompting(mut live) | Turn::Streaming(mut live) | Turn::Cancelling { mut live, .. }, TurnEvent::Ended { rpc, finish }) if live.rpc == rpc => {
+        (Turn::Prompting(mut live) | Turn::Streaming(mut live), TurnEvent::Ended { rpc, finish }) if live.rpc == rpc => {
+            let mut fx = close(&mut live);
+            fx.push(TurnEffect::Finished { live, finish });
+            (Turn::Idle, fx)
+        }
+        // A turn that was being cancelled ended interrupted, even when the agent finished it
+        // (`end_turn`) before it saw the cancel; a failure is still a failure.
+        (Turn::Cancelling { mut live, .. }, TurnEvent::Ended { rpc, finish }) if live.rpc == rpc => {
+            let finish = if finish == Finish::Succeeded { Finish::Interrupted } else { finish };
             let mut fx = close(&mut live);
             fx.push(TurnEffect::Finished { live, finish });
             (Turn::Idle, fx)

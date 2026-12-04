@@ -53,6 +53,7 @@ impl Bridge {
         let item = json!({ "id": id, "sessionID": sid, "time": { "created": ids::now_ms() }, "type": "user", "payload": payload, "delivery": delivery });
         if let Some(s) = self.sessions.get_mut(sid) {
             s.inbox.push(item.clone());
+            session::step_gate(&mut s.gate, GateEvent::Admitted);
         }
         self.emit("session.inbox.enqueued", sid, true, json!({ "inboxID": id, "sessionID": sid, "item": { "type": "user", "payload": payload, "delivery": delivery } }));
         // A session whose last load failed tries again for a new prompt.
@@ -222,7 +223,12 @@ impl Bridge {
         }
         self.emit("session.usage.updated", sid, false, json!({ "sessionID": sid, "cost": 0, "tokens": tokens }));
         if let Some(s) = self.sessions.get_mut(sid) {
-            session::step_gate(&mut s.gate, if finish == Finish::Interrupted { GateEvent::Stopped } else { GateEvent::RunSucceeded });
+            // A stop set the gate when it was asked (`interrupt`).
+            match finish {
+                Finish::Succeeded => session::step_gate(&mut s.gate, GateEvent::RunSucceeded),
+                Finish::Failed(_) => session::step_gate(&mut s.gate, GateEvent::RunFailed),
+                Finish::Interrupted => {}
+            }
         }
         let more = self.sessions.get(sid).is_some_and(|s| s.next_item().is_some() && matches!(s.link, Link::Active));
         if finish == Finish::Succeeded && more && self.agent.ready() {
@@ -256,18 +262,20 @@ impl Bridge {
         self.pump(sid);
     }
 
-    /// `POST …/interrupt`: `{interrupted}` says whether anything was stopped. A turn is
-    /// cancelled; steers waiting on a create or load are withdrawn.
-    pub fn interrupt(&mut self, sid: &str) -> Response {
+    /// `POST …/interrupt[?resume=true]`: `{interrupted}` says whether anything was stopped. A
+    /// turn is cancelled; steers waiting on a create or load are withdrawn. `resume` decides
+    /// whether waiting steers go on afterwards ([`session::Gate`]).
+    pub fn interrupt(&mut self, sid: &str, resume: bool) -> Response {
         let Some(s) = self.sessions.get_mut(sid) else { return Response::error(404, "Session not found") };
         if s.turn.stoppable() {
+            session::step_gate(&mut s.gate, GateEvent::Stopped { resume });
             self.turn_event(sid, TurnEvent::Cancel { deadline: Instant::now() + CANCEL_DEADLINE });
             return Response::ok(json!({ "interrupted": true }));
         }
         if s.turn.idle() && matches!(s.link, Link::Creating(_) | Link::Loading(_)) {
             let withdrawn: Vec<String> = s.inbox.iter().filter(|i| i["delivery"] != "queue").filter_map(|i| i["id"].as_str().map(str::to_owned)).collect();
             s.inbox.retain(|i| i["delivery"] == "queue");
-            session::step_gate(&mut s.gate, GateEvent::Stopped);
+            session::step_gate(&mut s.gate, GateEvent::Stopped { resume });
             for id in &withdrawn {
                 self.emit("session.inbox.cancelled", sid, true, json!({ "sessionID": sid, "inboxID": id }));
             }
