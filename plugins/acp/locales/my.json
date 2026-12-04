@@ -6,5 +6,7 @@
   "error.healthTimeout": "ACP တံတား {{timeout}} စက္ကန့်အတွင်း မတုံ့ပြန်ပါ",
   "error.settleTimeout": "{{name}} {{timeout}} စက္ကန့်အတွင်း မစတင်ပါ",
   "agent.devin": "Devin",
-  "row.detail": "Agent Client Protocol မှတစ်ဆင့် Devin CLI"
+  "agent.omp": "omp",
+  "row.detail.devin": "Agent Client Protocol မှတစ်ဆင့် Devin CLI",
+  "row.detail.omp": "Agent Client Protocol မှတစ်ဆင့် omp"
 }

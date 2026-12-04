@@ -6,5 +6,7 @@
   "error.healthTimeout": "ຂົວ ACP ບໍ່ຕອບພາຍໃນ {{timeout}} ວິນາທີ",
   "error.settleTimeout": "{{name}} ບໍ່ເລີ່ມພາຍໃນ {{timeout}} ວິນາທີ",
   "agent.devin": "Devin",
-  "row.detail": "Devin CLI ຜ່ານ Agent Client Protocol"
+  "agent.omp": "omp",
+  "row.detail.devin": "Devin CLI ຜ່ານ Agent Client Protocol",
+  "row.detail.omp": "omp ຜ່ານ Agent Client Protocol"
 }

@@ -20,7 +20,7 @@ module.exports = plugin.defineWindow((ctx) => {
             ]);
             const copy = ui.col({ grow: 1, shrink: true, minW: 0, gap: 6 }, [
                 name,
-                ui.text(I18n.T("row.detail"), { size: 11, weight: "regular", lineHeight: 11, color: "text-muted" }),
+                ui.text(I18n.T(`row.detail.${props.id}`), { size: 11, weight: "regular", lineHeight: 11, color: "text-muted" }),
             ]);
             const indicator = props.health != null ? ui.serverIndicator({ health: props.health }) : ui.serverIndicator({ connecting: true });
             return ui.row({ key: `acp-row-${props.id}`, w: "full", gap: 10, align: "center" }, [indicator, copy]);

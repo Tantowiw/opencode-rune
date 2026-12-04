@@ -6,5 +6,7 @@
   "error.healthTimeout": "Пули ACP дар {{timeout}} с ҷавоб надод",
   "error.settleTimeout": "{{name}} дар {{timeout}} с оғоз нашуд",
   "agent.devin": "Devin",
-  "row.detail": "Devin CLI тавассути Agent Client Protocol"
+  "agent.omp": "omp",
+  "row.detail.devin": "Devin CLI тавассути Agent Client Protocol",
+  "row.detail.omp": "omp тавассути Agent Client Protocol"
 }

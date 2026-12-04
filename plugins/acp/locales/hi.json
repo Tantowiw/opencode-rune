@@ -6,5 +6,7 @@
   "error.healthTimeout": "ACP ब्रिज ने {{timeout}} सेकंड में जवाब नहीं दिया",
   "error.settleTimeout": "{{name}} {{timeout}} सेकंड में शुरू नहीं हुआ",
   "agent.devin": "Devin",
-  "row.detail": "Agent Client Protocol के ज़रिए Devin CLI"
+  "agent.omp": "omp",
+  "row.detail.devin": "Agent Client Protocol के ज़रिए Devin CLI",
+  "row.detail.omp": "Agent Client Protocol के ज़रिए omp"
 }

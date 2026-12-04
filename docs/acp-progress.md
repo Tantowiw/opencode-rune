@@ -508,3 +508,64 @@ Regresi lolos (fase2, fase21, fase3, fixes4, files25, alur UI Add project → ch
 - `dev` di fork disamakan dengan `upstream/dev`, lalu `feat/acp-client` digabung ke `dev` lewat PR.
 
 **Sinkron rutin berikutnya:** `git fetch upstream && git checkout dev && git merge upstream/dev && git push origin dev`. Perubahan fork ini sebagian besar file baru (`crates/acp-bridge`, `plugins/acp`, `docs/acp-*`) ditambah 3 edit kecil (`apps/desktop/src/lib.rs`, `launch/acp_bridge.rs` + `launch/mod.rs`, `plugin_host/services/process.rs`), jadi konflik jarang. Setelah merge, periksa endpoint baru yang dipakai app (`git diff <lama>..upstream/dev | grep '"/api/'`) dan jalankan uji regresi.
+
+## Fase omp — agent ACP kedua — 4 Des 2026
+
+- **Status:** selesai, menunggu review. Branch `feat/acp-omp` (worktree terpisah) dari `feat/acp-client` `4bf59e78`.
+  Plan: `~/.opencode/plan/acp-omp.md` rev 2 (review Mythos 5.2 High: approve with changes; keputusan D1–D6 ikut rekomendasi).
+- **Kontrak:** `docs/acp-contract.md` §13 (O1–O13), dari rekaman JSON-RPC langsung ke `omp acp` 19.0.1.
+
+### Yang dibangun
+
+| Bagian | Isi |
+|---|---|
+| Izin sebelum call (O4) | omp mengirim `session/request_permission` **sebelum** `tool_call`. Call dibuat dari `params.toolCall` (seperti `tool_call`), jadi dock menampilkan jenis (`shell`/`edit`) dan resource (perintah, path) serta `source`. Operasi file tanpa `kind` (pindah/hapus di dalam edit) dengan `locations` → `edit` (`permission.rs`) |
+| Penolakan (O8) | `AskState::Replied { decision }`: call yang ditolak di dock gagal sebagai `aborted` walau agent tidak menandainya (`permission::refused`, `stream.rs`) |
+| Tool omp (O5–O7) | Nama tool dari `name`; kode keluar dari `rawOutput.details.exitCode`; `failed` dengan kode keluar → selesai dengan `exit` (seperti bash OpenCode) (`tools.rs`) |
+| Replay (O12) | Batas pesan user dari `messageId` bila tanpa `clientMessageId`; waktu dihitung dari pembuatan session (`Replay::since`, `LinkEvent::Send { since }`), bukan 1970 |
+| Daftar (O11) | `created` dari UUIDv7 id omp (`ids::uuid7_ms`), jadi id `ses_` stabil walau `updatedAt` berubah |
+| Probe katalog (O13) | Agent tanpa `delete`: probe ditutup (`session/close`) dan dicatat di `Bridge::probes` (disimpan di peta, tidak ikut dibersihkan seperti tombstone, tidak pernah didaftarkan); probe yang sempat terbaca daftar dilupakan (`forget`) saat jawabannya tiba |
+| Error agent (O2) | `data.details` menggantikan "Internal error" (omp: "No model selected. Use /login, …") (`rpc.rs`) |
+| Judul | `--acp-bridge --title <nama> -- <perintah>` (`launch/acp_bridge.rs`): "omp", bukan "Omp" |
+| Plugin | `plugins/acp/agents.js` (Devin, omp) dipakai kedua half; `app.js` satu runner per agent (state machine `machine.js`, jembatan, antrean dispatch sendiri); `init.js` keterangan per agent (`row.detail.<id>`); 63 locale (`agent.omp`, `row.detail.devin`, `row.detail.omp`) |
+
+### Verifikasi
+
+**Jembatan + omp asli (HTTP, data terisolasi, `--max-cost 2`):**
+- `/acp/status` `ready`; `/api/model` 30 model omp, default `omp/anthropic/claude-opus-5-5`; agent `default`, `plan`.
+- Prompt baca + edit + tulis + shell `exit 3`: dock `{action: shell, resources: ["echo ok && sh -c 'exit 3'"], source}`;
+  part `read`, `edit {path, oldString, newString}` (diff utuh), `write {path, content}`, `shell` `completed` dengan `exit: 3`.
+- Pindah file di dalam edit: dock `{action: edit, resources: ["notes.txt"]}`; Reject → part `error` `aborted`
+  "Tool call rejected by user (edit)".
+- Hapus saat izin menunggu: 501 "omp can't delete sessions", izin **tetap** menunggu; Stop → `tool.failed → permission.replied
+  → step.failed → execution.interrupted`.
+- Tanpa kredensial: `session.execution.failed` dengan pesan omp "No model selected. Use /login, …".
+- Session buatan klien omp sendiri: terdaftar dengan waktu pembuatan dari UUIDv7; dibuka → replay 3 pesan user terpisah,
+  waktu 2026-12-04, tool `read`/`shell` completed, shell yang izinnya dibatalkan `error`.
+- Probe: tercatat di `probes`, tidak terdaftar (setelah perbaikan race, lihat di bawah).
+
+**App ujung ke ujung (Drive, `RUNE_DIRS_ROOT` terisolasi):** dua jembatan + `devin acp` + `omp acp` berjalan; Home menampilkan
+**Devin** dan **omp** (badge ACP); Settings › Servers dua baris ("omp over the Agent Client Protocol"); Add project di omp →
+draft `Default · omp / Claude Opus 5.5 · High` → prompt shell → dock "shell / echo from-omp && sh -c 'exit 3'" → Allow once →
+"Ran 1 command", jawaban "done-omp"; quit → tidak ada proses tersisa.
+
+**Regresi Devin (jembatan):** 244 model, default Fusion; prompt → "pong"; hapus → 204 (hilang dari Devin); tidak ada proses tersisa.
+
+**Gerbang:** `cargo clippy -p acp-bridge --all-targets -- -D warnings` bersih; nol diagnostik clippy di `launch/acp_bridge.rs` dan
+`plugin_host/services/process.rs`; `scripts/guardrails.sh` 11/11; build `dev-fast` lolos.
+
+### Ditemukan saat uji
+
+- **Race probe ↔ daftar:** daftar lengkap yang terbaca sebelum session probe ada membuang tombstone-nya, lalu jembatan berikutnya
+  mendaftarkan probe sebagai session kosong di folder home. Diperbaiki dengan `Bridge::probes` (terpisah dari tombstone).
+- `--session-dir` omp tidak mengisolasi `session/list`/`session/load` (kontrak §13): uji replay memakai penyimpanan omp biasa.
+  Semua session uji (proyek scratch dan probe di `~/.omp/agent/sessions/-`) dihapus sesudahnya.
+
+### Batasan dan masalah terbuka
+
+- omp tidak mengirim judul lewat ACP: session omp tampil "Untitled session" (Devin mengirim `session_info_update.title`).
+- Tanpa MCP (D6); sign-in hanya di terminal omp; session omp tidak bisa dihapus dari app (D2: 501 + toast); tidak ada penanda
+  session terbuka di TUI omp; mode `always-ask` omp tidak didukung.
+- Biaya (`usage_update.cost`, kumulatif USD) dan ukuran konteks omp (`size` 1 000 000) belum dipakai: biaya 0, konteks 262 144.
+- Satu session probe kosong tertinggal di riwayat omp pengguna (folder home) pada start pertama tanpa katalog.
+- Steering asli omp (`_meta.steering`) belum dipakai: susulan saat sibuk tetap menunggu turn selesai.

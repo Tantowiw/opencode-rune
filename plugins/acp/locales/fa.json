@@ -6,5 +6,7 @@
   "error.healthTimeout": "پل ACP ظرف {{timeout}} ثانیه پاسخ نداد",
   "error.settleTimeout": "{{name}} ظرف {{timeout}} ثانیه شروع نشد",
   "agent.devin": "Devin",
-  "row.detail": "Devin CLI از طریق Agent Client Protocol"
+  "agent.omp": "omp",
+  "row.detail.devin": "Devin CLI از طریق Agent Client Protocol",
+  "row.detail.omp": "omp از طریق Agent Client Protocol"
 }

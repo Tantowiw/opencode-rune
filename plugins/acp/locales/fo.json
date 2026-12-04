@@ -6,5 +6,7 @@
   "error.healthTimeout": "ACP-brúgvin svaraði ikki innan {{timeout}} s",
   "error.settleTimeout": "{{name}} byrjaði ikki innan {{timeout}} s",
   "agent.devin": "Devin",
-  "row.detail": "Devin CLI gjøgnum Agent Client Protocol"
+  "agent.omp": "omp",
+  "row.detail.devin": "Devin CLI gjøgnum Agent Client Protocol",
+  "row.detail.omp": "omp gjøgnum Agent Client Protocol"
 }
