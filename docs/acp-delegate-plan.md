@@ -1,6 +1,6 @@
 # Plan: Delegasi ke agent ACP lewat MCP (orchestrator → Devin / omp / Pi)
 
-Status: **rev 1: menunggu persetujuan.** Belum ada kode. Branch: `feat/acp-delegate` (dari `feat/acp-terminal`).
+Status: **rev 2 (peran yang dapat dikonfigurasi, §3a): menunggu persetujuan.** Belum ada kode. Branch: `feat/acp-delegate` (dari `feat/acp-terminal`).
 
 ## 1. Tujuan
 
@@ -67,6 +67,46 @@ Semua tool kembali dalam **< 55 detik**, di bawah batas waktu tool MCP yang umum
 - Validasi: `agent`, `model`, dan `mode` harus ada di `list_agents`; `directory` harus folder yang ada. Kalau tidak, tool mengembalikan error yang menyebut pilihan yang tersedia.
 - Judul session: `title`, atau baris pertama `task`, diberi awalan `⇢ ` supaya mudah dikenali di sidebar.
 
+## 3a. Peran (rev 2, terinspirasi orchestration Orca)
+
+Orca (`stablyai/orca`, `orca.dev/docs/cli/orchestration`) memakai Run → Task → Dispatch dengan worker per task (`--agent`, `--model`, `--effort`, worktree sendiri), laporan `worker_done`, escalation, dan decision gate. Peran di sana ditentukan di setiap perintah. Di sini peran **disetel sekali**: pengguna memilih agent dan model untuk tiap peran, dan orchestrator cukup menyebut perannya.
+
+- **Orchestrator:** session tempat kamu bekerja. Modelnya dipilih di composer seperti biasa, misalnya Claude Agent dengan Opus 5.5 atau Fable 5.2. Agent mana pun yang memakai MCP ini bisa menjadi orchestrator, termasuk Devin, omp, atau Pi, kalau MCP-nya didaftarkan di agent itu.
+- **Peran pekerja**, dikonfigurasi di `~/.config/opencode/agent-roles.json` (dibuat oleh tool `roles` atau oleh Settings di Fase 3):
+
+```json
+{
+  "roles": {
+    "implementer": { "agent": "devin", "model": "<id model Devin>", "effort": "high", "mode": "accept edits", "worktree": "new" },
+    "reviewer":    { "agent": "omp",   "model": "anthropic/claude-opus-5-5", "mode": "plan", "worktree": "same-as-target" },
+    "explorer":    { "agent": "pi",    "model": "anthropic/claude-haiku-4-5", "mode": null, "worktree": "current" }
+  },
+  "default_role": "implementer"
+}
+```
+
+  - Nama peran bebas. `agent`, `model`, dan `mode` divalidasi terhadap `list_agents` saat dipakai, dengan pesan berisi pilihan yang ada.
+  - Proyek bisa menimpanya lewat `<repo>/.opencode/agent-roles.json`.
+- **Reviewer** menerima diff hasil implementer dan menjawab dengan temuan. Ia berjalan dalam mode hanya baca (Plan atau Ask), di worktree implementer. Orchestrator meneruskan temuan itu ke implementer lewat `follow_up`, sehingga terbentuk siklus implement → review → perbaiki seperti di Orca.
+
+**Perubahan tool (menggantikan §3 bila berbeda):**
+
+| Tool | Perubahan |
+|---|---|
+| `roles` | **Baru.** Membaca peran yang berlaku (global dan proyek); `set` mengubah satu peran (dipakai juga oleh Settings) |
+| `delegate` | `{role? \| agent+model+mode, task, directory, worktree?: current \| new \| <path>, title?, wait_seconds?}`. `role` mengisi `agent`, `model`, `effort`, `mode`, dan `worktree`; parameter eksplisit menimpanya. `worktree: new` membuat worktree git di sebelah repo (`<repo>.worktrees/<judul>`), dan Status menyebut path dan branch-nya |
+| `review` | **Baru.** `{target_session, role?: "reviewer", focus?}`: mengambil diff dari session target (`GET …/diff`, atau `git diff` di worktree-nya), membuat session reviewer berisi diff dan task asli, lalu mengembalikan temuan sebagai **Status** dengan `reply` |
+| `wait` | Bisa menunggu **banyak** session sekaligus (`session_ids: []`) dan kembali saat salah satu berubah, seperti `orca orchestration check --wait`. Ini dasar delegasi paralel |
+
+**Penyesuaian tahapan:**
+- Fase 1 ditambah `roles` dan `delegate` dengan `role`.
+- Fase 2 ditambah `review`, `wait` untuk banyak session, dan `worktree: new`. Worktree dimajukan dari Fase 4, karena paralelisme tanpa worktree saling bentrok.
+- Fase 3 ditambah **halaman Settings "Agent roles"** (plugin `plugins/acp`, tanpa Rust): untuk tiap peran ada pemilih agent, model, mode, dan worktree, diisi dari jembatan yang berjalan.
+- Tetap tidak dibuat: DAG task dan decision gate ala Orca. Orchestrator mengurutkan task di kepalanya sendiri, dibantu skill. DAG bisa ditambahkan belakangan kalau memang diperlukan.
+
+**Keputusan tambahan:**
+- **D6, peran bawaan:** implementer Devin (model default Devin), reviewer omp (model Opus lewat akunmu), explorer Pi (model murah). Atau peran mana yang kamu inginkan.
+- **D7, tempat konfigurasi peran:** global saja, atau global ditambah per proyek.
 ## 4. State machine eksplisit (aturan `AGENTS.md`)
 
 - **Delegasi** (per session, di proses MCP): `Creating → Configuring{langkah} → Prompting → Running{sejak} → Done{Idle | Failed{pesan} | Stopped}`. Ada satu `enum` dan satu `step(&mut State, Event) -> Effects`; HTTP dikembalikan sebagai efek. State yang hilang karena MCP di-restart dibangun ulang dari jembatan (`GET /api/session/:id`, `…/permission`, `…/message`), karena jembatanlah sumber kebenarannya.
