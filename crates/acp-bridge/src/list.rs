@@ -209,17 +209,15 @@ impl Bridge {
         true
     }
 
-    /// `GET /api/session`: top-level sessions, newest first. The bridge has no archive, so
-    /// `archived=true` is empty.
+    /// `GET /api/session`: top-level sessions, newest first; `archived=true` the archived ones
+    /// (the app's Show archived, Inbox archive), otherwise the rest.
     pub fn session_list(&mut self, query: &Query) -> Response {
-        if query.archived {
-            return Response::ok(json!({ "data": [], "cursor": {} }));
-        }
         let project = query.directory.clone().map(|d| ids::project_id(&self.canonical(&d)));
         let mut list: Vec<&Session> = self
             .sessions
             .values()
             .filter(|s| s.link.acp().is_some())
+            .filter(|s| s.meta.archived.is_some() == query.archived)
             .filter(|s| project.as_ref().is_none_or(|p| s.meta.project == *p))
             .filter(|s| query.search.as_ref().is_none_or(|q| s.meta.title.to_lowercase().contains(q.as_str())))
             .collect();

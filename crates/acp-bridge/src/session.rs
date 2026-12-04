@@ -20,6 +20,8 @@ pub struct Meta {
     pub idle: Option<i64>,
     pub viewed: Option<i64>,
     pub outcome: Option<String>,
+    /// When the user archived it in the app (the agent has no archive: the bridge keeps it).
+    pub archived: Option<i64>,
     /// Another agent process holds it (`_meta["cognition.ai/isLocked"]`): listed, not promptable.
     pub locked: bool,
 }
@@ -199,7 +201,7 @@ impl Session {
     pub fn info(&self, agent: &str, catalog: Option<&crate::config::Catalog>) -> Value {
         let m = &self.meta;
         let mut time = json!({ "created": m.created, "updated": m.updated });
-        for (key, value) in [("busy", m.busy), ("idle", m.idle), ("viewed", m.viewed)] {
+        for (key, value) in [("busy", m.busy), ("idle", m.idle), ("viewed", m.viewed), ("archived", m.archived)] {
             if let Some(v) = value {
                 time[key] = v.into();
             }

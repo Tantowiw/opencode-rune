@@ -475,6 +475,7 @@ impl Bridge {
             meta.busy = entry["busy"].as_i64();
             meta.idle = entry["idle"].as_i64();
             meta.viewed = entry["viewed"].as_i64();
+            meta.archived = entry["archived"].as_i64();
             meta.outcome = entry["outcome"].as_str().map(str::to_owned);
             let transcript = if entry["owned"] == true { Transcript::Stored } else { Transcript::Absent };
             self.by_acp.insert(acp.to_owned(), id.to_owned());
@@ -523,7 +524,7 @@ impl Bridge {
                 Some(json!({
                     "id": s.id, "acp": s.acp()?, "directory": m.directory, "title": m.title,
                     "created": m.created, "updated": m.updated, "busy": m.busy, "idle": m.idle,
-                    "viewed": m.viewed, "outcome": m.outcome, "owned": s.transcript.owned(),
+                    "viewed": m.viewed, "outcome": m.outcome, "archived": m.archived, "owned": s.transcript.owned(),
                 }))
             })
             .collect();

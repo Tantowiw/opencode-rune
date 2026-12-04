@@ -499,3 +499,12 @@ Dikerjakan langsung oleh Claude atas permintaan pengguna. Commit `a91570c7` (dan
 | **Ditemukan saat uji** | Hapus session tepat setelah jembatan menyala menjawab 501 (kemampuan agent belum diketahui): kini menunggu agent siap (\`Wait::DeleteWhenReady\`, ≤ 12 s), cek "siap" sebelum "didukung" | Hapus setelah restart → 204 |
 
 Regresi lolos (fase2, fase21, fase3, fixes4, files25, alur UI Add project → chat → restart → riwayat). Prompt uji memakai model default Devin (Fusion GPT) agar tidak menyentuh kuota Devin pengguna.
+
+## Sinkron upstream, arsip, dan merge ke `dev` — 4 Des 2026
+
+- `upstream/dev` (21 commit, termasuk pin Rune `e04d8e99`, fitur arsip/Unarchive di sidebar dan switcher, revert Justified text) digabung ke `feat/acp-client` **tanpa konflik**.
+- Upstream kini memakai `GET /api/session?archived=true` (Show archived) dan Unarchive. Jembatan mendukung arsip: `PATCH /api/session/:id {archived}` disimpan di peta (`Meta.archived`, `time.archived`), event `session.archived` / `session.unarchived`, daftar arsip terpisah dari daftar biasa. Diuji: arsip → pindah ke daftar arsip; unarchive → kembali.
+- Regresi setelah merge: fase2, fase3, alur UI (Add project → chat → restart → riwayat) lolos; guardrails 11/11; clippy `acp-bridge` bersih.
+- `dev` di fork disamakan dengan `upstream/dev`, lalu `feat/acp-client` digabung ke `dev` lewat PR.
+
+**Sinkron rutin berikutnya:** `git fetch upstream && git checkout dev && git merge upstream/dev && git push origin dev`. Perubahan fork ini sebagian besar file baru (`crates/acp-bridge`, `plugins/acp`, `docs/acp-*`) ditambah 3 edit kecil (`apps/desktop/src/lib.rs`, `launch/acp_bridge.rs` + `launch/mod.rs`, `plugin_host/services/process.rs`), jadi konflik jarang. Setelah merge, periksa endpoint baru yang dipakai app (`git diff <lama>..upstream/dev | grep '"/api/'`) dan jalankan uji regresi.

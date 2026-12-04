@@ -198,6 +198,17 @@ impl Bridge {
         if let Some(title) = body["title"].as_str() {
             self.rename(sid, title);
         }
+        // Archive and Unarchive (`crates/opencode-kit/src/session_ops.rs:54-62`): kept by the bridge,
+        // announced as the server does (`session.archived` / `session.unarchived`).
+        if let Some(archived) = body["archived"].as_bool()
+            && let Some(s) = self.sessions.get_mut(sid)
+            && s.meta.archived.is_some() != archived
+        {
+            s.meta.archived = archived.then(ids::now_ms);
+            self.save_map_now();
+            let ty = if archived { "session.archived" } else { "session.unarchived" };
+            self.emit(ty, sid, true, json!({ "sessionID": sid }));
+        }
         self.sessions.get(sid).map_or_else(|| Response::error(404, "Session not found"), |s| Response::ok(json!({ "data": s.info(&self.name, crate::config::known(&self.catalog)) })))
     }
 
