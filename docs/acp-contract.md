@@ -446,10 +446,17 @@ Nama alat dipilih dari `_meta["cognition.ai/inferenceToolName"]`, fallback `kind
 | `todo_write` (replay) | `todowrite` | `{todos:[…]}` bila ada, else abaikan | — |
 | lainnya (`delete`, `move`, `think`, `switch_mode`, `other`) | nilai `kind` | `rawInput` apa adanya | — |
 
-Urutan event: `tool_call` → `session.tool.input.started {id, name}` → `session.tool.input.ended {text: JSON input}` →
-`session.tool.called {id, input}`; `in_progress` dengan konten → `session.tool.progress` (metadata penuh);
-`completed` → kirim ulang `session.tool.called` bila input berubah → `session.tool.success {content, metadata}`;
-`failed` → `session.tool.failed {error:{type: rejected? "aborted" : "error", message: teks konten}}`.
+Urutan event: `tool_call` → `session.tool.input.started {id, name}` → (saat jalan) `session.tool.called {id, input}` (input
+dikirim **sekali**; `input.ended` tidak dikirim karena app tidak membacanya; `called` diulang hanya bila input tool yang sedang
+jalan berubah) → `session.tool.progress` (hanya shell, keluaran) → `session.tool.success {content, metadata}` /
+`session.tool.failed {error:{type: ditolak? "aborted" : "error", message}}`. `tool_call_update` untuk id yang tidak dikenal
+diabaikan; part baru untuk tool yang sudah selesai ditulis langsung dengan status akhirnya; tool yang masih terbuka saat
+`end_turn` ditutup Completed, saat Stop gagal `Step interrupted`.
+
+Batas ukuran *(Fase 2.1)*: teks apa pun dalam satu part ≤ 256 KB (isi file `write`, teks penuh `edit`; lebih → potongan
+`rawInput` bila muat, selain itu hanya `{path}`); input tool per pesan asisten ≤ 4 MiB (sesudahnya hanya `path`/`command`/
+`url`/`pattern`, ≤ 1 KB); keluaran tool ≤ 256 KB; satu halaman pesan ≤ 16 MiB (minimal satu pesan), di bawah batas baca app
+32 MiB (`crates/opencode-kit/src/client/http.rs:26`). Diff penuh dibuang dari memori setelah tool selesai.
 Tidak ada generator unified diff di jembatan *(keputusan review)*.
 
 ### 9.4 Plan
@@ -461,9 +468,10 @@ satu tool baru tiap update `plan` (yang dibaca app hanya yang Completed, `featur
 
 | Langkah | Jembatan |
 |---|---|
-| `session/request_permission` | ambil tool_call tersimpan → `permission.asked {id:"per_…", sessionID, action: nama tool (§9.3), resources: [command] untuk shell / [path] untuk file, save: ada opsi allow_always ? ["*"] : absen, source:{type:"tool", messageID, id: call_…}}`. Tanpa `message`/`metadata`, seperti rekaman OpenCode (§4.4); dengan keduanya dock menampilkan perintah dua kali *(Fase 2)* |
-| `POST …/reply {decision}` | `once` → opsi kind `allow_once`; `always` → opsi **pertama** ber-kind `allow_always` (Devin: `allow_session`), fallback `allow_once`; `reject` → opsi kind `reject_once`, fallback outcome `cancelled` (**tanpa** `reject_always`, R11). Balas 204, lalu `permission.replied {requestID, reply}` |
-| turn berakhir / cancel saat tertunda | jawab `{"outcome":{"outcome":"cancelled"}}`, `permission.replied {reply:"reject"}`; hapus dari `GET …/permission` |
+| `session/request_permission` | ambil tool_call tersimpan → `permission.asked {id:"per_…", sessionID, action: nama tool (§9.3), resources: dari **semua** part (`command` / `url` / `pattern` / `path`, string kosong dibuang; fallback `_meta.editableCommand`), save: hanya bila pemilih "always" menemukan opsi → ["*"], source:{type:"tool", messageID, id: call_…}}`. Shell/file tanpa `message`/`metadata` seperti rekaman OpenCode (§4.4); aksi lain membawa `metadata.input` = `rawInput` (`crates/opencode-kit/src/model/pending.rs:89-94`). Datang saat turn sedang dibatalkan → langsung `cancelled` *(Fase 2.1)* |
+| `POST …/reply {decision}` | `once` → opsi kind `allow_once`; `always` → **hanya** `optionId` dari allowlist berurutan `["allow_session", "allow_always"]` (tidak pernah `…global…`/`…bypass…`), tidak ada → seperti `once`; `reject` → opsi kind `reject_once`, fallback outcome `cancelled` (**tanpa** `reject_always`, R11). Balas 204, lalu `permission.replied {requestID, reply}`; izin yang sudah tidak menunggu → 404 *(Fase 2.1)* |
+| Stop (cancel) | **saat itu juga**, per izin yang menunggu: tool-nya `session.tool.failed`, lalu `{"outcome":{"outcome":"cancelled"}}` ke agent + `permission.replied {reply:"reject"}`; urutan event `tool.failed → permission.replied → step.failed → execution.interrupted` *(Fase 2.1)* |
+| turn berakhir dengan izin tertunda | sama (`cancelled` + `permission.replied`) |
 
 ### 9.6 Session dan ID
 
@@ -529,7 +537,9 @@ satu tool baru tiap update `plan` (yang dibaca app hanya yang Completed, `featur
   Sampai Fase 3, perilaku Fase 1 (lupakan + `session/close`) berlaku. Syarat dari review: spike dulu nama dan semantik
   `session/delete` Devin; rantai cancel → close → delete selesai < 15 s dan idempoten; `isLocked` dibaca ulang tepat sebelum
   hapus (flag daftar bisa basi 30 s); putuskan nasib tombstone Fase 1 yang session-nya masih hidup di Devin; ingat daftar
-  (R8) memuat semua session CLI Devin pengguna, jadi ini menghapus riwayat di luar app.
+  (R8) memuat semua session CLI Devin pengguna, jadi ini menghapus riwayat di luar app. Menghapus session yang turn-nya
+  masih hidup harus lebih dulu membatalkan turn (`session/cancel`) dan menjawab setiap izin yang menunggu dengan `cancelled`
+  (+ `permission.replied`), baru `session/close` dan `session/delete` *(review Fase 2)*.
 - **R10 — Clippy:** error `scripts/clippy.sh` lama di crate lain (408 di Fase 1, mis. `browser-pane`, `browser-policy`,
   `surfaces/browser`) ditangani di luar branch ini. Patokan per fase: `cargo clippy -p acp-bridge --all-targets -- -D warnings`
   bersih; nol error clippy di file `apps/desktop` yang disentuh (grep path di keluaran `clippy.sh`); jumlah error `clippy.sh`

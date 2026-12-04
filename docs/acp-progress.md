@@ -274,3 +274,64 @@ koreksi R11 (tanpa `reject_always`).
 
 - Plugin `plugins/acp` + alias exe, keluar saat stdin EOF / parent hilang (loop sekarang tak berakhir), `session/close` saat keluar.
 - Spike `session/delete` (R9) dan uji session terkunci sebelum implementasi.
+
+## Fase 2.1 — 4 Des 2026
+
+- **Status:** selesai. Catatan proses dari review diterima: Fase 1.1 dan Fase 2 sebelumnya digabung tanpa berhenti; fase ini
+  hanya perbaikan, lalu berhenti.
+- **Commit:**
+  - `2f71ca69` fix(acp): permission allowlist, resources and cancel; tool input limits, per-message budget, tool states carry their data
+  - `603af449` fix(acp): stop honours resume, end_turn while cancelling is interrupted, gate has a failed-run event
+  - `c44907a7` fix(acp): link carries the agent session id, agent state carries the process; tolerant transcript reads, coalesced map writes, cached git check
+  - `adea8e33` fix(acp): cap page bytes under the app's read limit; grep permission names its pattern, relative path
+  - commit laporan ini (docs(acp): Fase 2.1 report, contract R9 note and limits)
+
+### Per temuan
+
+| # | Perbaikan |
+|---|---|
+| 1 | "Always" hanya memilih `optionId` dari allowlist berurutan `["allow_session", "allow_always"]`; `save` dihitung dari pemilih yang sama; tidak ada → tidak ditawarkan, dan balasan "always" jatuh ke `allow_once` |
+| 2 | Teks part ≤ 256 KB (`write` lebih besar → `{path}`; `edit` → potongan `rawInput` bila muat, lalu `{path}`); anggaran input 4 MiB per pesan asisten (`Live.budget`, `tools::fit`), sesudahnya hanya nama ≤ 1 KB; keluaran ≤ 256 KB; input dikirim sekali (`input.ended` tidak dikirim, app tidak membacanya); `raw.diffs` dibuang setelah tool selesai; tanpa clone di `finish`. Tambahan: halaman pesan ≤ 16 MiB |
+| 3 | `resources` dari semua part (`command`/`url`/`pattern`/`path`, kosong dibuang); aksi selain shell/file membawa `metadata.input = rawInput` |
+| 4 | Stop: setiap izin yang menunggu langsung dijawab `cancelled` + `permission.replied` (tool-nya gagal lebih dulu); `request_permission` saat Cancelling langsung `cancelled`; balasan HTTP untuk izin yang tidak lagi menunggu → 404 |
+| 5 | `tool_call_update` dengan id tak dikenal diabaikan; part baru untuk tool yang sudah selesai ditulis dengan status akhirnya (`ToolState::catch_up`) |
+| 6 | Tool terbuka saat `end_turn` → Completed; urutan saat cancel `tool.failed → permission.replied → step.failed → execution.interrupted` (terverifikasi di rekaman) |
+| 7 | `end_turn` yang datang saat Cancelling → Interrupted (gate tidak dibuka) |
+| 8 | `interrupt` membaca `resume`: dengan `resume=true` gate `Parked` (steer lanjut, queue parkir), tanpa itu `Halted` (tidak ada yang jalan sampai prompt baru, `GateEvent::Admitted`) |
+| 9 | Progress hanya untuk part `shell` |
+| 10 | Transkrip dibaca dengan `read_until` + `from_slice`; baris rusak dilewati, pembacaan lanjut; dedupe O(n) dengan indeks |
+| 11 | Peta tidak lagi ditulis (dengan `sync_all`) per perubahan: ditandai `MapSave::Due` dan ditulis sekali pada tick berikutnya (≤ 0,5 s); status `.git` per proyek di-cache saat proyek dikenal |
+| 12 | `ToolState::{Pending, Running{exit}, Completed{exit}, Failed{rejected}, Cancelled}` (field `exit`/`rejected` di samping enum dihapus); `AskState::Asked{request, options}`; `GateEvent::RunFailed` terpisah (plus `Stopped{resume}` dan `Admitted`); `Link` membawa `acp` di setiap varian kecuali `Creating` (`Session.acp` dihapus, `Session::acp()` dari link); `AgentState::{Initializing, Ready, AuthRequired}{process}` (field `Option<Process>` dihapus) |
+| 13 | Kontrak R9: hapus saat turn hidup → cancel + jawab izin tertunda dulu |
+
+Yang tetap ada dan alasannya: `Option<i64>` di dalam `Running{exit}`/`Completed{exit}` adalah data (kode keluar belum/tidak
+dilaporkan), bukan penanda state; `Ask.tool` (id tool call yang ditanyakan) adalah data; `AgentEffect::Unusable{stop: Option<Process>}`
+adalah data efek (proses yang perlu dihentikan, tidak ada bila belum pernah jalan).
+
+### Verifikasi (live, data terisolasi: `RUNE_DIRS_ROOT` app dan jembatan baru)
+
+Log RPC ke agent diambil dengan pembungkus `devin` di `$TMPDIR` yang mencatat setiap baris stdin/stdout; kasus yang tidak
+bisa dipicu dari Devin asli memakai agent ACP palsu (skrip Bun di `$TMPDIR`, tidak di-commit).
+
+| Skenario | Hasil |
+|---|---|
+| Allow always (Devin asli) | Log: `{"outcome":{"outcome":"selected","optionId":"allow_session"}}` terkirim untuk opsi Devin `allow_once, allow_session, allow_always, allow_always_global, switch_bypass, reject_once` |
+| Opsi tanpa `allow_session`/`allow_always` (palsu: `allow_once, allow_always_global, switch_bypass, reject_once`) | Dock hanya Deny dan Allow once; `permission.asked` tanpa `save` |
+| Stop saat izin menunggu, lalu `POST …/reply` | Reply → **404**; log agent: `{"outcome":{"outcome":"cancelled"}}` untuk request itu (tidak ada `selected`); event `tool.failed → permission.replied → step.failed → execution.interrupted`; dock tertutup |
+| Write 1 MB (palsu) | Part `write {path}` saja; halaman pesan 1 075 byte; session dibuka ulang setelah restart jembatan + app |
+| 25 write × 200 KB dalam satu pesan (palsu) | 20 part penuh (4,1 MB), 5 terakhir `{path}` (anggaran 4 MiB) |
+| Izin webfetch (palsu) | `action: webfetch`, `resources: ["https://example.com/docs"]`, `metadata.input` = rawInput |
+| Izin grep (palsu) | Tampil dengan resource tidak kosong (setelah perbaikan urutan: `pattern` sebelum `path`, path relatif) |
+| Ulang skenario Fase 2 (Devin asli) | Todo (3 part `todowrite`, pill tampil), edit `hello.py` (kartu diff), write `new.txt` lewat tool write, izin diterima (`allow_once` di log) dan ditolak (`reject_once`, direktori tidak dibuat), Stop di tengah `sleep 40` (proses hilang, "Interrupted"), susulan saat sibuk ("Pending", lalu terkirim setelah Stop karena app mengirim `resume=true`, dijawab "OK"). Baca file: pada sesi ini Devin memilih `cat` lewat shell, bukan tool read (dipilih agent; tool read sudah terverifikasi di Fase 2) |
+| Tutup semua | `pgrep -fl "devin acp"` kosong |
+
+- `cargo clippy -p acp-bridge --all-targets -- -D warnings`: bersih. `scripts/guardrails.sh`: `ok (11/11)`. Crate 4 339 baris,
+  file terbesar 475.
+
+### Masalah terbuka
+
+- Batas 16 MiB per halaman bisa membalas lebih sedikit dari `limit` dengan `cursor.next`; riwayat lanjut lewat cursor, tetapi
+  `window_read` app menganggap halaman yang lebih pendek dari permintaan sebagai lengkap (`apps/desktop/src/session/pages/mod.rs:583`).
+  Hanya terjadi bila 12 pesan berisi > 16 MiB input tool.
+- Uji write 1 MB dan izin webfetch/grep memakai agent palsu, karena Devin asli tidak bisa diminta menghasilkannya dengan andal.
+- `metadata.input` untuk aksi non-shell/file belum terlihat di dock untuk tool Devin asli.
