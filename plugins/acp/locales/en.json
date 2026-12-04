@@ -1,0 +1,10 @@
+{
+  "source.title": "Agents (ACP)",
+  "label": "ACP",
+  "error.exited": "The ACP bridge exited (code {{code}}){{output}}",
+  "error.noPort": "The ACP bridge did not start within {{timeout}} s",
+  "error.healthTimeout": "The ACP bridge did not answer within {{timeout}} s",
+  "error.settleTimeout": "{{name}} did not start within {{timeout}} s",
+  "agent.devin": "Devin",
+  "row.detail": "Devin CLI over the Agent Client Protocol"
+}

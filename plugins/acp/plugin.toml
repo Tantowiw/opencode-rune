@@ -1,0 +1,8 @@
+#:schema ../plugin.schema.json
+id = "acp"
+name = "ACP agents"
+version = "0.1.0"
+contract = "1.1"
+description = "Coding agents that speak the Agent Client Protocol (Devin CLI) as servers: each agent's bridge started and watched, and its sign-in"
+entry = "init.js"
+app = "app.js"
