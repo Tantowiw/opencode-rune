@@ -62,8 +62,9 @@ impl Bridge {
             // (`crates/opencode-kit/src/client.rs:428-454`).
             ("POST", ["api", "session", sid, "agent" | "model" | "background"]) => self.known(sid, Response::Empty(204)),
             ("POST", ["api", "session", sid, "view"]) => self.view(sid, &req.json()),
-            ("GET", ["api", "session", sid, "permission" | "form"]) => self.known(sid, Response::ok(json!({ "data": [] }))),
-            ("POST", ["api", "session", _, "permission", _, "reply"]) => Response::error(404, "Permission request not found"),
+            ("GET", ["api", "session", sid, "permission"]) => self.permissions(sid),
+            ("GET", ["api", "session", sid, "form"]) => self.known(sid, Response::ok(json!({ "data": [] }))),
+            ("POST", ["api", "session", sid, "permission", per, "reply"]) => self.reply_permission(sid, per, &req.json()),
             ("GET", ["api", "session", sid, "inbox"]) => match self.sessions.get(*sid) {
                 Some(s) => Response::ok(json!({ "data": s.inbox })),
                 None => Response::error(404, "Session not found"),

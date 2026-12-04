@@ -21,6 +21,7 @@ mod link;
 mod list;
 mod load;
 mod payload;
+mod permission;
 mod prompt;
 mod replay;
 mod routes;
@@ -29,6 +30,7 @@ mod session;
 mod sse;
 mod store;
 mod stream;
+mod tools;
 mod turn;
 
 use std::io::Write;

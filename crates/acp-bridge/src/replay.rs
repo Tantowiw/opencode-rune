@@ -1,6 +1,7 @@
 //! The history `session/load` streams back before it answers, shaped as OpenCode's page. Devin's
 //! replay drops diffs and tool inputs (`docs/acp-contract.md` K14), so only what it keeps is
-//! shown: text, reasoning, and (from Fase 2) tool calls with the input it still carries.
+//! shown: text, reasoning, and tool calls with the input it still carries (an edit shows as its
+//! file's row without a diff).
 //!
 //! Ids are deterministic (the agent's session id and the update's position), so a session the
 //! bridge doesn't own gets the same message ids every time it is loaded: the app merges pages by
@@ -9,6 +10,7 @@
 use serde_json::{Value, json};
 
 use crate::ids;
+use crate::tools::{self, Tool, ToolEvent, ToolState};
 
 #[derive(Debug, Default)]
 pub struct Replay {
@@ -19,6 +21,8 @@ pub struct Replay {
     /// The agent's session id, the other half of each seed.
     acp: String,
     open: Open,
+    /// Tool calls of the open assistant message.
+    tools: Vec<Tool>,
 }
 
 #[derive(Debug, Default)]
@@ -62,7 +66,60 @@ impl Replay {
                     None => parts.push(if part == "text" { json!({ "type": "text", "text": text }) } else { json!({ "type": "reasoning", "text": text, "time": { "created": at, "completed": at } }) }),
                 }
             }
+            Some(kind @ ("tool_call" | "tool_call_update")) => {
+                let acp_call = update["toolCallId"].as_str().unwrap_or("").to_owned();
+                let index = self.assistant(agent, stamp);
+                let at = self.at(stamp);
+                let mut tool = match self.tools.iter().position(|t| t.acp == acp_call) {
+                    Some(i) => self.tools.remove(i),
+                    None if kind == "tool_call" => {
+                        self.minted += 1;
+                        Tool::new(&acp_call, ids::ascending_seeded("call", at, ids::fnv1a(self.acp.as_bytes(), self.minted)))
+                    }
+                    None => return,
+                };
+                tool.merge(update);
+                // Replayed diffs are empty (contract K14): without them an edit is just its row.
+                if tool.raw["diffs"].as_array().is_some_and(|d| d.iter().all(|d| d["newText"].as_str().is_none_or(str::is_empty))) {
+                    tool.raw["diffs"] = Value::Null;
+                }
+                match update["status"].as_str() {
+                    Some("completed") => drop(tools::step(&mut tool.state, ToolEvent::Complete)),
+                    Some("failed") => drop(tools::step(&mut tool.state, ToolEvent::Fail)),
+                    _ => {}
+                }
+                self.write_tool(index, &tool, at);
+                self.tools.push(tool);
+            }
             _ => {}
+        }
+    }
+
+    /// Writes `tool`'s parts into message `index` as they stand.
+    fn write_tool(&mut self, index: usize, tool: &Tool, at: i64) {
+        let Some(content) = self.messages[index]["content"].as_array_mut() else { return };
+        for (n, (name, input)) in tool.describe(&[]).into_iter().enumerate() {
+            let id = tool.part_id(n);
+            let mut state = json!({ "status": "running", "input": input });
+            match tool.state {
+                ToolState::Completed => {
+                    state["status"] = "completed".into();
+                    state["metadata"] = tool.metadata(&name, true);
+                    if !tool.output.is_empty() {
+                        state["content"] = json!([{ "type": "text", "text": tool.output }]);
+                    }
+                }
+                ToolState::Failed | ToolState::Cancelled => {
+                    state["status"] = "error".into();
+                    state["error"] = tool.error(tool.state == ToolState::Cancelled);
+                }
+                ToolState::Pending | ToolState::Running => {}
+            }
+            let part = json!({ "type": "tool", "id": id, "name": name, "executed": false, "state": state, "time": { "created": at } });
+            match content.iter_mut().find(|p| p["id"] == id.as_str()) {
+                Some(slot) => *slot = part,
+                None => content.push(part),
+            }
         }
     }
 
@@ -99,6 +156,12 @@ impl Replay {
     fn close(&mut self) {
         if let Open::Assistant { index } = self.open {
             let at = self.last;
+            // Calls the history never saw finish ended with the run.
+            for mut tool in std::mem::take(&mut self.tools) {
+                if !tools::step(&mut tool.state, ToolEvent::Cancel).is_empty() {
+                    self.write_tool(index, &tool, at);
+                }
+            }
             self.messages[index]["time"]["completed"] = at.into();
             self.messages[index]["finish"] = "stop".into();
             let idle = self.at(None);

@@ -461,8 +461,8 @@ satu tool baru tiap update `plan` (yang dibaca app hanya yang Completed, `featur
 
 | Langkah | Jembatan |
 |---|---|
-| `session/request_permission` | ambil tool_call tersimpan → `permission.asked {id:"per_…", sessionID, action: nama tool (§9.3), resources: [command] untuk shell / [path] untuk file, save: ada opsi allow_always ? ["*"] : absen, metadata: edit/write → {files:[…]}, source:{type:"tool", messageID, id: call_…}}` |
-| `POST …/reply {decision}` | `once` → opsi kind `allow_once`; `always` → opsi **pertama** ber-kind `allow_always` (Devin: `allow_session`), fallback `allow_once`; `reject` → opsi kind `reject_once`, fallback `reject_always`, fallback outcome `cancelled`. Balas 204, lalu `permission.replied {requestID, reply}` |
+| `session/request_permission` | ambil tool_call tersimpan → `permission.asked {id:"per_…", sessionID, action: nama tool (§9.3), resources: [command] untuk shell / [path] untuk file, save: ada opsi allow_always ? ["*"] : absen, source:{type:"tool", messageID, id: call_…}}`. Tanpa `message`/`metadata`, seperti rekaman OpenCode (§4.4); dengan keduanya dock menampilkan perintah dua kali *(Fase 2)* |
+| `POST …/reply {decision}` | `once` → opsi kind `allow_once`; `always` → opsi **pertama** ber-kind `allow_always` (Devin: `allow_session`), fallback `allow_once`; `reject` → opsi kind `reject_once`, fallback outcome `cancelled` (**tanpa** `reject_always`, R11). Balas 204, lalu `permission.replied {requestID, reply}` |
 | turn berakhir / cancel saat tertunda | jawab `{"outcome":{"outcome":"cancelled"}}`, `permission.replied {reply:"reject"}`; hapus dari `GET …/permission` |
 
 ### 9.6 Session dan ID

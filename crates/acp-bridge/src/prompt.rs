@@ -172,7 +172,19 @@ impl Bridge {
 
     /// The end of a turn: its step's end, then the next waiting prompt in the same run, or the
     /// run's end (`idle` message and `session.execution.*` with one shared id suffix).
-    pub fn finish(&mut self, sid: &str, live: Live, finish: Finish) {
+    pub fn finish(&mut self, sid: &str, mut live: Live, finish: Finish) {
+        // What the turn leaves open closes with it: permission requests are cancelled (the dock
+        // closes), calls still running fail as interrupted.
+        for ask in &mut live.asks {
+            let effect = crate::permission::step(ask, crate::permission::AskEvent::Cancel);
+            let (id, request) = (ask.id.clone(), ask.request.clone());
+            self.ask_effect(sid, &id, &request, effect);
+        }
+        for tool in &mut live.tools {
+            let effects = crate::tools::step(&mut tool.state, crate::tools::ToolEvent::Cancel);
+            let snapshot = tool.clone();
+            self.tool_effects(sid, &live.assistant, &snapshot, effects);
+        }
         let (now, assistant) = (ids::now_ms(), live.assistant.as_str());
         let mut settled = None;
         if let Some(m) = self.sessions.get_mut(sid).and_then(|s| s.message_mut(assistant)) {

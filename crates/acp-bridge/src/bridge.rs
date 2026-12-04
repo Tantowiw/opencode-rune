@@ -224,14 +224,7 @@ impl Bridge {
         if method != "session/request_permission" {
             return Some(rpc::error(id, -32601, "Method not found"));
         }
-        // Until Fase 2's permission dock (R11): refuse once, never "always" (that would save a
-        // rule the user never chose), else cancel. The agent marks the tool failed and goes on.
-        let options = params["options"].as_array().cloned().unwrap_or_default();
-        let pick = options.iter().find(|o| o["kind"] == "reject_once").and_then(|o| o["optionId"].as_str());
-        Some(match pick {
-            Some(option) => rpc::result(id, json!({ "outcome": { "outcome": "selected", "optionId": option } })),
-            None => rpc::result(id, json!({ "outcome": { "outcome": "cancelled" } })),
-        })
+        self.on_permission(id, params)
     }
 
     pub fn on_outcome(&mut self, id: u64, purpose: Purpose, outcome: Outcome) {

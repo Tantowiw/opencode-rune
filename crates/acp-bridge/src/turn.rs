@@ -41,7 +41,7 @@ pub enum Finish {
     Failed(String),
 }
 
-/// A running turn's data.
+/// A running turn's data, with the tool calls and permission requests that belong to it.
 #[derive(Debug)]
 pub struct Live {
     pub assistant: String,
@@ -50,6 +50,8 @@ pub struct Live {
     pub block: Block,
     texts: u32,
     reasonings: u32,
+    pub tools: Vec<crate::tools::Tool>,
+    pub asks: Vec<crate::permission::Ask>,
 }
 
 #[derive(Debug)]
@@ -87,7 +89,7 @@ pub enum TurnEffect {
 pub fn step(turn: &mut Turn, event: TurnEvent) -> Vec<TurnEffect> {
     let state = std::mem::replace(turn, Turn::Idle);
     let (next, effects) = match (state, event) {
-        (Turn::Idle, TurnEvent::Started { assistant, rpc }) => (Turn::Prompting(Live { assistant, rpc, block: Block::None, texts: 0, reasonings: 0 }), Vec::new()),
+        (Turn::Idle, TurnEvent::Started { assistant, rpc }) => (Turn::Prompting(Live { assistant, rpc, block: Block::None, texts: 0, reasonings: 0, tools: Vec::new(), asks: Vec::new() }), Vec::new()),
         (Turn::Prompting(mut live), TurnEvent::Chunk(kind)) => {
             let mut fx = vec![TurnEffect::FirstToken { assistant: live.assistant.clone() }];
             fx.extend(chunk(&mut live, kind));
@@ -159,6 +161,13 @@ fn close(live: &mut Live) -> Vec<TurnEffect> {
 
 impl Turn {
     pub fn live(&self) -> Option<&Live> {
+        match self {
+            Turn::Idle => None,
+            Turn::Prompting(l) | Turn::Streaming(l) | Turn::Cancelling { live: l, .. } => Some(l),
+        }
+    }
+
+    pub fn live_mut(&mut self) -> Option<&mut Live> {
         match self {
             Turn::Idle => None,
             Turn::Prompting(l) | Turn::Streaming(l) | Turn::Cancelling { live: l, .. } => Some(l),

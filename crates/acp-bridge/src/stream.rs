@@ -1,11 +1,13 @@
 //! The agent's `session/update`s of a live session: text and reasoning streamed into the store
-//! and out as events (`docs/acp-contract.md` §9.2), titles.
+//! and out as events (`docs/acp-contract.md` §9.2), tool calls and plans as tool parts (§9.3,
+//! §9.4), titles and usage.
 
 use serde_json::{Value, json};
 
 use crate::bridge::Bridge;
 use crate::ids;
 use crate::link::{Link, Loading};
+use crate::tools::{self, Tool, ToolEffect, ToolEvent, ToolState};
 use crate::turn::{self, Kind, TurnEffect, TurnEvent};
 
 impl Bridge {
@@ -23,13 +25,149 @@ impl Bridge {
                 let effects = turn::step(&mut s.turn, TurnEvent::Chunk(kind));
                 self.apply(sid, effects, text);
             }
-            // Tool calls are Fase 2; for now one only ends the open text block.
-            Some("tool_call") => self.turn_event(sid, TurnEvent::Output),
+            Some(kind @ ("tool_call" | "tool_call_update")) => {
+                if kind == "tool_call" {
+                    self.turn_event(sid, TurnEvent::Output);
+                }
+                let acp_call = update["toolCallId"].as_str().unwrap_or("").to_owned();
+                self.tool_update(sid, &acp_call, update);
+            }
+            Some("plan") => {
+                self.turn_event(sid, TurnEvent::Output);
+                let mut plan = Tool::new("plan", ids::ascending("call"));
+                plan.raw = json!({ "tool": "todo_write", "rawInput": tools::todos(update) });
+                self.track_tool(sid, plan, &json!({ "status": "completed" }));
+            }
+            // Devin reports no cost (contract K9): the app's session cost stays 0. Subagent
+            // contexts repeat the root's report.
+            Some("usage_update") if update["_meta"]["cognition.ai/subagent_context"].is_null() => {
+                if self.sessions.get(sid).is_some_and(|s| !s.turn.idle()) {
+                    self.emit("session.usage.updated", sid, false, json!({ "sessionID": sid, "cost": 0 }));
+                }
+            }
             Some("session_info_update") => {
                 let Some(title) = update["title"].as_str().filter(|t| !t.is_empty()) else { return };
                 self.rename(sid, title);
             }
             _ => {}
+        }
+    }
+
+    /// A `tool_call` / `tool_call_update` for agent call `acp_call` of the running turn.
+    fn tool_update(&mut self, sid: &str, acp_call: &str, update: &Value) {
+        let Some(live) = self.sessions.get_mut(sid).and_then(|s| s.turn.live_mut()) else { return };
+        let tool = match live.tools.iter().position(|t| t.acp == acp_call) {
+            Some(i) => live.tools.remove(i),
+            None => Tool::new(acp_call, ids::ascending("call")),
+        };
+        self.track_tool(sid, tool, update);
+    }
+
+    /// Takes `update` into `tool`, syncs its parts in the transcript, steps its state, and puts
+    /// it back in the running turn.
+    fn track_tool(&mut self, sid: &str, mut tool: Tool, update: &Value) {
+        tool.merge(update);
+        let dirs = self.dirs(sid);
+        let Some(assistant) = self.sessions.get(sid).and_then(|s| s.turn.live()).map(|l| l.assistant.clone()) else { return };
+        let now = ids::now_ms();
+        // New parts appear; changed inputs of a running call are said again.
+        for (n, (name, input)) in tool.describe(&dirs).into_iter().enumerate() {
+            let id = tool.part_id(n);
+            match tool.parts.get(n) {
+                None => {
+                    self.part_write(sid, &assistant, &id, |content| content.push(json!({ "type": "tool", "id": id, "name": name, "executed": false, "state": { "status": "pending", "input": input }, "time": { "created": now } })));
+                    self.emit("session.tool.input.started", sid, true, json!({ "sessionID": sid, "assistantMessageID": assistant, "id": id, "name": name }));
+                    if tool.state == ToolState::Running {
+                        self.called(sid, &assistant, &id, &input, now);
+                    }
+                    tool.parts.push((id, name, input));
+                }
+                Some((_, _, old)) if *old != input => {
+                    if tool.state == ToolState::Running {
+                        self.called(sid, &assistant, &id, &input, now);
+                    } else {
+                        self.part_state(sid, &assistant, &id, |state| state["input"] = input.clone());
+                    }
+                    tool.parts[n].2 = input;
+                }
+                Some(_) => {}
+            }
+        }
+        let event = match update["status"].as_str() {
+            Some("in_progress") => Some(ToolEvent::Run),
+            Some("completed") => Some(ToolEvent::Complete),
+            Some("failed") => Some(ToolEvent::Fail),
+            _ => None,
+        };
+        let effects = event.map(|e| tools::step(&mut tool.state, e)).unwrap_or_default();
+        self.tool_effects(sid, &assistant, &tool, effects);
+        // Live output of a running shell.
+        if tool.state == ToolState::Running && tool.output != tool.shown {
+            tool.shown = tool.output.clone();
+            for (id, name, _) in &tool.parts {
+                let metadata = tool.metadata(name, false);
+                self.part_state(sid, &assistant, id, |state| state["metadata"] = metadata.clone());
+                self.emit("session.tool.progress", sid, true, json!({ "sessionID": sid, "assistantMessageID": assistant, "id": id, "metadata": metadata }));
+            }
+        }
+        if let Some(live) = self.sessions.get_mut(sid).and_then(|s| s.turn.live_mut()) {
+            live.tools.push(tool);
+        }
+    }
+
+    /// Runs a tool's effects on its parts: store first, then the event.
+    pub fn tool_effects(&mut self, sid: &str, assistant: &str, tool: &Tool, effects: Vec<ToolEffect>) {
+        let now = ids::now_ms();
+        for effect in effects {
+            for (id, name, input) in &tool.parts {
+                match effect {
+                    ToolEffect::Called => self.called(sid, assistant, id, input, now),
+                    ToolEffect::Succeeded => {
+                        let content = if tool.output.is_empty() { json!([]) } else { json!([{ "type": "text", "text": tool.output }]) };
+                        let metadata = tool.metadata(name, true);
+                        self.part_state(sid, assistant, id, |state| {
+                            (state["status"], state["content"], state["metadata"]) = ("completed".into(), content.clone(), metadata.clone());
+                        });
+                        self.part_time(sid, assistant, id, "completed", now);
+                        self.emit("session.tool.success", sid, true, json!({ "sessionID": sid, "assistantMessageID": assistant, "id": id, "content": content, "metadata": metadata, "executed": false }));
+                    }
+                    ToolEffect::Failed | ToolEffect::Cancelled => {
+                        let error = tool.error(effect == ToolEffect::Cancelled);
+                        self.part_state(sid, assistant, id, |state| (state["status"], state["error"]) = ("error".into(), error.clone()));
+                        self.part_time(sid, assistant, id, "completed", now);
+                        self.emit("session.tool.failed", sid, true, json!({ "sessionID": sid, "assistantMessageID": assistant, "id": id, "error": error, "executed": false }));
+                    }
+                }
+            }
+        }
+    }
+
+    /// A part starts running: `input.ended` then `called` (`docs/acp-contract.md` §6).
+    fn called(&mut self, sid: &str, assistant: &str, id: &str, input: &Value, now: i64) {
+        self.part_state(sid, assistant, id, |state| (state["status"], state["input"]) = ("running".into(), input.clone()));
+        self.part_time(sid, assistant, id, "ran", now);
+        self.emit("session.tool.input.ended", sid, true, json!({ "sessionID": sid, "assistantMessageID": assistant, "id": id, "text": input.to_string() }));
+        self.emit("session.tool.called", sid, true, json!({ "sessionID": sid, "assistantMessageID": assistant, "id": id, "input": input, "executed": false }));
+    }
+
+    /// Edits the assistant message's content array (`write` gets it when the part `id` isn't there yet).
+    fn part_write(&mut self, sid: &str, assistant: &str, id: &str, write: impl FnOnce(&mut Vec<Value>)) {
+        if let Some(content) = self.sessions.get_mut(sid).and_then(|s| s.message_mut(assistant)).and_then(|m| m["content"].as_array_mut())
+            && !content.iter().any(|p| p["id"] == id)
+        {
+            write(content);
+        }
+    }
+
+    fn part_state(&mut self, sid: &str, assistant: &str, id: &str, edit: impl FnOnce(&mut Value)) {
+        if let Some(part) = self.sessions.get_mut(sid).and_then(|s| s.message_mut(assistant)).and_then(|m| m["content"].as_array_mut()).and_then(|c| c.iter_mut().find(|p| p["id"] == id)) {
+            edit(&mut part["state"]);
+        }
+    }
+
+    fn part_time(&mut self, sid: &str, assistant: &str, id: &str, key: &str, at: i64) {
+        if let Some(part) = self.sessions.get_mut(sid).and_then(|s| s.message_mut(assistant)).and_then(|m| m["content"].as_array_mut()).and_then(|c| c.iter_mut().find(|p| p["id"] == id)) {
+            part["time"][key] = at.into();
         }
     }
 
