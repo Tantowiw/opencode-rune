@@ -508,3 +508,40 @@ Regresi lolos (fase2, fase21, fase3, fixes4, files25, alur UI Add project → ch
 - `dev` di fork disamakan dengan `upstream/dev`, lalu `feat/acp-client` digabung ke `dev` lewat PR.
 
 **Sinkron rutin berikutnya:** `git fetch upstream && git checkout dev && git merge upstream/dev && git push origin dev`. Perubahan fork ini sebagian besar file baru (`crates/acp-bridge`, `plugins/acp`, `docs/acp-*`) ditambah 3 edit kecil (`apps/desktop/src/lib.rs`, `launch/acp_bridge.rs` + `launch/mod.rs`, `plugin_host/services/process.rs`), jadi konflik jarang. Setelah merge, periksa endpoint baru yang dipakai app (`git diff <lama>..upstream/dev | grep '"/api/'`) dan jalankan uji regresi.
+
+## Nama tool Devin dan mode izin (4 Des 2026, branch `fix/acp-tool-names`)
+
+Temuan saat pengguna mencoba app:
+
+**1. Skill tampil sebagai "Skill" tanpa nama.**
+- **Penyebab:** tool `skill` Devin membawa `{skill}` atau `{command:"invoke"|"search"|"list", …}`, sedangkan app membaca `input.name` (`crates/session-view/src/tools/lists.rs:253`).
+- **Perbaikan di `tools.rs describe`:**
+  - `invoke`/`{skill}` → `skill {name}` ("Loaded megaplan skill");
+  - `search` → `grep {pattern: kata kunci}`;
+  - `list` → baris generik `skills`.
+- **Tool lain ikut dipetakan:**
+  - `find_file_by_name` → `glob`
+  - `web_search` → `websearch`
+  - `code_search` → `grep`
+  - `view_image` → `read`
+  - `mcp_call_tool` → `<server>_<tool>` (hanya kalau server diketahui; saat replay Devin hanya mengirim argumen dalam).
+- **Bentuk argumen:** diambil dari riwayat Devin pengguna (`~/.local/share/devin/cli/sessions.db`, hanya baca).
+
+**2. Mode izin tidak terlihat.**
+- **Penyebab:** pemilih mode Devin sudah ada (pemilih agent), tapi:
+  - session yang dibuka ulang setelah restart dan riwayat hasil replay bertanda `agent: "devin"` dan model `devin`, sehingga composer menampilkan "Devin / Devin";
+  - label dibuat app dari id agent dengan huruf pertama dikapitalkan (`crates/session-view/src/pickers/host.rs:178`), sehingga muncul "Bypass-permissions".
+- **Perbaikan di `config.rs`, `bridge.rs`, `load.rs`:**
+  - Mode Devin ditampilkan sebagai mode izin (pilihan pengguna, mengikuti menu Claude Code). Id baru: `accept edits` (Code), `auto` (Smart), `ask`, `plan`, `bypass permissions`. Id lama (`code`, …) tetap dikenali. Devin tidak punya mode yang selalu bertanya, jadi tidak ada "Manual".
+  - Pilihan per session (model, thinking, speed, mode) disimpan di peta (`picks`) dan dibaca lagi saat boot.
+  - Yang belum diketahui jatuh ke default Devin, bukan ke nama agent.
+  - Pesan replay diberi mode dan model dari jawaban `session/load` (di `LinkEffect::Ready`).
+
+**Verifikasi:**
+- clippy `acp-bridge` bersih.
+- Dua session lama asli dimuat lewat jembatan terisolasi:
+  - nama skill terbaca ("hyperframes", "browser-harness");
+  - pencarian skill tampil sebagai pencarian;
+  - agent dan model pesan sesuai session (`bypass permissions`, `swe-2-high`), bukan `devin`.
+- **UI (Drive):** session yang dibuka ulang menampilkan "Accept edits ✓", menunya Accept edits / Auto / Ask / Plan / Bypass permissions, dan modelnya Fusion.
+- **Ganti mode** auto → plan → bypass permissions dikonfirmasi Devin, dan id lama `code` → accept edits.
