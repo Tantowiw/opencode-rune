@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::endpoint::Scope;
+
 const BACKLOG: usize = 8192;
 const HEARTBEAT: Duration = Duration::from_secs(15);
 pub const HEARTBEAT_FRAME: &[u8] = b": heartbeat\n\n";
@@ -55,6 +57,8 @@ fn step(state: &mut SubState, event: SubEvent) -> SubEffect {
 struct Subscriber {
     tx: SyncSender<Vec<u8>>,
     state: SubState,
+    /// A delegate hears only what `broadcast` is given as its hint: `{type, sessionID}` of delegations.
+    scope: Scope,
 }
 
 impl Subscriber {
@@ -75,9 +79,9 @@ pub struct Hub {
 impl Hub {
     /// A new subscriber: the receiver its connection streams from, greeted with
     /// `server.connected` and the first heartbeat.
-    pub fn subscribe(&mut self, now: Instant) -> Receiver<Vec<u8>> {
+    pub fn subscribe(&mut self, now: Instant, scope: Scope) -> Receiver<Vec<u8>> {
         let (tx, rx) = mpsc::sync_channel(BACKLOG);
-        let mut sub = Subscriber { tx, state: SubState::Connecting };
+        let mut sub = Subscriber { tx, state: SubState::Connecting, scope };
         let connected = frame(&json!({ "id": crate::ids::ascending("evt"), "type": "server.connected", "data": {} }));
         let greeted = sub.tx.try_send(connected).is_ok() && sub.tx.try_send(HEARTBEAT_FRAME.to_vec()).is_ok();
         step(&mut sub.state, if greeted { SubEvent::Greeted(now) } else { SubEvent::Failed });
@@ -86,11 +90,16 @@ impl Hub {
         rx
     }
 
-    /// Sends one event envelope to every subscriber.
-    pub fn broadcast(&mut self, envelope: &Value, now: Instant) {
-        let bytes = frame(envelope);
+    /// Sends one event envelope to every full subscriber, and `hint` (the event with no payload, `None`
+    /// when it is not about a delegation) to every delegate.
+    pub fn broadcast(&mut self, envelope: &Value, hint: Option<&Value>, now: Instant) {
+        let (full, short) = (frame(envelope), hint.map(frame));
         for sub in &mut self.subs {
-            sub.push(bytes.clone(), now);
+            match (sub.scope, &short) {
+                (Scope::Full, _) => sub.push(full.clone(), now),
+                (Scope::Delegate, Some(short)) => sub.push(short.clone(), now),
+                (Scope::Delegate, None) => {}
+            }
         }
         self.sweep();
     }

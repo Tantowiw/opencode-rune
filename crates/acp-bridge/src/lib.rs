@@ -27,6 +27,7 @@ mod list;
 mod load;
 mod payload;
 mod permission;
+mod policy;
 mod prompt;
 mod replay;
 mod routes;

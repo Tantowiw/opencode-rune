@@ -27,6 +27,8 @@ pub struct Meta {
     /// The record of a delegation (`crate::delegate`) when an orchestrator started this session:
     /// its title shows [`DELEGATED`] first, whatever the agent renames it to.
     pub delegated: Option<Value>,
+    /// The delegate token made this session (not saved: the mark follows the create at once).
+    pub delegable: bool,
 }
 
 /// What a delegation's title starts with, so the session is told from the user's own in the app.

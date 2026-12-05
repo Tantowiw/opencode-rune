@@ -7,7 +7,8 @@
 //! routes, checked on the connection thread before the files and terminal routes answer, so a
 //! program holding `endpoint.json` can start work, watch it and stop it, but can never approve a
 //! permission, read a file or run a command through the bridge. Even within that, it can only
-//! prompt, interrupt or re-pick a session the bridge marked as a delegation (`routes.rs`).
+//! prompt, interrupt, re-pick or even read a session the bridge marked as a delegation (`delegate.rs`), and
+//! pick modes only up to the user's ceiling (`policy.rs`).
 //!
 //! `<data folder>/endpoint.json` is `{port, token, name, title, bridge_version, delegate_api,
 //! one_session}`, written atomically (temporary file, then rename; 0600 on Unix, the profile folder's
@@ -47,12 +48,18 @@ pub fn new_token() -> Option<String> {
 pub fn delegate_allows(method: &str, segs: &[String]) -> bool {
     let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
     match (method, segs.as_slice()) {
-        // Reading: what the bridge is, its choices, the event stream, sessions, their messages,
-        // waiting permission requests (never answering one) and the changes git sees.
-        ("GET", ["api", "info" | "event" | "agent" | "model" | "session"] | ["acp", "status"] | ["api", "vcs", "status" | "diff"] | ["api", "session", "active"]) => true,
-        ("GET", ["api", "session", _] | ["api", "session", _, "message" | "permission" | "inbox" | "diff"] | ["api", "session", _, "message", _]) => true,
-        ("GET", ["acp", "delegate", _]) => true,
-        // Working: make a session, set its model and mode, prompt it, stop it, mark it a delegation.
+        // What the bridge is and offers, and which sessions run (ids only: a one-session agent must
+        // not be opened while the user's own turn runs).
+        ("GET", ["api", "info" | "agent" | "model"] | ["acp", "status"] | ["api", "session", "active"]) => true,
+        // The event stream, cut down to `{type, sessionID}` of delegations (`sse`).
+        ("GET", ["api", "event"]) => true,
+        // Reading a delegation: `delegate_refusal` lets only marked sessions through. No file, no git
+        // (`vcs` takes any folder and runs git there), no list of the user's sessions, no single message.
+        ("GET", ["api", "session", _] | ["api", "session", _, "message" | "permission" | "inbox" | "diff"] | ["acp", "delegate", _]) => true,
+        // The delegations alone (title and record), never the user's sessions.
+        ("GET", ["acp", "delegate"]) => true,
+        // Working: make a session, set its model and mode (within the policy ceiling, `policy`), prompt
+        // it, stop it, mark it a delegation.
         ("POST", ["api", "session"] | ["api", "session", _, "prompt" | "interrupt" | "model" | "agent"] | ["acp", "delegate", "mark"]) => true,
         _ => false,
     }
@@ -81,8 +88,11 @@ impl Published {
             "bridge_version": env!("CARGO_PKG_VERSION"), "delegate_api": DELEGATE_API, "one_session": e.one_session,
         });
         let (path, tmp) = (dir.join(FILE), dir.join(format!("{FILE}.tmp")));
+        // A file left by a crash is cleared first, so the new one is made by this process alone (with its
+        // mode from the start), not written into a file somebody else made.
+        fs::remove_file(&tmp).ok();
         let mut options = fs::OpenOptions::new();
-        options.create(true).write(true).truncate(true);
+        options.create_new(true).write(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;

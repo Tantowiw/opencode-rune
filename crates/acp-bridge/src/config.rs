@@ -99,7 +99,7 @@ impl Catalog {
 
     /// The mode an app agent id names: its id now, the slug of its name (what earlier picks
     /// saved), or the mode value itself.
-    fn mode_of(&self, agent: &str) -> Option<&str> {
+    pub(crate) fn mode_of(&self, agent: &str) -> Option<&str> {
         self.modes.iter().find(|(v, name, _)| v == agent || slug(name) == agent || self.agent_id(v) == agent).map(|(v, _, _)| v.as_str())
     }
 }

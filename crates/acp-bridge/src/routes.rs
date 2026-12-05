@@ -36,7 +36,7 @@ impl Bridge {
         }
         let response = match (req.method.as_str(), segs.as_slice()) {
             ("GET", ["api", "info"]) => Response::ok(self.info()),
-            ("GET", ["api", "event"]) => Response::Sse(self.hub.subscribe(Instant::now())),
+            ("GET", ["api", "event"]) => Response::Sse(self.hub.subscribe(Instant::now(), req.scope)),
             ("GET", ["api", "project"]) => Response::ok(self.project_list()),
             ("GET", ["api", "location"]) => Response::ok(self.location(dir)),
             ("GET", ["api", "agent"]) => return self.catalog_route(crate::config::CatalogView::Agents, dir.map(str::to_owned), reply),
@@ -58,7 +58,8 @@ impl Bridge {
             ("DELETE", ["api", "session", sid]) => return self.delete(sid, reply),
             ("GET", ["acp", "status"]) => Response::ok(self.acp_status()),
             ("POST", ["acp", "authenticate"]) => return self.authenticate(reply),
-            ("POST", ["acp", "delegate", "mark"]) => self.mark(&req.json()),
+            ("POST", ["acp", "delegate", "mark"]) => self.mark(&req.json(), req.scope),
+            ("GET", ["acp", "delegate"]) => self.delegations(),
             ("GET", ["acp", "delegate", sid]) => self.delegation(sid),
             ("GET", ["api", "session", sid, "message"]) => return self.messages(sid, &req, reply),
             ("GET", ["api", "session", sid, "message", mid]) => {
@@ -72,7 +73,13 @@ impl Bridge {
             ("POST", ["api", "session", sid, "interrupt"]) => self.interrupt(sid, req.q("resume") == Some("true")),
             // The user's mode (agent) and model + thinking level (variant): sent to the agent before
             // the prompt the app sends next (`crates/opencode-kit/src/client.rs:428-454`, `config`).
-            ("POST", ["api", "session", sid, "agent" | "model"]) => return self.choose(sid, &req.json(), reply),
+            ("POST", ["api", "session", sid, "agent" | "model"]) => {
+                if let Some(refusal) = self.delegate_picks_refusal(req.scope, &req.json()) {
+                    reply.send(refusal).ok();
+                    return;
+                }
+                return self.choose(sid, &req.json(), reply);
+            }
             ("POST", ["api", "session", sid, "background"]) => self.known(sid, Response::Empty(204)),
             ("POST", ["api", "session", sid, "view"]) => self.view(sid, &req.json()),
             ("GET", ["api", "session", sid, "permission"]) => self.permissions(sid),
@@ -94,7 +101,7 @@ impl Bridge {
             ("DELETE", ["api", "session", sid, "revert"]) => self.revert_clear(sid),
             ("GET", ["api", "form" | "command" | "shell" | "mcp"]) => located(self, json!([])),
             ("GET", ["api", "experimental", "usage", "limits"]) => located(self, Value::Null),
-            ("GET", ["api", "worktree"]) => Response::ok(json!([])),
+            ("GET", ["api", "worktree"]) => self.worktrees(req.q("projectID")),
             ("POST", ["api", "worktree", "refresh"]) => Response::Empty(204),
             ("GET", ["api", "experimental", "automation" | "job"]) => Response::ok(json!({ "data": [] })),
             ("POST", ["api", "rpc", "opencode.goal", "get"]) => Response::ok(json!({ "output": null })),
@@ -130,6 +137,10 @@ impl Bridge {
     /// made again.
     fn create(&mut self, req: &Request, reply: Reply) {
         let body = req.json();
+        if let Some(refusal) = self.delegate_picks_refusal(req.scope, &body) {
+            reply.send(refusal).ok();
+            return;
+        }
         let sid = match body["id"].as_str() {
             Some(id) if crate::store::valid_id(id) => id.to_owned(),
             Some(_) => {
@@ -157,6 +168,7 @@ impl Bridge {
         let now = ids::now_ms();
         let mut meta = self.meta(&directory);
         (meta.created, meta.updated) = (now, now);
+        meta.delegable = req.scope == crate::endpoint::Scope::Delegate;
         let transcript = Transcript::Held { messages: Vec::new(), record: Record::Bridge };
         self.sessions.insert(sid.clone(), Session::new(sid.clone(), meta, Link::Creating(Creating::AwaitingAgent), transcript));
         if self.add_project(&directory) {

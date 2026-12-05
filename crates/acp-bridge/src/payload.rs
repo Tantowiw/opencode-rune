@@ -22,7 +22,7 @@ impl Bridge {
             "capabilities": { "persistentPty": true },
             // `one_session`: opening a session here stops the other sessions' turns (`single`), which
             // a delegation must know before it opens one.
-            "acp": { "agent": self.name, "bridge": env!("CARGO_PKG_VERSION"), "one_session": self.one_session, "delegate_api": crate::endpoint::DELEGATE_API },
+            "acp": { "agent": self.name, "bridge": env!("CARGO_PKG_VERSION"), "one_session": self.one_session, "delegate_api": crate::endpoint::DELEGATE_API, "delegate": crate::policy::Policy::load(&self.policy_dir).describe(&self.name) },
         })
     }
 
@@ -44,10 +44,11 @@ impl Bridge {
         let list: Vec<Value> = self
             .projects
             .iter()
+            .filter(|(dir, _)| !self.sandboxes.contains_key(dir.as_str()))
             .map(|(dir, project)| {
                 let id = ids::project_id(dir);
                 let last = active.get(id.as_str()).copied().unwrap_or(project.added).max(project.added);
-                let mut p = json!({ "id": id, "canonical": dir, "time": { "created": project.added, "updated": last, "active": last }, "sandboxes": [] });
+                let mut p = json!({ "id": id, "canonical": dir, "time": { "created": project.added, "updated": last, "active": last }, "sandboxes": self.sandboxes_of(dir) });
                 if project.git {
                     p["vcs"] = "git".into();
                 }
@@ -61,7 +62,8 @@ impl Bridge {
     /// Only a location the app names becomes a project; the bridge's own folder (no query) doesn't.
     pub fn location(&mut self, asked: Option<&str>) -> Value {
         let dir = asked.map_or_else(|| self.cwd.clone(), str::to_owned);
-        let real = self.canonical(&dir);
+        // A delegation's worktree is in its parent's project (as OpenCode's own worktrees are).
+        let real = self.owner_of(&dir);
         if asked.is_some() && self.add_project(&dir) {
             self.save_map();
         }

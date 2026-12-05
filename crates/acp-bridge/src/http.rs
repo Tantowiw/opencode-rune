@@ -99,7 +99,7 @@ pub type Reply = Sender<Response>;
 pub struct Guard {
     pub password: String,
     /// The delegate token (`crate::endpoint`): opens only the routes the scope lists.
-    pub delegate: String,
+    pub delegate: Option<String>,
     pub port: u16,
     /// The bridge's home folder (`/api/fs/list` is served on the connection thread from it).
     pub home: String,
@@ -210,7 +210,7 @@ fn serve_connection(stream: TcpStream, guard: &Guard, tx: &Sender<Event>, count:
             Body::Failed => return false,
         };
         let close = parsed.close;
-        let request = Request { method: parsed.method, segments: parsed.segments, query: parsed.query, body, capabilities: parsed.capabilities, scope };
+        let request = Request { method: parsed.method, segments: parsed.segments, query: parsed.query, body, capabilities: parsed.capabilities && scope == Scope::Full, scope };
         // Disk and git reads that touch no session state stay off the event loop (`files`).
         if let Some(response) = crate::files::serve(&guard.home, &request).or_else(|| guard.terms.serve(&guard.home, &request)) {
             if write(&mut out, response, close).is_err() || close {
@@ -399,7 +399,7 @@ fn authorize(header: Option<&str>, guard: &Guard) -> Option<Scope> {
     let i = decoded.iter().position(|b| *b == b':')?;
     let (user, given) = (&decoded[..i], &decoded[i + 1..]);
     // A bridge with no delegate token (the OS gave no random bytes) has no delegate scope at all.
-    let (full, delegate) = (same(given, guard.password.as_bytes()), !guard.delegate.is_empty() && same(given, guard.delegate.as_bytes()));
+    let (full, delegate) = (same(given, guard.password.as_bytes()), guard.delegate.as_deref().is_some_and(|d| same(given, d.as_bytes())));
     match (user == b"opencode", full, delegate) {
         (true, true, _) => Some(Scope::Full),
         (true, false, true) => Some(Scope::Delegate),
