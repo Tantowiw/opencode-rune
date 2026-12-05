@@ -887,3 +887,20 @@ Rincian kontrak: `docs/acp-contract.md` §16.2 (token, plafon), §16.6 (perbaika
 - Mode bukan penjaga (reviewer omp `default` menulis ke repo asli saat diminta); `reviewer_modified` hanya melapor, tidak mencegah.
 - Satu eksekusi Devin `accept edits` pernah berakhir "model ended its turn without a response" setelah izin disetujui (Fase 1), tidak terulang di Fase 2.
 - Slot `max_parallel` dihitung dari session yang berjalan di jembatan; delegasi yang prompt-nya masih menunggu sinkronisasi pilihan bisa terlewat sesaat.
+
+## Delegasi Fase 3 (5 Des 2026, branch `feat/acp-delegate`)
+
+Pengguna mengizinkan tiga hal: pasang app baru, daftarkan MCP di `opencode.json`, dan tulis skill orchestrator. Tidak dikerjakan: pendaftaran di Claude Code (tidak diminta) dan halaman Settings "Agent roles" (tidak diminta).
+
+**App:** build `feat/acp-delegate` terpasang di `~/Applications` lewat `bundle.sh` dengan `MAC_APP_FLAGS=--no-rune-ready`. Pemasangan biasa gagal di tanda "siap" seperti sebelumnya. Ketiga jembatan (Devin, omp, Pi) menulis `endpoint.json`.
+
+**Pendaftaran:** `~/.config/opencode/opencode.json` diberi `mcp.agents = {type: "local", command: ["<app>/Contents/MacOS/opencode-desktop", "--acp-mcp"], enabled: true}`. Cadangannya `opencode.json.bak-before-agents-mcp`, dan entri lain tidak diubah. Server OpenCode langsung memuatnya, sehingga sembilan tool `agents_*` tersedia di session OpenCode. `opencode mcp list` dari CLI Bun melaporkan "No MCP servers configured", jadi CLI itu membaca konfigurasi dengan cara lain dan tidak menjadi acuan.
+
+**Skill:** `~/.config/opencode/skills/delegate-to-agents/SKILL.md` berisi alur orchestrator: roles, tulis task, `wait` dan cara menangani tiap status, review, `follow_up`, merge worktree, `worktree_remove`, laporan, serta aturan (izin tetap di pengguna, tidak mengedit tree pekerja, Pi satu session, kuota, tanpa rekursi). OpenCode langsung mengenalinya.
+
+**Uji ujung ke ujung:** session OpenCode berperan sebagai orchestrator, lalu `delegate` dengan peran `explorer` (Devin, model default Fusion, mode Ask) di repo uji kecil berisi bug `add()`.
+- Hasilnya `idle` dalam satu panggilan, dengan jawaban yang menunjuk baris 2 (`a - b` → `a + b`) dan `changed_files: []`.
+- Session `⇢` tampil di app.
+- Judul yang diberikan diganti oleh judul Devin, tapi awalan `⇢` tetap ada.
+
+**MCP terhadap app sungguhan:** `initialize`, `tools/list` (9 tool), `list_agents` (semua model Devin), dan `roles` (tiga peran bawaan valid). Tidak ada baris stdout yang rusak.
