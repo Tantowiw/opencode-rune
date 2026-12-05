@@ -13,7 +13,7 @@ use rune_kit::ButtonVariant;
 use rune_theme_opencode::icons as ic;
 use opencode_ui::palette::{Pal, kit};
 
-use super::{BODY, NAME, catalog, header_with, page, section};
+use super::{BODY, NAME, catalog, claude_folders, header_with, page, section};
 use crate::PROVIDER_REMOVAL_OVERLAY_ID;
 use crate::host::{ProviderRow, SettingsHost};
 use crate::jobs::{SettingsJob, SettingsRequest};
@@ -532,6 +532,12 @@ fn account_menu<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, provider:
             .build(kit(p));
     }
     let label = active.as_ref().map(|a| a.1.clone()).unwrap_or_default();
+    // Fork-only: the Claude Agent row lists its login folders instead of its one credential.
+    let (label, claude_rows, blocked) = match claude_folders::offer(s, id, &label) {
+        claude_folders::Offer::Folders { rows, active } => (active, rows.into_iter().map(|r| (r.dir, r.label, r.checked)).collect::<Vec<_>>(), None),
+        claude_folders::Offer::Blocked(reason) => (label, Vec::new(), Some(reason)),
+        claude_folders::Offer::Official => (label, Vec::new(), None),
+    };
     let accounts_anchor = format!("settings-provider-accounts-{provider}");
     let options_anchor = format!("settings-provider-options-{provider}");
     let accounts_open = s.popup().open_at(&accounts_anchor);
@@ -546,18 +552,25 @@ fn account_menu<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, provider:
         .build(kit(p))
         .key(accounts_anchor.clone())
         .menu_button(accounts_anchor, move |s: &mut H, tx: &mut Tx| {
-            let items = account_list.iter().enumerate().map(|(at, (cid, clabel))| Item::new(format!("acct:{cid}"), clabel.clone()).checked(at == 0));
-            let menu = PopupMenu::new(t!("settings.providers.account.group"))
+            let items: Vec<Item> = if claude_rows.is_empty() {
+                account_list.iter().enumerate().map(|(at, (cid, clabel))| Item::new(format!("acct:{cid}"), clabel.clone()).checked(at == 0)).collect()
+            } else {
+                claude_rows.iter().map(|(dir, clabel, checked)| Item::new(format!("claude:{dir}"), clabel.clone()).checked(*checked)).collect()
+            };
+            let mut menu = PopupMenu::new(t!("settings.providers.account.group"))
                 .align(Align::End)
                 .gap(6.0)
                 .min_width(220.0)
                 .group(t!("settings.providers.account.group"))
-                .items(items)
-                .separator()
-                .item(Item::new("add", t!("settings.providers.account.add")).slot_icon(&ic::PLUS));
+                .items(items);
+            if let Some(reason) = blocked {
+                menu = menu.item(Item::new("claude-blocked", reason).detail());
+            }
+            let menu = menu.separator().item(Item::new("add", t!("settings.providers.account.add")).slot_icon(&ic::PLUS));
             let (account_list, add_id, provider_name) = (account_list.clone(), add_id.clone(), provider_name.clone());
             popup::open(s, menu, accounts_anchor_click.clone(), tx, move |s: &mut H, picked, tx| match picked {
                 Some("add") => add_account(s, &add_id, tx),
+                Some(raw) if raw.starts_with("claude:") => select_claude_folder(s, raw["claude:".len()..].to_owned(), tx),
                 Some(raw) => {
                     if let Some(cid) = raw.strip_prefix("acct:")
                         && let Some((_, clabel)) = account_list.iter().find(|(id, _)| id == cid)
@@ -633,6 +646,16 @@ fn activate_account(s: &mut dyn SettingsHost, credential: &str, provider: &str, 
         provider: provider.to_owned(),
         label: label.to_owned(),
     }));
+}
+
+/// Fork-only: makes a Claude login folder the provider's active one ([`claude_folders`]).
+fn select_claude_folder(s: &mut dyn SettingsHost, dir: String, tx: &mut Tx) {
+    tx.instant();
+    let _ = s.settings_pages_mut().accounts.step(Event::Close);
+    if !require_writable(s) {
+        return;
+    }
+    claude_folders::select(s, dir);
 }
 
 fn remove_account(s: &mut dyn SettingsHost, credential: &str, provider: &str, tx: &mut Tx) {

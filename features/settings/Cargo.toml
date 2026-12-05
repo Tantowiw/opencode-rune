@@ -19,6 +19,7 @@ opencode-ui = { path = "../../crates/opencode-ui" }
 rune.workspace = true
 rune-kit.workspace = true
 rune-theme-opencode.workspace = true
+serde = "1"
 serde_json.workspace = true
 
 [lints]

@@ -12,6 +12,7 @@ use rune::Tx;
 use serde_json::{Value, json};
 
 use crate::host::SettingsHost;
+use crate::pages::claude_folders::{self, config as claude_config};
 use crate::pages::extensions;
 use crate::pages::plugin_update;
 use crate::pages::project::Field as ProjectField;
@@ -103,6 +104,17 @@ pub enum SettingsRequest {
         key: ServerKey,
         value: String,
         previous: String,
+    },
+    /// Fork-only: reads the Claude Agent login folders from the server's config; after a save,
+    /// waits for the server to report `expect` first.
+    LoadClaudeFolders {
+        key: ServerKey,
+        expect: Option<String>,
+    },
+    /// Fork-only: writes `providers["claude-agent"].settings.configDir` into the config file.
+    SetClaudeFolder {
+        key: ServerKey,
+        dir: String,
     },
     InspectWorktree {
         attempt: u64,
@@ -213,6 +225,16 @@ pub enum SettingsReply {
         key: ServerKey,
         previous: String,
         failed: Option<WireError>,
+    },
+    ClaudeFoldersLoaded {
+        key: ServerKey,
+        /// The read that follows a save.
+        after_save: bool,
+        result: Result<claude_config::Snapshot, claude_config::Why>,
+    },
+    ClaudeFolderSaved {
+        key: ServerKey,
+        result: Result<(), String>,
     },
     WorktreeInspected {
         attempt: u64,
@@ -410,6 +432,14 @@ pub fn execute_request(srv: &Server, request: SettingsRequest) -> SettingsReply 
             let failed = srv.write("PATCH", "/api/experimental/config", Some(body)).err();
             SettingsReply::TitleModelSaved { key, previous, failed }
         }
+        SettingsRequest::LoadClaudeFolders { key, expect } => {
+            let result = claude_folders::settle(srv, expect.as_deref());
+            SettingsReply::ClaudeFoldersLoaded { key, after_save: expect.is_some(), result }
+        }
+        SettingsRequest::SetClaudeFolder { key, dir } => {
+            let result = claude_config::save(srv, claude_folders::choice(&dir));
+            SettingsReply::ClaudeFolderSaved { key, result }
+        }
         SettingsRequest::InspectWorktree { attempt, directory, project_worktree, active, linked } => {
             let inspection = worktrees::inspect_on_server(srv, &directory, &project_worktree, active.as_deref(), linked);
             SettingsReply::WorktreeInspected { attempt, inspection }
@@ -596,6 +626,15 @@ pub fn apply_reply(host: &mut dyn SettingsHost, reply: SettingsReply, tx: &mut T
                 host.settings_pages_mut().title_model.values.insert(key, previous);
                 host.toast_failed_wire(t!("common.requestFailed").into(), &e);
             }
+        }
+        SettingsReply::ClaudeFoldersLoaded { key, after_save, result } => {
+            tx.instant();
+            let event = if after_save { claude_folders::Event::Reloaded(result) } else { claude_folders::Event::Loaded(result) };
+            claude_folders::dispatch(host, &key, event);
+        }
+        SettingsReply::ClaudeFolderSaved { key, result } => {
+            tx.instant();
+            claude_folders::dispatch(host, &key, claude_folders::Event::Saved(result));
         }
         SettingsReply::WorktreeInspected { attempt, inspection } => {
             tx.instant();

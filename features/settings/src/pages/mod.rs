@@ -4,6 +4,7 @@
 
 pub mod about;
 pub mod appearance;
+pub mod claude_folders;
 pub mod console_link;
 pub mod experimental;
 pub mod extensions;
@@ -185,6 +186,8 @@ pub struct State {
     pub extensions: extensions::State,
     /// The Connected row whose account menu, options or rename field is open on Providers.
     pub accounts: providers::Accounts,
+    /// Fork-only: the Claude Agent row's login folders, per server.
+    pub claude_folders: claude_folders::Store,
     /// Settings search in the rail (`search.rs`).
     pub find: crate::search::Find,
     /// Appearance's three font fields, as typed.
@@ -261,7 +264,10 @@ pub fn show_page(host: &mut dyn SettingsHost, page: Page) {
         host.switch_server(&key);
     }
     match &page {
-        Page::Providers => host.sync_catalogs(None),
+        Page::Providers => {
+            host.sync_catalogs(None);
+            claude_folders::load(host);
+        }
         Page::Models => {
             host.sync_catalogs(None);
             models_title::load(host);
