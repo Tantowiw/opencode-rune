@@ -64,6 +64,8 @@ pub enum Event {
     Stored(Folder),
     /// Remove from list: the stored folder `dir` isn't listed any more.
     Removed(String),
+    /// Rename on a folder other than the default: `dir` is listed as `label` (and kept so).
+    Renamed { dir: String, label: String },
 }
 
 pub enum Effect {
@@ -114,6 +116,15 @@ pub fn step(state: &mut State, event: Event) -> Effects<Effect> {
             if let Some((folders, active)) = state.folders_mut() {
                 let active = active.to_owned();
                 folders.retain(|f| f.dir != dir || !f.stored || f.dir == active);
+            }
+            Effects::none()
+        }
+        Event::Renamed { dir, label } => {
+            if let Some((folders, _)) = state.folders_mut()
+                && let Some(f) = folders.iter_mut().find(|f| f.dir == dir)
+            {
+                f.label = Label::Text(label);
+                f.stored = true;
             }
             Effects::none()
         }
@@ -275,6 +286,16 @@ pub fn remove(host: &mut dyn SettingsHost, dir: String) {
     dispatch(host, &key, Event::Removed(dir));
 }
 
+/// Rename on a folder other than the default: its name in the list, kept in the app's storage.
+/// Never the server's credential, which is the default folder's login.
+pub fn rename(host: &mut dyn SettingsHost, dir: String, label: String) {
+    let key = host.settings_pages().server.key.clone();
+    if host.persists() {
+        stored::add(&key, &Folder { dir: dir.clone(), label: Label::Text(label.clone()), stored: true });
+    }
+    dispatch(host, &key, Event::Renamed { dir, label });
+}
+
 /// The request a [`Effect::Save`] makes.
 pub fn choice(dir: &str) -> Choice<'_> {
     if dir == DEFAULT_DIR { Choice::Default } else { Choice::Dir(dir) }
@@ -310,8 +331,10 @@ pub enum Offer {
     Official,
     /// The official row, and the reason the folders can't be switched.
     Blocked(&'static str),
-    /// The folders instead of the credential; `active` is the trigger's label.
-    Folders { rows: Vec<Row>, active: String },
+    /// The folders instead of the credential; `active` is the trigger's label, `other` the active
+    /// folder when it isn't the default (the server's credential is only the default's login, so
+    /// the row's Rename names that folder and Remove isn't offered).
+    Folders { rows: Vec<Row>, active: String, other: Option<String> },
 }
 
 /// `credential` is the active credential's label (the default folder's name).
@@ -330,6 +353,7 @@ pub fn offer(host: &dyn SettingsHost, integration: &str, credential: &str) -> Of
         Label::Text(text) => text.clone(),
     };
     let rows: Vec<Row> = folders.iter().map(|f| Row { dir: f.dir.clone(), label: name(f), checked: f.dir == *active, removable: f.stored && f.dir != *active }).collect();
+    let other = folders.iter().find(|f| f.dir == *active && matches!(f.label, Label::Text(_))).map(|f| f.dir.clone());
     let active = rows.iter().find(|r| r.checked).map_or_else(|| credential.to_owned(), |r| r.label.clone());
-    Offer::Folders { rows, active }
+    Offer::Folders { rows, active, other }
 }

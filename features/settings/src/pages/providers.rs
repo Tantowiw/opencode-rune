@@ -127,10 +127,17 @@ pub fn step_accounts(s: &mut dyn SettingsHost, event: Event, tx: &mut Tx) {
         match effect {
             Effect::Remove(Removal::Provider { id, name, .. }) => disconnect_provider(s, &id, &name),
             Effect::Remove(Removal::Account { credential, provider, .. }) => remove_account(s, &credential, &provider, tx),
-            Effect::Rename { credential, label } => rename_account(s, credential, label),
+            // Fork-only: a Claude login folder's name lives in the app's list, not on the server.
+            Effect::Rename { credential, label } => match credential.strip_prefix(CLAUDE_FOLDER) {
+                Some(dir) => claude_folders::rename(s, dir.to_owned(), label),
+                None => rename_account(s, credential, label),
+            },
         }
     }
 }
+
+/// Fork-only: the rename target id of a Claude login folder that isn't the default ([`claude_folders`]).
+const CLAUDE_FOLDER: &str = "claude-folder:";
 
 fn ask_disconnect_provider(s: &mut dyn SettingsHost, id: &str, name: &str, tx: &mut Tx) {
     let providers = s.provider_rows(None);
@@ -517,9 +524,22 @@ fn popular_row<H: SettingsHost + 'static>(p: &Pal, id: &str, name: &str) -> El {
 fn account_menu<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, provider: &str, id: &str, name: &str, integration: Option<&Integration>) -> El {
     let accounts = integration.map(Integration::accounts).unwrap_or_default();
     let active = accounts.first().map(|a| (a.id.clone(), a.label.clone()));
-    if let (Accounts::Renaming { provider: row, credential, field }, Some((active_id, _))) = (&s.settings_pages().accounts, &active)
+    let credential_label = active.as_ref().map(|a| a.1.clone()).unwrap_or_default();
+    // Fork-only: the Claude Agent row lists its login folders instead of its one credential.
+    let (label, claude_rows, blocked, other) = match claude_folders::offer(s, id, &credential_label) {
+        claude_folders::Offer::Folders { rows, active, other } => (active, rows, None, other),
+        claude_folders::Offer::Blocked(reason) => (credential_label, Vec::new(), Some(reason), None),
+        claude_folders::Offer::Official => (credential_label, Vec::new(), None, None),
+    };
+    // With another folder than the default active, the row's account is that folder (its name in
+    // the list), not the server's credential, which is the default folder's login.
+    let target = match &other {
+        Some(dir) => Some((format!("{CLAUDE_FOLDER}{dir}"), label.clone())),
+        None => active.clone(),
+    };
+    if let (Accounts::Renaming { provider: row, credential, field }, Some((target_id, _))) = (&s.settings_pages().accounts, &target)
         && row == provider
-        && credential == active_id
+        && credential == target_id
     {
         return rune_kit::TextInput::new(field)
             .label(t!("settings.providers.account.name"))
@@ -531,13 +551,6 @@ fn account_menu<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, provider:
             .on_key(|s: &mut H, ev: &KeyEvent, tx: &mut Tx| rename_key(s, ev, tx))
             .build(kit(p));
     }
-    let label = active.as_ref().map(|a| a.1.clone()).unwrap_or_default();
-    // Fork-only: the Claude Agent row lists its login folders instead of its one credential.
-    let (label, claude_rows, blocked) = match claude_folders::offer(s, id, &label) {
-        claude_folders::Offer::Folders { rows, active } => (active, rows, None),
-        claude_folders::Offer::Blocked(reason) => (label, Vec::new(), Some(reason)),
-        claude_folders::Offer::Official => (label, Vec::new(), None),
-    };
     let accounts_anchor = format!("settings-provider-accounts-{provider}");
     let options_anchor = format!("settings-provider-options-{provider}");
     let accounts_open = s.popup().open_at(&accounts_anchor);
@@ -592,8 +605,9 @@ fn account_menu<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, provider:
                 None => {}
             });
         });
-    let options_label = t!("dialog.provider.accounts.options", account = active.as_ref().map(|a| a.1.as_str()).unwrap_or_default());
-    let (opt_provider, opt_name, opt_active, opt_last) = (provider.to_owned(), name.to_owned(), active.clone(), accounts.len() == 1);
+    let options_label = t!("dialog.provider.accounts.options", account = target.as_ref().map(|a| a.1.as_str()).unwrap_or_default());
+    let (opt_provider, opt_name, opt_active, opt_last) = (provider.to_owned(), name.to_owned(), target.clone(), accounts.len() == 1);
+    let folder_active = other.is_some();
     let options_anchor_click = options_anchor.clone();
     let dots = el()
         .key(options_anchor.clone())
@@ -608,11 +622,12 @@ fn account_menu<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, provider:
         .press(p.pressed)
         .menu_button(options_anchor, move |s: &mut H, tx: &mut Tx| {
             let Some((cid, clabel)) = opt_active.clone() else { return };
-            let menu = PopupMenu::new(t!("common.moreOptions"))
-                .align(Align::End)
-                .gap(6.0)
-                .item(Item::new("rename", t!("common.rename")))
-                .item(Item::new("remove", t!("dialog.provider.accounts.remove")));
+            let mut menu = PopupMenu::new(t!("common.moreOptions")).align(Align::End).gap(6.0).item(Item::new("rename", t!("common.rename")));
+            // Fork-only: with another Claude folder active, Remove would disconnect the default
+            // folder's login (the server's one credential), so it is offered only for the default.
+            if !folder_active {
+                menu = menu.item(Item::new("remove", t!("dialog.provider.accounts.remove")));
+            }
             let (opt_provider, opt_name) = (opt_provider.clone(), opt_name.clone());
             popup::open(s, menu, options_anchor_click.clone(), tx, move |s: &mut H, picked, tx| match picked {
                 Some("rename") => step_accounts(s, Event::Rename { provider: opt_provider.clone(), credential: cid.clone(), label: clabel.clone() }, tx),
