@@ -1,6 +1,6 @@
 # Plan: Delegasi ke agent ACP lewat MCP (orchestrator → Devin / omp / Pi)
 
-Status: **rev 3: disetujui 5 Des 2026 (semua usulan §9 dipakai), dieksekusi. Fase 0 dan 1 selesai (laporan `docs/acp-progress.md`, jawaban spike `docs/acp-contract.md` §16); Fase 2 berikutnya.** Branch: `feat/acp-delegate` (dari `feat/acp-terminal`). Rev 3 memasukkan review Mythos 5.2 High (§12); `B` = `crates/acp-bridge/src`.
+Status: **rev 3: disetujui 5 Des 2026 (semua usulan §9 dipakai), dieksekusi. Fase 0, 1 dan 2 selesai (laporan `docs/acp-progress.md`, kontrak `docs/acp-contract.md` §16); Fase 3 (pendaftaran, skill, Settings) menunggu izin pengguna.** Branch: `feat/acp-delegate` (dari `feat/acp-terminal`). Rev 3 memasukkan review Mythos 5.2 High (§12); `B` = `crates/acp-bridge/src`.
 
 ## 1. Tujuan
 

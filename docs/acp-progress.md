@@ -847,3 +847,43 @@ Rencana: `docs/acp-delegate-plan.md` (rev 3, disetujui). Jawaban spike dan kontr
 - `list_agents` memadatkan: `@fast` jadi flag `fast` pada model, dan `efforts` disebut sekali bila sama untuk semua model.
 - Berlaku untuk roles bawaan: tanpa berkas peran, tiga peran bawaan (D6) dipakai (`source: built-in`); `implementer` bawaan berworktree `new` sehingga di Fase 1 butuh `worktree: "current"` atau agent eksplisit.
 - `max_parallel` dihitung dari delegasi proses MCP itu sendiri (bukan semua yang ada di jembatan).
+
+
+## Delegasi lewat MCP — perbaikan review dan Fase 2 (5 Des 2026, branch `feat/acp-delegate`)
+
+Rincian kontrak: `docs/acp-contract.md` §16.2 (token, plafon), §16.6 (perbaikan review), §16.7 (Fase 2).
+
+**A. Guardrails.** `net-trust` gagal di `acp-mcp` (laporan Fase 1 yang menulis 11/11 keliru). Perbaikan: dependensi `net-trust`, `net_trust::agent_config_for("http://127.0.0.1:<port>")`, `max_redirects(0)`. `scripts/guardrails.sh` dijalankan ulang di akhir dengan PATH rustup: lihat Verifikasi.
+
+**B. Temuan review (Mythos 5.2) menjadi:**
+
+| Temuan | Jadi |
+|---|---|
+| H1 plafon mode | `policy.rs` + `delegate-policy.json` dibaca tiap permintaan; dipaksakan di jembatan pada create/agent/model/prompt untuk token; MCP memvalidasi mode eksplisit dan mode peran; `list_agents` hanya menampilkan mode yang diizinkan; Pi ditolak kecuali `allow_modeless` |
+| H2 pembacaan token | `vcs/*`, daftar session, `message/:mid` dicabut; `capabilities` hanya untuk lingkup penuh; `delegate_refusal` meluas ke semua GET per-session dan `acp/delegate/:sid`; SSE token = `{type, sessionID}` hanya untuk session yang di-mark |
+| M1 rekor mark | batas 64 KB, hash 12 heks; galat menyebut id session |
+| M2 selesai | hasil dari akhir pesan asisten bila turn diikuti prompt (tanpa `idle`); membaca halaman `cursor.next` |
+| M3 SSE terputus 45 d | `timeout_per_read` |
+| M4 yatim | cek cancel sebelum prompt; id session di semua galat; timeout dipotong ke sisa waktu |
+| M5 git | `deleted`, `reverted`, catatan pemotongan, `--no-renames`, tanpa `split_at`, `GIT_LITERAL_PATHSPECS` |
+| M6 | state `unreachable` |
+| M7 | satu-session gagal-tertutup |
+| M8 | slot `max_parallel` di bawah mutex (daftar dari jembatan); berkas peran proyek sampai puncak repo; `enabled:false` berlaku untuk `agent` eksplisit |
+| M9 | token hanya me-`mark` session buatannya (`Meta.delegable`) |
+| Low | `Guard.delegate: Option`; berkas tmp `create_new`; `Phase` membawa data; `CallState`; tanpa `Instant::now()` di `step`; `Stale` tanpa `since`; batch → -32600, pra-`initialize` → -32002, non-UTF-8, thread gagal tetap dijawab; retry 503 via `Failure::Http`; `Timeout` terpisah; satu agent ureq per jembatan; `find` memakai sesi yang diketahui; jalur relatif dijadikan absolut. `launch/mod.rs` tetap 799 baris (file itu tidak disentuh) |
+
+**C. Fase 2:** `follow_up` (+`queued`), `needs_permission` + `waiting_since`, `stalled`, progres, rekonstruksi, `worktree: new`, `worktree_remove`, sandbox di jembatan, `review` (+`reviewer_modified`), Pi + `force`.
+
+**Verifikasi** (app Drive terisolasi `RUNE_DIRS_ROOT`, jembatan mandiri dengan password diketahui untuk pemeriksaan token, Devin model default, repo git kecil di scratch):
+- Token: sesi pengguna (tanpa mark) 403 untuk semua GET/POST; `vcs*`, daftar session, `message/:mid`, `project`, `fs`, terminal, izin, DELETE, PATCH 403; mode di atas plafon 403 (juga id mentah `smart`/`bypass`) saat buat, ganti, dan prompt setelah pengguna menaikkan mode; mark session pengguna 403; SSE token tanpa muatan.
+- Fase 1 diulang: `list_agents` (mode yang diizinkan), `roles`, penolakan mode/Pi di MCP, omp dengan model/effort/mode terverifikasi.
+- Fase 2 (kriteria §6): izin tertunda terlapor dengan isi, disetujui di dock lewat Drive, `wait` kembali `idle`; `follow_up` → `queued` → jawaban "second"; `stalled` dan rekonstruksi dari proses MCP baru; dua implementer paralel di worktree masing-masing (tiga serentak → satu ditolak oleh `max_parallel`), tree utama tidak tersentuh; `worktree_remove` menolak kotor/belum merge/di luar dan menghapus setelah merge; sandbox di `/api/project`, `/api/worktree`, `/api/location`; `review` omp (Opus 5.5, `plan`) tanpa mengubah tree, dan `reviewer_modified: true` terdeteksi pada reviewer yang sengaja diminta menulis; Pi dengan `allow_modeless`, ditolak saat sibuk, `force` menghentikan turn lain.
+- Dibersihkan: sesi Devin uji (hanya `cwd` di scratch, lewat `session/delete`). Sesi omp dan Pi uji tidak bisa dihapus lewat ACP.
+
+**Belum diverifikasi:** Windows; pengelompokan sandbox **di UI** (hanya jawaban jembatan yang diukur, Drive tidak membuka pohon proyek ACP); Claude Code/OpenCode sebagai orchestrator lewat skill dan pendaftaran MCP (Fase 3, menunggu izin pengguna); model Devin non-default; `review` untuk tree yang sangat besar (diff dipotong 120 KB).
+
+**Risiko / catatan:**
+- Agent tidak meng-commit sendiri di worktree; orchestrator harus meng-commit (atau tugas menyuruh) sebelum merge, dan `worktree_remove` menolak selama kotor.
+- Mode bukan penjaga (reviewer omp `default` menulis ke repo asli saat diminta); `reviewer_modified` hanya melapor, tidak mencegah.
+- Satu eksekusi Devin `accept edits` pernah berakhir "model ended its turn without a response" setelah izin disetujui (Fase 1), tidak terulang di Fase 2.
+- Slot `max_parallel` dihitung dari session yang berjalan di jembatan; delegasi yang prompt-nya masih menunggu sinkronisasi pilihan bisa terlewat sesaat.
