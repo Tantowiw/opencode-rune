@@ -285,6 +285,7 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
         .gap(32.0)
         .mt(8.0)
         .child(section(p, "connected-providers-section", Some(t!("settings.providers.section.connected")), connected_list))
+        .children(claude_usage(s, p, integrations))
         .child(
             col()
                 .w_full()
@@ -297,6 +298,17 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
                 .child(more),
         );
     page(p, "settings-providers-page", header_with(p, t!("settings.providers.title"), t!("settings.providers.description"), super::servers::switcher(s, p)), body)
+}
+
+/// Fork-only: each Claude login folder's plan usage, under Connected, while the Claude Agent row
+/// lists its folders ([`claude_folders::usage`]).
+fn claude_usage<H: SettingsHost + 'static>(s: &H, p: &Pal, integrations: &[Integration]) -> Option<El> {
+    let integration = integrations.iter().find(|i| i.id == claude_folders::PROVIDER)?;
+    let credential = integration.accounts().first().map(|a| a.label.clone()).unwrap_or_default();
+    match claude_folders::offer(s, claude_folders::PROVIDER, &credential) {
+        claude_folders::Offer::Folders { rows, .. } => Some(claude_folders::usage::view::section(s, p, &rows)),
+        _ => None,
+    }
 }
 
 fn toggle_console_providers(s: &mut dyn SettingsHost, tx: &mut Tx) {
@@ -568,7 +580,20 @@ fn account_menu<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, provider:
             let items: Vec<Item> = if claude_rows.is_empty() {
                 account_list.iter().enumerate().map(|(at, (cid, clabel))| Item::new(format!("acct:{cid}"), clabel.clone()).checked(at == 0)).collect()
             } else {
-                claude_rows.iter().map(|r| Item::new(format!("claude:{}", r.dir), r.label.clone()).checked(r.checked)).collect()
+                // Fork-only: each folder's weekly usage once read, as "NoSpam · 41%" (a native menu
+                // has titles only, so it joins the title there).
+                claude_rows
+                    .iter()
+                    .map(|r| {
+                        let id = format!("claude:{}", r.dir);
+                        let item = match r.weekly {
+                            Some(pct) if popup::NATIVE => Item::new(id, format!("{} · {pct}%", r.label)),
+                            Some(pct) => Item::new(id, r.label.clone()).hint(format!("{pct}%")),
+                            None => Item::new(id, r.label.clone()),
+                        };
+                        item.checked(r.checked)
+                    })
+                    .collect()
             };
             let mut menu = PopupMenu::new(t!("settings.providers.account.group"))
                 .align(Align::End)

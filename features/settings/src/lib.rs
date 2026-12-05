@@ -667,6 +667,7 @@ pub fn poll(host: &mut dyn SettingsHost, now: f64, tx: &mut Tx) -> bool {
     changed |= pages::project::poll(host, tx);
     changed |= pages::about::poll(host, now, tx);
     changed |= pages::projects::poll(host);
+    changed |= pages::claude_folders::usage::poll(host, tx);
     changed
 }
 

@@ -12,7 +12,7 @@ use rune::Tx;
 use serde_json::{Value, json};
 
 use crate::host::SettingsHost;
-use crate::pages::claude_folders::{self, check as claude_check, config as claude_config, models as claude_models};
+use crate::pages::claude_folders::{self, check as claude_check, config as claude_config, models as claude_models, usage as claude_usage};
 use crate::pages::extensions;
 use crate::pages::plugin_update;
 use crate::pages::project::Field as ProjectField;
@@ -125,6 +125,11 @@ pub enum SettingsRequest {
     CheckClaudeFolder {
         attempt: u32,
         dir: String,
+    },
+    /// Fork-only: a Claude login folder's plan usage, as of `now_ms`.
+    ClaudeUsage {
+        dir: String,
+        now_ms: i64,
     },
     InspectWorktree {
         attempt: u64,
@@ -254,6 +259,10 @@ pub enum SettingsReply {
     ClaudeFolderChecked {
         attempt: u32,
         result: Result<claude_check::Verdict, String>,
+    },
+    ClaudeUsageRead {
+        dir: String,
+        result: Result<claude_usage::Usage, claude_usage::Failure>,
     },
     WorktreeInspected {
         attempt: u64,
@@ -467,6 +476,10 @@ pub fn execute_request(srv: &Server, request: SettingsRequest) -> SettingsReply 
             let result = claude_check::verify(&dir);
             SettingsReply::ClaudeFolderChecked { attempt, result }
         }
+        SettingsRequest::ClaudeUsage { dir, now_ms } => {
+            let result = claude_usage::read(&dir, now_ms);
+            SettingsReply::ClaudeUsageRead { dir, result }
+        }
         SettingsRequest::InspectWorktree { attempt, directory, project_worktree, active, linked } => {
             let inspection = worktrees::inspect_on_server(srv, &directory, &project_worktree, active.as_deref(), linked);
             SettingsReply::WorktreeInspected { attempt, inspection }
@@ -668,6 +681,10 @@ pub fn apply_reply(host: &mut dyn SettingsHost, reply: SettingsReply, tx: &mut T
             claude_folders::models_edited(host, &key, edit, result, tx);
         }
         SettingsReply::ClaudeFolderChecked { attempt, result } => claude_folders::add::checked(host, attempt, result, tx),
+        SettingsReply::ClaudeUsageRead { dir, result } => {
+            tx.instant();
+            claude_usage::fetched(host, dir, result);
+        }
         SettingsReply::WorktreeInspected { attempt, inspection } => {
             tx.instant();
             worktrees::dispatch(

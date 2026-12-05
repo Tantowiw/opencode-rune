@@ -15,6 +15,7 @@ pub mod config;
 pub mod dialog;
 pub mod models;
 mod stored;
+pub mod usage;
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -233,6 +234,8 @@ pub struct Store {
     pub attempts: u32,
     /// Targets for the dialog's field callbacks when it isn't open any more.
     scratch: [TextEdit; 2],
+    /// Each listed folder's plan usage ([`usage`]).
+    pub usage: usage::Store,
 }
 
 impl Store {
@@ -272,6 +275,8 @@ pub fn dispatch(host: &mut dyn SettingsHost, key: &ServerKey, event: Event) {
         Event::Reloaded(Ok(snap)) => Event::Reloaded(Ok(stored::with_stored(snap, stored::read(key), config::home().as_deref()))),
         event => event,
     };
+    // A list just read (or grown) has its folders' usage read too, unless read in the last minute.
+    let read_usage = matches!(event, Event::Loaded(Ok(_)) | Event::Reloaded(Ok(_)) | Event::Stored(_));
     let effects = step(host.settings_pages_mut().claude_folders.servers.entry(key.clone()).or_default(), event);
     for effect in effects {
         match effect {
@@ -301,6 +306,9 @@ pub fn dispatch(host: &mut dyn SettingsHost, key: &ServerKey, event: Event) {
             }
             Effect::EditModels(edit) => spawn_models(host, key, edit),
         }
+    }
+    if read_usage {
+        usage::refresh(host, key, usage::Trigger::Shown);
     }
 }
 
@@ -372,6 +380,8 @@ pub struct Row {
     pub checked: bool,
     /// Made by Add account and not the active one: Remove from list is offered.
     pub removable: bool,
+    /// Its weekly percent, once read ([`usage`]).
+    pub weekly: Option<i64>,
 }
 
 /// What the Claude Agent row's accounts menu shows.
@@ -401,7 +411,11 @@ pub fn offer(host: &dyn SettingsHost, integration: &str, credential: &str) -> Of
         Label::Credential => credential.to_owned(),
         Label::Text(text) => text.clone(),
     };
-    let rows: Vec<Row> = folders.iter().map(|f| Row { dir: f.dir.clone(), label: name(f), checked: f.dir == *active, removable: f.added && f.dir != *active }).collect();
+    let usage = &host.settings_pages().claude_folders.usage;
+    let rows: Vec<Row> = folders
+        .iter()
+        .map(|f| Row { dir: f.dir.clone(), label: name(f), checked: f.dir == *active, removable: f.added && f.dir != *active, weekly: usage.weekly(&f.dir) })
+        .collect();
     let other = folders.iter().find(|f| f.dir == *active && matches!(f.label, Label::Text(_))).map(|f| f.dir.clone());
     let active = rows.iter().find(|r| r.checked).map_or_else(|| credential.to_owned(), |r| r.label.clone());
     Offer::Folders { rows, active, other }
