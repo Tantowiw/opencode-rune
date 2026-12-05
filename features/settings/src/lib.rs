@@ -44,6 +44,8 @@ pub use types::{
 
 pub const OVERLAY_ID: &str = "dialog.settings";
 pub const PROVIDER_REMOVAL_OVERLAY_ID: &str = "dialog.settings.provider_removal";
+/// Fork-only: Add account on the Claude Agent row (`pages/claude_folders/add.rs`).
+pub const CLAUDE_ADD_OVERLAY_ID: &str = "dialog.settings.claude_add";
 pub const WORKTREE_DELETE_OVERLAY_ID: &str = "dialog.settings.worktree_delete";
 pub const ABOUT_NOTICES_OVERLAY_ID: &str = "dialog.settings.about_notices";
 pub use pages::theme_picker::OVERLAY_ID as THEME_PICKER_OVERLAY_ID;
@@ -665,6 +667,7 @@ pub fn poll(host: &mut dyn SettingsHost, now: f64, tx: &mut Tx) -> bool {
     changed |= pages::project::poll(host, tx);
     changed |= pages::about::poll(host, now, tx);
     changed |= pages::projects::poll(host);
+    changed |= pages::claude_folders::usage::poll(host, tx);
     changed
 }
 

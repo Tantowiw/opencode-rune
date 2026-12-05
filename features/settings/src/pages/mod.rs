@@ -4,6 +4,7 @@
 
 pub mod about;
 pub mod appearance;
+pub mod claude_folders;
 pub mod console_link;
 pub mod experimental;
 pub mod extensions;
@@ -185,6 +186,8 @@ pub struct State {
     pub extensions: extensions::State,
     /// The Connected row whose account menu, options or rename field is open on Providers.
     pub accounts: providers::Accounts,
+    /// Fork-only: the Claude Agent row's login folders, per server.
+    pub claude_folders: claude_folders::Store,
     /// Settings search in the rail (`search.rs`).
     pub find: crate::search::Find,
     /// Appearance's three font fields, as typed.
@@ -216,6 +219,7 @@ impl State {
     pub fn blur_fields(&mut self) {
         self.search.focused = false;
         self.accounts.blur();
+        self.claude_folders.add.blur();
         self.find.query.focused = false;
         self.fonts.blur();
         self.theme_picker.blur();
@@ -253,6 +257,10 @@ pub fn show_page(host: &mut dyn SettingsHost, page: Page) {
     if was_confirm {
         host.on_overlay_closed(crate::PROVIDER_REMOVAL_OVERLAY_ID);
     }
+    if host.settings_pages().claude_folders.add.is_open() {
+        let _ = claude_folders::add::step(&mut host.settings_pages_mut().claude_folders.add, claude_folders::add::Event::Close);
+        host.on_overlay_closed(crate::CLAUDE_ADD_OVERLAY_ID);
+    }
     // Leaving the page stops a recording (`page.synced`); the row just saved keeps its +.
     let _ = host.settings_pages_mut().shortcuts.capture.step(shortcuts::Event::Cancelled);
     host.settings_pages_mut().blur_fields();
@@ -261,7 +269,10 @@ pub fn show_page(host: &mut dyn SettingsHost, page: Page) {
         host.switch_server(&key);
     }
     match &page {
-        Page::Providers => host.sync_catalogs(None),
+        Page::Providers => {
+            host.sync_catalogs(None);
+            claude_folders::load(host);
+        }
         Page::Models => {
             host.sync_catalogs(None);
             models_title::load(host);

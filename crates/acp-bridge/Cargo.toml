@@ -8,6 +8,11 @@ license.workspace = true
 [dependencies]
 base64.workspace = true
 serde_json.workspace = true
+# Session terminals (`term`): the user's shell in a PTY, and its socket.
+portable-pty = "0.9"
+# Connect tickets: 128 bits from the OS (already in the lock file).
+getrandom = "0.2"
+tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 
 # Stop signals end the bridge as a closed stdin does (`admin::watch_signals`): safe API, no `unsafe` here.
 [target.'cfg(unix)'.dependencies]

@@ -71,9 +71,13 @@ impl Catalog {
 }
 
 impl Catalog {
-    /// The app's agent id for mode `value`: the mode's own name as an id (`Code` → `code`), since
-    /// the app shows the id (Devin's `accept-edits` is "Code").
+    /// The app's agent id for mode `value`. The app shows an agent's id capitalized
+    /// (`crates/session-view/src/pickers/host.rs:178`), so Devin's known modes go by permission
+    /// modes' names ([`permission_id`]); any other by its own name (`Code` → `code`).
     pub fn agent_id(&self, value: &str) -> String {
+        if let Some(id) = permission_id(value) {
+            return id.to_owned();
+        }
         self.modes.iter().find(|(v, _, _)| v == value).map_or_else(|| value.to_owned(), |(_, name, _)| slug(name))
     }
 
@@ -93,10 +97,26 @@ impl Catalog {
         }
     }
 
-    /// The mode an app agent id names (its slug, or the mode value itself).
-    fn mode_of(&self, agent: &str) -> Option<&str> {
-        self.modes.iter().find(|(v, name, _)| v == agent || slug(name) == agent).map(|(v, _, _)| v.as_str())
+    /// The mode an app agent id names: its id now, the slug of its name (what earlier picks
+    /// saved), or the mode value itself.
+    pub(crate) fn mode_of(&self, agent: &str) -> Option<&str> {
+        self.modes.iter().find(|(v, name, _)| v == agent || slug(name) == agent || self.agent_id(v) == agent).map(|(v, _, _)| v.as_str())
     }
+}
+
+/// Fork-only: Devin's modes shown as permission modes, as Claude Code's menu names them (the
+/// user's ask): `accept-edits` ("Code": edits go ahead, commands ask) is Accept edits, `smart`
+/// (the model approves what it judges safe) Auto, then Ask, Plan and Bypass permissions. Devin has
+/// no mode that asks before every edit, so there is no Manual.
+fn permission_id(value: &str) -> Option<&'static str> {
+    Some(match value {
+        "accept-edits" => "accept edits",
+        "smart" => "auto",
+        "ask" => "ask",
+        "plan" => "plan",
+        "bypass" => "bypass permissions",
+        _ => return None,
+    })
 }
 
 fn slug(name: &str) -> String {
@@ -150,6 +170,16 @@ impl Picks {
     pub fn read(options: &Value) -> Picks {
         let current = |category: &str| option(options, category).and_then(|o| o["currentValue"].as_str()).map(str::to_owned);
         Picks { model: current("model"), effort: current("thought_level"), speed: current("speed"), mode: current("mode") }
+    }
+
+    /// As the bridge's map keeps a session's (`bridge.rs`).
+    pub fn to_json(&self) -> Value {
+        json!({ "model": self.model, "effort": self.effort, "speed": self.speed, "mode": self.mode })
+    }
+
+    pub fn from_json(v: &Value) -> Picks {
+        let get = |k: &str| v[k].as_str().map(str::to_owned);
+        Picks { model: get("model"), effort: get("effort"), speed: get("speed"), mode: get("mode") }
     }
 
     /// Takes in what `other` knows.
@@ -211,14 +241,19 @@ impl SessionConfig {
     }
 
     /// The composer's view: `(agent, model)` as a session record or step names them.
+    /// What the agent hasn't said for this session yet (one not loaded since a restart) is the
+    /// agent's default, never the agent's own name, which names no mode or model.
     pub fn shown(&self, name: &str, catalog: Option<&Catalog>) -> (String, Value) {
-        let agent = self.current.mode.as_deref().map_or_else(|| name.to_owned(), |m| catalog.map_or_else(|| m.to_owned(), |c| c.agent_id(m)));
-        let id = match (&self.current.model, catalog) {
-            (Some(model), Some(c)) => c.model_id(model, self.current.speed.as_deref()),
+        let or_default = |now: &Option<String>, pick: fn(&Picks) -> &Option<String>| now.clone().or_else(|| catalog.and_then(|c| pick(&c.defaults).clone()));
+        let (mode, model) = (or_default(&self.current.mode, |p| &p.mode), or_default(&self.current.model, |p| &p.model));
+        let (speed, effort) = (or_default(&self.current.speed, |p| &p.speed), or_default(&self.current.effort, |p| &p.effort));
+        let agent = mode.as_deref().map_or_else(|| name.to_owned(), |m| catalog.map_or_else(|| m.to_owned(), |c| c.agent_id(m)));
+        let id = match (&model, catalog) {
+            (Some(model), Some(c)) => c.model_id(model, speed.as_deref()),
             (Some(model), None) => model.clone(),
             (None, _) => name.to_owned(),
         };
-        let model = json!({ "id": id, "providerID": name, "variant": self.current.effort.clone().unwrap_or_else(|| "default".into()) });
+        let model = json!({ "id": id, "providerID": name, "variant": effort.unwrap_or_else(|| "default".into()) });
         (agent, model)
     }
 }
@@ -290,8 +325,12 @@ impl Bridge {
     /// The agent says what session `sid` runs with (a `session/new` or `session/set_config_option`
     /// answer, a `config_option_update`, a `current_mode_update`).
     pub fn config_seen(&mut self, sid: &str, picks: Picks) {
-        if let Some(s) = self.sessions.get_mut(sid) {
-            s.config.current.merge(picks);
+        let Some(s) = self.sessions.get_mut(sid) else { return };
+        let before = s.config.current.clone();
+        s.config.current.merge(picks);
+        // Kept in the map, so a session reopened after a restart shows its mode and model at once.
+        if s.config.current != before {
+            self.save_map();
         }
     }
 
@@ -400,7 +439,11 @@ impl Bridge {
                 let first = |(v, _, _): &&(String, String, String)| c.defaults.mode.as_deref() != Some(v.as_str());
                 let mut modes: Vec<_> = c.modes.iter().collect();
                 modes.sort_by_key(first);
-                Value::Array(modes.into_iter().map(|(_, n, d)| agent_entry(&slug(n), n, d)).collect())
+                Value::Array(modes.into_iter().map(|(v, n, d)| {
+                    let id = c.agent_id(v);
+                    let name = permission_id(v).map_or_else(|| n.clone(), |_| opencode_capitalize(&id));
+                    agent_entry(&id, &name, d)
+                }).collect())
             }
             (Some(c), false) => {
                 let first = |(v, _, _): &&(String, String, bool)| c.defaults.model.as_deref() != Some(v.as_str());
@@ -431,6 +474,12 @@ impl Bridge {
             None => json!([]),
         }
     }
+}
+
+/// `Accept edits` from `accept edits`, as the app capitalizes an agent's id.
+fn opencode_capitalize(id: &str) -> String {
+    let mut chars = id.chars();
+    chars.next().map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
 }
 
 fn agent_entry(id: &str, name: &str, description: &str) -> Value {

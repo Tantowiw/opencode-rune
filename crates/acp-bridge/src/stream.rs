@@ -226,6 +226,8 @@ impl Bridge {
 
     pub fn rename(&mut self, sid: &str, title: &str) {
         let Some(s) = self.sessions.get_mut(sid) else { return };
+        let title = s.meta.titled(title);
+        let title = title.as_str();
         if s.meta.title == title {
             return;
         }

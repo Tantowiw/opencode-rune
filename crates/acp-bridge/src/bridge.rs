@@ -115,6 +115,15 @@ pub struct Bridge {
     pub deletes: HashMap<u64, Result<(), String>>,
     /// The agent's models, thinking levels and modes (`config`).
     pub catalog: crate::config::CatalogState,
+    /// Session terminals (`term`): a deleted session's end with it, all end on the way out.
+    pub terms: Arc<crate::term::Terminals>,
+    /// The delegation endpoint file, while it is published (`endpoint`).
+    pub published: Option<crate::endpoint::Published>,
+    /// Where `delegate-policy.json` is: the folder above this bridge's own.
+    pub policy_dir: std::path::PathBuf,
+    /// Delegation worktrees (canonical) by the canonical folder of the project they belong to
+    /// (`delegate`).
+    pub sandboxes: BTreeMap<String, String>,
 }
 
 pub fn run(config: crate::Config, disk: Disk, listener: TcpListener, port: u16) -> i32 {
@@ -122,11 +131,18 @@ pub fn run(config: crate::Config, disk: Disk, listener: TcpListener, port: u16) 
     // The bridge's "server location": the user's home, as a shell's would be, never the folder the
     // app happened to start in (`/` when macOS opens it from the Finder).
     let home = std::env::home_dir().or_else(|| std::env::current_dir().ok()).and_then(|p| p.to_str().map(str::to_owned)).unwrap_or_else(|| "/".into());
-    let guard = Arc::new(Guard { password: config.password.clone(), port, home: home.clone() });
+    let terms = Arc::new(crate::term::Terminals::default());
+    let delegate = crate::endpoint::new_token();
+    let guard = Arc::new(Guard { password: config.password.clone(), delegate: delegate.clone(), port, home: home.clone(), terms: terms.clone() });
     if let Err(error) = http::serve(listener, guard, tx.clone()) {
         eprintln!("acp-bridge: serve: {error}");
         return 1;
     }
+    // Published once the bridge serves, so a reader never finds an endpoint nobody answers on.
+    let published = delegate.as_deref().and_then(|token| {
+        let endpoint = crate::endpoint::Endpoint { port, token, name: &config.name, title: &config.title, one_session: config.one_session };
+        crate::endpoint::Published::write(&config.data_dir, &endpoint).map_err(|error| eprintln!("acp-bridge: writing {}: {error}", crate::endpoint::FILE)).ok()
+    });
     let ticker = tx.clone();
     std::thread::Builder::new()
         .name("acp-tick".into())
@@ -140,7 +156,8 @@ pub fn run(config: crate::Config, disk: Disk, listener: TcpListener, port: u16) 
         crate::admin::watch_stdin(tx.clone());
     }
     crate::admin::watch_signals(tx.clone());
-    let mut bridge = Bridge::new(config, disk, tx, home);
+    let mut bridge = Bridge::new(config, disk, tx, home, terms);
+    bridge.published = published;
     bridge.start_agent();
     // The loop holds a sender itself: it ends when the bridge's life does (state machine 11).
     for event in rx {
@@ -154,7 +171,8 @@ pub fn run(config: crate::Config, disk: Disk, listener: TcpListener, port: u16) 
 }
 
 impl Bridge {
-    fn new(config: crate::Config, disk: Disk, tx: Sender<Event>, cwd: String) -> Bridge {
+    fn new(config: crate::Config, disk: Disk, tx: Sender<Event>, cwd: String, terms: Arc<crate::term::Terminals>) -> Bridge {
+        let policy_dir = config.data_dir.parent().map_or_else(|| config.data_dir.clone(), std::path::Path::to_path_buf);
         let mut bridge = Bridge {
             tx,
             name: config.name,
@@ -179,9 +197,13 @@ impl Bridge {
             canon: HashMap::new(),
             cwd,
             caps: crate::admin::Caps::default(),
+            terms,
             life: crate::admin::Life::Serving,
             deletes: HashMap::new(),
             catalog: crate::config::CatalogState::Unknown,
+            published: None,
+            policy_dir,
+            sandboxes: BTreeMap::new(),
         };
         bridge.restore_map();
         bridge
@@ -444,7 +466,9 @@ impl Bridge {
         if located && let Some(s) = self.sessions.get(sid) {
             envelope["location"] = json!({ "directory": s.meta.directory });
         }
-        self.hub.broadcast(&envelope, Instant::now());
+        // A delegate hears that something happened to its own sessions, and nothing of what.
+        let hint = self.sessions.get(sid).filter(|s| s.meta.delegated.is_some()).map(|_| json!({ "type": ty, "sessionID": sid }));
+        self.hub.broadcast(&envelope, hint.as_ref(), Instant::now());
     }
 
     // ---- Paths ----------------------------------------------------------------------------------
@@ -463,8 +487,8 @@ impl Bridge {
 
     /// A session record for `directory` (its project worked out once).
     pub fn meta(&mut self, directory: &str) -> Meta {
-        let canonical = self.canonical(directory);
-        Meta { directory: directory.to_owned(), project: ids::project_id(&canonical), ..Meta::default() }
+        let owner = self.owner_of(directory);
+        Meta { directory: directory.to_owned(), project: ids::project_id(&owner), ..Meta::default() }
     }
 
     /// Remembers `dir`'s project; true when it is new.
@@ -473,7 +497,8 @@ impl Bridge {
             return false;
         }
         let canonical = self.canonical(dir);
-        if self.projects.contains_key(&canonical) {
+        // A delegation's worktree belongs to its parent's project.
+        if self.projects.contains_key(&canonical) || self.sandboxes.contains_key(&canonical) {
             return false;
         }
         let git = std::path::Path::new(&canonical).join(".git").exists();
@@ -499,9 +524,12 @@ impl Bridge {
             meta.viewed = entry["viewed"].as_i64();
             meta.archived = entry["archived"].as_i64();
             meta.outcome = entry["outcome"].as_str().map(str::to_owned);
+            meta.delegated = entry["delegated"].as_object().map(|o| Value::Object(o.clone()));
             let transcript = if entry["owned"] == true { Transcript::Stored } else { Transcript::Absent };
             self.by_acp.insert(acp.to_owned(), id.to_owned());
-            self.sessions.insert(id.to_owned(), Session::new(id.to_owned(), meta, Link::Unloaded { acp: acp.to_owned() }, transcript));
+            let mut session = Session::new(id.to_owned(), meta, Link::Unloaded { acp: acp.to_owned() }, transcript);
+            session.config.current = crate::config::Picks::from_json(&entry["picks"]);
+            self.sessions.insert(id.to_owned(), session);
         }
         for p in map["projects"].as_array().into_iter().flatten() {
             if let Some(dir) = p["canonical"].as_str() {
@@ -511,6 +539,7 @@ impl Bridge {
         }
         self.deleted = map["deleted"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
         self.probes = map["probes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+        self.restore_sandboxes();
         // The agent's choices as last seen: the app's pickers have them before the agent answers.
         self.learn_catalog(&map["catalog"]["options"].clone(), true);
         if let (crate::config::CatalogState::Known(c), Some(defaults)) = (&mut self.catalog, map["catalog"]["defaults"].as_object()) {
@@ -547,7 +576,7 @@ impl Bridge {
                 Some(json!({
                     "id": s.id, "acp": s.acp()?, "directory": m.directory, "title": m.title,
                     "created": m.created, "updated": m.updated, "busy": m.busy, "idle": m.idle,
-                    "viewed": m.viewed, "outcome": m.outcome, "archived": m.archived, "owned": s.transcript.owned(),
+                    "viewed": m.viewed, "outcome": m.outcome, "archived": m.archived, "owned": s.transcript.owned(), "picks": s.config.current.to_json(), "delegated": m.delegated,
                 }))
             })
             .collect();

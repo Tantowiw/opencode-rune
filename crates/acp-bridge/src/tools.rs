@@ -266,6 +266,30 @@ impl Tool {
             ("grep" | "glob" | "search", _) | (_, "search") => ("grep", json!({ "pattern": input["pattern"].as_str().or_else(|| input["query"].as_str()).unwrap_or(""), "path": input["path"].as_str().map(rel) })),
             ("fetch" | "web_fetch", _) | (_, "fetch") => ("webfetch", json!({ "url": input["url"] })),
             ("todo_write", _) => ("todowrite", json!({ "todos": input["todos"] })),
+            // Devin's `skill` (shapes from its own history): `{skill}` or `{command:"invoke", skill}`
+            // loads one, shown as OpenCode's skill ("Loaded megaplan skill", the name read from
+            // `input.name`, `crates/session-view/src/tools/lists.rs:253`); `{command:"search",
+            // keywords, path?}` looks for skills, shown as a search; anything else (`list`) as a call.
+            ("skill", _) => match (input["command"].as_str(), input["skill"].as_str()) {
+                (None | Some("invoke"), Some(name)) => ("skill", json!({ "name": name })),
+                (Some("search"), _) => {
+                    let words = input["keywords"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
+                    ("grep", json!({ "pattern": clip(&words, NAME_LIMIT), "path": input["path"].as_str().filter(|p| *p != ".").map(rel) }))
+                }
+                // Until its input arrives it is a skill still loading ("Skill").
+                (None, None) => ("skill", json!({})),
+                _ => ("skills", input.clone()),
+            },
+            ("find_file_by_name", _) => ("glob", json!({ "pattern": input["pattern"], "path": input["path"].as_str().map(rel) })),
+            ("web_search", _) => ("websearch", json!({ "query": input["query"] })),
+            ("code_search", _) => ("grep", json!({ "pattern": clip(input["search_term"].as_str().unwrap_or(""), NAME_LIMIT), "path": input["search_folder_absolute_uri"].as_str().map(rel) })),
+            ("view_image", _) => ("read", json!({ "path": path() })),
+            // An MCP server's tool, named as OpenCode names one (`<server>_<tool>`).
+            ("mcp_call_tool", _) if input["server_name"].is_string() && input["tool_name"].is_string() => {
+                let name = format!("{}_{}", input["server_name"].as_str().unwrap_or(""), input["tool_name"].as_str().unwrap_or(""));
+                let args = if input["arguments"].is_object() { input["arguments"].clone() } else { json!({}) };
+                return vec![(name, args)];
+            }
             (other, _) => return vec![(other.to_owned(), if input.is_null() { json!({}) } else { input.clone() })],
         };
         vec![(part.0.to_owned(), part.1)]

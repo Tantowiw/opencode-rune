@@ -21,7 +21,12 @@ use crate::bridge::Event;
 use crate::rpc::RpcError;
 
 /// Variables the agent must not inherit.
-const SECRETS: [&str; 2] = ["OPENCODE_ACP_PASSWORD", "OPENCODE_SERVER_PASSWORD"];
+pub const SECRETS: [&str; 2] = ["OPENCODE_ACP_PASSWORD", "OPENCODE_SERVER_PASSWORD"];
+
+/// Set on the agent's process (and so inherited by what it starts): it is a worker. An agent that
+/// reads OpenCode's MCP servers (Devin does) starts `--acp-mcp` itself, and that MCP then offers no
+/// tools, so a delegated agent never delegates again (`docs/acp-delegate-plan.md` §5).
+pub const WORKER_ENV: &str = "OPENCODE_ACP_WORKER";
 
 /// What the agent's threads send the loop.
 pub enum Incoming {
@@ -172,6 +177,7 @@ impl Process {
         for name in SECRETS {
             cmd.env_remove(name);
         }
+        cmd.env(WORKER_ENV, program);
         let mut child = cmd.spawn()?;
         let mut stdin = child.stdin.take().ok_or_else(|| std::io::Error::other("no agent stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| std::io::Error::other("no agent stdout"))?;

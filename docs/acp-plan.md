@@ -1,6 +1,6 @@
 # Plan: Integrasi agent ACP (Devin CLI) ke OpenCode (Rune)
 
-Status: **rev 2 — Fase 0–3, 2.5 dan 4 (model/thinking/mode Devin) selesai (lihat `docs/acp-progress.md`)** · Branch: `feat/acp-client` · Belum ada kode yang ditulis.
+Status: **rev 2 — Fase 0–3, 2.5, 4 (model/thinking/mode Devin) dan 5 (terminal session, `docs/acp-contract.md` §15) selesai (lihat `docs/acp-progress.md`)** · Branch: `feat/acp-client` · Belum ada kode yang ditulis.
 
 ## 1. Tujuan
 

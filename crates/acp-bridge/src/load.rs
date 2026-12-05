@@ -46,7 +46,16 @@ impl Bridge {
                 self.create_failed(sid, &message);
                 self.pump_opens();
             }
-            LinkEffect::Ready { replay } => {
+            LinkEffect::Ready { mut replay } => {
+                // The replay names no mode or model (`replay.rs` puts the agent's name): its turns
+                // show the ones the session runs with (the load's answer), as a turn the bridge runs does.
+                if let Some(s) = self.sessions.get(sid) {
+                    let (agent, model) = s.config.shown(&self.name, crate::config::known(&self.catalog));
+                    for m in replay.iter_mut().filter(|m| m["type"] == "assistant" && m["agent"] == self.name.as_str()) {
+                        m["agent"] = agent.clone().into();
+                        m["model"] = model.clone();
+                    }
+                }
                 self.ensure_transcript(sid);
                 // Ignored for a session the bridge owns: its own record wins (R3).
                 self.transcript_event(sid, TranscriptEvent::Replayed(replay));

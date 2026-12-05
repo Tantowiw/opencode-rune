@@ -88,6 +88,8 @@ pub struct Ask {
     /// What `permission.asked` said, for `GET …/permission`.
     pub shown: Value,
     pub state: AskState,
+    /// When it was asked (ms): `GET …/permission` says it, so a delegate can tell how long it waits.
+    pub at: i64,
 }
 
 pub fn step(ask: &mut Ask, event: AskEvent) -> AskEffect {
@@ -206,7 +208,7 @@ impl Bridge {
         if let Some(t) = tool {
             data["source"] = json!({ "type": "tool", "messageID": live.assistant, "id": t.call });
         }
-        live.asks.push(Ask { id: id.clone(), tool: acp_call, shown: data.clone(), state: AskState::Asked { request: request.clone(), options } });
+        live.asks.push(Ask { id: id.clone(), tool: acp_call, shown: data.clone(), state: AskState::Asked { request: request.clone(), options }, at: ids::now_ms() });
         self.emit("permission.asked", &sid, true, data);
         None
     }
@@ -214,7 +216,12 @@ impl Bridge {
     /// `GET …/permission`: the requests still waiting (authoritative after a reconnect).
     pub fn permissions(&self, sid: &str) -> Response {
         let Some(s) = self.sessions.get(sid) else { return Response::error(404, "Session not found") };
-        let asked: Vec<Value> = s.turn.live().into_iter().flat_map(|l| l.asks.iter()).filter(|a| matches!(a.state, AskState::Asked { .. })).map(|a| a.shown.clone()).collect();
+        let mut asked: Vec<Value> = Vec::new();
+        for a in s.turn.live().into_iter().flat_map(|l| l.asks.iter()).filter(|a| matches!(a.state, AskState::Asked { .. })) {
+            let mut shown = a.shown.clone();
+            shown["askedAt"] = a.at.into();
+            asked.push(shown);
+        }
         Response::ok(json!({ "data": asked }))
     }
 

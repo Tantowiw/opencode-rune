@@ -3,7 +3,7 @@
 
 use super::{SETTINGS_PAGES, SETTINGS_SCREEN};
 use opencode_feature_settings::{
-    ABOUT_NOTICES_OVERLAY_ID, OVERLAY_ID, PROVIDER_REMOVAL_OVERLAY_ID, Scheme, Settings,
+    ABOUT_NOTICES_OVERLAY_ID, CLAUDE_ADD_OVERLAY_ID, OVERLAY_ID, PROVIDER_REMOVAL_OVERLAY_ID, Scheme, Settings,
     THEME_PICKER_OVERLAY_ID, WORKTREE_DELETE_OVERLAY_ID, back_to_app, change_settings, close_settings, open_settings,
     open_settings_at, pages, search, set_fold_user, set_scheme, set_show_agent, settings_key,
     toggle_settings,
@@ -274,6 +274,22 @@ impl Feature<App> for SettingsFeature {
                 .above("dialog.servers")
                 .with_dismiss(|s, tx| {
                     pages::providers::step_accounts(s, pages::providers::Event::Cancel, tx);
+                }),
+        );
+        // Fork-only: Add account on the Claude Agent row.
+        builder.register_overlay(
+            OverlayRegistration::<App>::new(CLAUDE_ADD_OVERLAY_ID)
+                .with_render(crate::overlays::layer::ELEVATED_DIALOG, |s, cx| {
+                    if s.settings_open() {
+                        let p = crate::palette::pal(s.dark(cx));
+                        pages::claude_folders::dialog::view(s, p, cx)
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .above("dialog.servers")
+                .with_dismiss(|s, tx| {
+                    pages::claude_folders::add::close(s, tx);
                 }),
         );
         use crate::tick::stage;

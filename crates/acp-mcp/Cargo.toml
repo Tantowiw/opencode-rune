@@ -1,0 +1,19 @@
+[package]
+name = "acp-mcp"
+version = "0.0.1"
+description = "MCP server that hands work to ACP agents (Devin, omp, Pi) through the running app's bridges"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+serde_json.workspace = true
+# Plain HTTP to 127.0.0.1 (no TLS): not opencode-kit, which pulls the whole UI stack in. Its agents start
+# from net-trust, as every agent of the app does (an `http://` base reads no certificate store).
+ureq.workspace = true
+net-trust = { path = "../net-trust" }
+# Session and message ids, from the OS.
+getrandom = "0.2"
+
+[lints]
+workspace = true

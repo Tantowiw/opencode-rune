@@ -694,3 +694,213 @@ over the Agent Client Protocol"); omp tak terpasang di PATH uji → diam; Add pr
 | m7 `preludes` | Dibuang saat session dilupakan |
 | m8 gerbang/uji | PATH tanpa pi-acp, pi-acp tanpa pi, proses yatim: diuji (di atas) |
 | Nit | `--name` tidak valid → keluar 2 dengan pesan; komentar `app.js` |
+
+## Fase 5 — Terminal session (4 Des 2026, branch `feat/acp-terminal`)
+
+**Isi:**
+- Tab Terminal di session Devin, lewat `crates/acp-bridge/src/term.rs` (daftar terminal, PTY, rute HTTP, tiket) dan `term_ws.rs` (WebSocket).
+- `http.rs` melayani rute terminal di thread koneksi, dan socket diautentikasi oleh tiket.
+- Session yang dihapus mengakhiri terminalnya (`admin.rs forget`), dan `shutdown` mengakhiri semuanya.
+- `/api/info` mengiklankan `persistentPty`.
+- Kontrak ada di `docs/acp-contract.md` §15.
+
+**Verifikasi:**
+- `cargo clippy -p acp-bridge --all-targets -D warnings` bersih, `scripts/guardrails.sh` 11/11, build `dev-fast` berhasil.
+- **Uji protokol** (klien Bun meniru app) lolos:
+  - kapabilitas;
+  - buat (cwd, ukuran, `/bin/zsh`) dan daftar;
+  - `attached` sebagai controller dengan `inputProtocol` 1, lalu `replay_complete`;
+  - echo, dan resize → `resized` dengan `stty size` 40×120;
+  - observer menerima replay dan inputnya dibuang;
+  - tiket kedua kali atau tanpa tiket → ditolak;
+  - ganti nama (`title_changed`) dan kembali ke judul awal;
+  - snapshot dengan `head 0`;
+  - takeover → `controller_changed`;
+  - `exit 3` → `exited` (3) dan close 1000 ke kedua socket, status `exited`, sambungan baru ke terminal itu → 4404;
+  - DELETE → 204, socket 4404, shell mati, snapshot 404;
+  - HTTP tanpa auth → 401;
+  - jembatan keluar → shell mati.
+- **Uji UI** (Drive, app sungguhan): session Devin → ⌃\` membuka "Terminal 1" → `echo hi-$((6*7)); stty size; pwd` menampilkan `hi-42`, `39 96` (mengikuti panel) dan folder proyek. Saat app ditutup, `zsh -l` ikut mati.
+- 3 session uji Devin dihapus (filter cwd scratchpad sesi ini saja), sehingga riwayat kembali berisi 50 session.
+
+**Batasan yang diketahui:**
+- Terminal tidak bertahan setelah app di-restart, karena jembatan hidup bersama app.
+- Tanpa emulator VT, judul dari shell (OSC) tidak dibaca; tab memakai "Terminal N" atau nama dari pengguna.
+- Checkpoint saat resize atau buffer terpotong berupa output mentah, jadi bisa terlihat sedikit berbeda sampai shell menggambar ulang.
+
+### Review Fase 5 dan perbaikannya (4 Des 2026)
+
+Review independen menemukan 4 masalah High, 6 Medium dan 11 Low. Semua kecuali satu diperbaiki di `term.rs` dan `term_ws.rs`, yang kini disusun ulang:
+
+- **H1 (terminal yang keluar tidak pernah dibuang):** shell yang keluar kini dibuang dari daftar (`forget`) dan PTY-nya dilepas. App memang menutup tab tanpa DELETE; token atau snapshot berikutnya mendapat 404, yang dibaca klien sebagai "exited".
+- **H2 dan M4 (kueri terminal tak dijawab):** `answers` menjawab DA1 (`CSI c`), DSR (`CSI 5n`), dan di Windows CPR (`CSI 6n`, yang ditanyakan ConPTY saat mulai karena `INHERIT_CURSOR`). Kueri yang terpotong di antara dua kali baca tetap terlihat (`carry`).
+- **H3 (handle PTY tak pernah dilepas):** handle PTY (`Pty`) kini hanya ada di `Life::Running`. Saat keluar atau berakhir, handle dilepas (`Effect::Release`). Thread pembaca dan penunggu hanya memegang `Weak`, sehingga ConPTY tertutup dan pembacanya berhenti.
+- **H4 (tanpa backpressure, Ctrl+C tertahan):** output kini memakai model pull. Output disimpan di `VecDeque`, tiap socket mengirim dari posisinya sendiri saat di-*poke* (paling banyak satu poke tertunda per socket), dan socket yang tertinggal mendapat reset `resized` dengan checkpoint. Input klien didekode di thread pembaca socket, sehingga tidak antre di belakang output.
+- **M1 (checkpoint mulai di tengah escape sequence):** checkpoint kini selalu disejajarkan ke batas baris saat ada byte yang hilang.
+- **M2 (pemangkasan output mahal):** `VecDeque` memangkas dari depan tanpa memindahkan 4 MB.
+- **M3 (socket menghabiskan slot HTTP):** socket mengembalikan slot HTTP saat upgrade dan punya batas sendiri, `MAX_SOCKETS` 48. Batas terminal kini 32.
+- **M5 (bukan state machine eksplisit):** `Life {Running{pty, control, attachments}, Exited{code}}` dengan satu `step(&mut State, given, Event) -> Vec<Effect>`. `Control {Nobody, Held}` dan `Title {Given, User}` menggantikan field ganda. Efeknya (Tell/Close/Resize/Input/Release) dijalankan di luar lock.
+- **M6 (input hilang saat tak ada pengendali):** saat tidak ada pengendali, frame pertama dari non-observer mengambil kendali.
+- **Low:**
+  - L1: rahasia dihapus dari env shell (`agent::SECRETS`);
+  - L2: tiket dari `getrandom`;
+  - L3: resize di luar lock, dan sisi grid dibatasi ≤ 1000;
+  - L5: child dimatikan saat spawn gagal;
+  - L6: `EINTR` diulang;
+  - L7: batas terminal dicek dan dimasukkan di bawah satu lock;
+  - L8: `Gate::Closed` setelah `end_all`;
+  - L9: `GET /api/config/shell` (Windows: pwsh, powershell, Git Bash, cmd; selain itu `$SHELL`), dipakai juga sebagai shell default;
+  - L10: socket dikunci dengan serial jembatan;
+  - L11: tertangani oleh reset `Behind`.
+- **Tidak diubah, L4:** pembunuhan di Unix hanya memakai SIGHUP dari portable-pty. Setelah H3, master ditutup saat berakhir, sehingga shell tetap menerima SIGHUP. Program yang sengaja mengabaikan HUP (`nohup`) dibiarkan hidup, seperti di terminal biasa.
+
+**Verifikasi ulang:**
+- clippy `acp-bridge` bersih dan guardrails 11/11.
+- Uji protokol: semua yang sebelumnya lolos tetap lolos, ditambah:
+  - terminal yang sudah keluar hilang dari daftar (token dan snapshot 404);
+  - DA1 dijawab (`da-len=8`);
+  - banjir `cat /dev/urandom | base64` (8 MB dalam 1,5 detik) lalu Ctrl+C: prompt kembali dalam **53 ms**, RSS jembatan 31 MB;
+  - 5 kali attach ulang berturut-turut;
+  - `/api/config/shell` → `[{zsh, /bin/zsh}]`.
+- Uji UI ulang: terminal berjalan, lalu `exit` menutup tabnya.
+- Windows (H2, ConPTY) belum diuji di mesin Windows.
+
+## Nama tool Devin dan mode izin (4 Des 2026, branch `fix/acp-tool-names`)
+
+Temuan saat pengguna mencoba app:
+
+**1. Skill tampil sebagai "Skill" tanpa nama.**
+- **Penyebab:** tool `skill` Devin membawa `{skill}` atau `{command:"invoke"|"search"|"list", …}`, sedangkan app membaca `input.name` (`crates/session-view/src/tools/lists.rs:253`).
+- **Perbaikan di `tools.rs describe`:**
+  - `invoke`/`{skill}` → `skill {name}` ("Loaded megaplan skill");
+  - `search` → `grep {pattern: kata kunci}`;
+  - `list` → baris generik `skills`.
+- **Tool lain ikut dipetakan:**
+  - `find_file_by_name` → `glob`
+  - `web_search` → `websearch`
+  - `code_search` → `grep`
+  - `view_image` → `read`
+  - `mcp_call_tool` → `<server>_<tool>` (hanya kalau server diketahui; saat replay Devin hanya mengirim argumen dalam).
+- **Bentuk argumen:** diambil dari riwayat Devin pengguna (`~/.local/share/devin/cli/sessions.db`, hanya baca).
+
+**2. Mode izin tidak terlihat.**
+- **Penyebab:** pemilih mode Devin sudah ada (pemilih agent), tapi:
+  - session yang dibuka ulang setelah restart dan riwayat hasil replay bertanda `agent: "devin"` dan model `devin`, sehingga composer menampilkan "Devin / Devin";
+  - label dibuat app dari id agent dengan huruf pertama dikapitalkan (`crates/session-view/src/pickers/host.rs:178`), sehingga muncul "Bypass-permissions".
+- **Perbaikan di `config.rs`, `bridge.rs`, `load.rs`:**
+  - Mode Devin ditampilkan sebagai mode izin (pilihan pengguna, mengikuti menu Claude Code). Id baru: `accept edits` (Code), `auto` (Smart), `ask`, `plan`, `bypass permissions`. Id lama (`code`, …) tetap dikenali. Devin tidak punya mode yang selalu bertanya, jadi tidak ada "Manual".
+  - Pilihan per session (model, thinking, speed, mode) disimpan di peta (`picks`) dan dibaca lagi saat boot.
+  - Yang belum diketahui jatuh ke default Devin, bukan ke nama agent.
+  - Pesan replay diberi mode dan model dari jawaban `session/load` (di `LinkEffect::Ready`).
+
+**Verifikasi:**
+- clippy `acp-bridge` bersih.
+- Dua session lama asli dimuat lewat jembatan terisolasi:
+  - nama skill terbaca ("hyperframes", "browser-harness");
+  - pencarian skill tampil sebagai pencarian;
+  - agent dan model pesan sesuai session (`bypass permissions`, `swe-2-high`), bukan `devin`.
+- **UI (Drive):** session yang dibuka ulang menampilkan "Accept edits ✓", menunya Accept edits / Auto / Ask / Plan / Bypass permissions, dan modelnya Fusion.
+- **Ganti mode** auto → plan → bypass permissions dikonfirmasi Devin, dan id lama `code` → accept edits.
+
+
+## Delegasi ke agent ACP lewat MCP — Fase 0 dan 1 (5 Des 2026, branch `feat/acp-delegate`)
+
+Rencana: `docs/acp-delegate-plan.md` (rev 3, disetujui). Jawaban spike dan kontrak: `docs/acp-contract.md` §16.
+
+**Fase 0 (spike), ringkas:**
+- Claude Code, agent OpenCode biasa dan Claude Agent (dengan MCP di `opencode.json`) semuanya menyelesaikan panggilan tool 70 dan 330 detik; tidak ada batas yang ketemu. Claude Agent **tidak** membaca `.mcp.json` proyek milik Claude Code, hanya `opencode.json`.
+- Mode hanya-baca belum terbukti ditegakkan harness: Devin `plan`/`ask` menolak mencoba menulis (perilaku), omp `plan` memblokir tool tulis tapi shell hanya jadi permintaan izin. Worktree sekali pakai dan `reviewer_modified` (Fase 2) tetap perlu.
+- Session delegasi di folder yang belum jadi proyek di app tampil di daftar session server di Home, bukan sebagai proyek di sidebar.
+- Windows hanya dipikirkan (tidak ada mesin Windows): lihat kontrak §16.1 (d).
+
+**Fase 1 (jembatan dan inti MCP):**
+- **Jembatan (`crates/acp-bridge`):**
+  - `endpoint.rs` (baru): token delegasi 128 bit, daftar rute yang boleh dipakainya, dan `endpoint.json` (atomik, 0600, ditarik saat `quit`).
+  - `http.rs`: `Guard` menerima password (lingkup penuh) atau token (lingkup delegasi); lingkup dicek sebelum rute berkas dan terminal; `Request.scope`.
+  - `delegate.rs` (baru): `POST /acp/delegate/mark`, `GET /acp/delegate/:sid`, dan penolakan 403 bagi token yang mencoba prompt/interrupt/pilih pada session yang belum ditandai.
+  - `Meta.delegated` dan `Meta::titled`: judul `⇢ …` bertahan terhadap penggantian nama dari agent dan penyegaran daftar; tersimpan di peta.
+  - `/api/info.acp` memuat `one_session` dan `delegate_api`.
+- **Crate baru `crates/acp-mcp`** (`forbid(unsafe_code)`, pakai `ureq`, tiap file < 450 baris): `mcp` (stdio, event loop, konkurensi, cancel, progres; state machine koneksi), `discover` (penemuan; state machine `Unknown/Found/Stale`), `events` (pemantau SSE per jembatan; state machine `Connecting/Live/Backoff`), `delegate` (state machine `Validating → … → Watching`), `status`, `session`, `git`, `roles` (hanya baca, validasi, pembatasan dari berkas proyek), `catalog`, `tools`, `schema`, `ids`, `client`. Tool: `list_agents`, `roles`, `delegate`, `wait` (banyak session), `result`, `stop`.
+- **App:** `launch/acp_mcp.rs` (cabang `--acp-mcp`, `--data-dir`, `ACP_MCP_WAIT_SECONDS`, `ACP_MCP_ROLES`), dipanggil dari `run_native` tepat sesudah `--acp-bridge`. `launch/mod.rs` tetap 799 baris (dua `pub use` Windows digabung menjadi satu, satu atribut ganda dibuang).
+- **Skrip dev:** `scripts/acp-mcp-client.ts` (Bun, tanpa asersi): memulai server, memanggil tool yang disebut berurutan, mencetak jawabannya.
+
+**Verifikasi** (app Drive terisolasi `RUNE_DIRS_ROOT`, proyek git di scratch, Devin model default, `--acp-mcp` dengan `RUNE_DIRS_ROOT` yang sama):
+- `list_agents`: tiga agent (Devin 122 model, omp 30, Pi 16) dengan mode dan default; `roles` memvalidasi tiga peran bawaan.
+- **Done criteria Fase 1:**
+  - delegasi Devin (`bypass permissions`, buat `hello.txt`) → session `⇢` tampil di Home app dan dibuka dari sana → `idle` dengan jawaban "I created `hello.txt` containing exactly `hi`." dan `changed_files: [hello.txt added]` + diff dari git;
+  - dengan `accept edits`, izin shell tampil di dock app dan terlapor `needs_permission` (`{tool: shell, summary}`); disetujui lewat klik "Allow once" di UI → `wait` kembali `running`, lalu hasil dari git;
+  - pilihan salah (model, mode, role+agent, folder relatif, worktree `new`) ditolak dengan pesan jelas tanpa membuat session; pilihan yang jembatan buang diam-diam (effort `turbo`) tertangkap verifikasi (`strict` → tidak ada prompt; `strict:false` → `warnings`); omp dengan model, effort, mode semuanya terverifikasi di `effective`;
+  - tanpa app (folder kosong, endpoint basi, token salah): pesan menyebut folder yang dicari dan build lain yang punya jembatan;
+  - token delegasi: 403 untuk `fs/read`, `fs/list`, terminal, balasan izin, `DELETE`, `PATCH`; 401 untuk token salah/kosong.
+- Tambahan: dua delegasi paralel + `wait` banyak session (kembali saat satu selesai); `stop` di tengah turn saat `wait` terbuka (keduanya kembali `stopped`); progres dan cancel; Pi sibuk ditolak tanpa `force`; jembatan di-`kill -9` → plugin menyalakan ulang dan proses MCP yang sama menemukannya lagi; SIGTERM ke app → `endpoint.json` hilang; MCP baru menyambung ke session lama lewat `GET /acp/delegate/:sid`.
+- `cargo clippy -p acp-bridge -p acp-mcp --all-targets -- -D warnings` bersih; `scripts/guardrails.sh` → 11/11.
+- Dibersihkan: sesi Devin uji (hanya yang `cwd`-nya di scratch sesi ini, lewat `session/delete`) dan sesi `opencode run` uji (`spike-*`, `--archived`). Sesi omp dan Pi uji tidak bisa dihapus lewat ACP (omp tidak punya `session/delete`) dan tetap di penyimpanan masing-masing, `cwd`-nya di folder scratch.
+
+**Belum diverifikasi:** Windows; Claude Code/OpenCode sebagai orchestrator **lewat skill** (Fase 3); `follow_up`, `review`, `worktree_remove`, worktree `new`, `stalled`, rekonstruksi penuh (Fase 2); pendaftaran MCP di konfigurasi nyata (Fase 3, menunggu izin); model Devin non-default (kuota).
+
+**Penyimpangan dari rencana:**
+- `mark` dipindah ke sesudah `Create` (sebelum pilihan diverifikasi), dan token delegasi hanya boleh men-drive session yang ditandai; `mark` hanya untuk session tanpa percakapan.
+- `delegate_api` (bilangan bulat) di `endpoint.json` dan `/api/info` untuk cek versi, selain `bridge_version`.
+- `GET /acp/delegate/:sid` menyimpan `record` (titik dasar, id prompt, peran) di jembatan, sehingga MCP yang di-restart tetap bisa `wait`/`result`.
+- Rute tambahan di lingkup: `GET api/session` (daftar) dan `GET …/diff`.
+- Effort tidak divalidasi terhadap katalog sebelum dikirim (daftar jembatan satu untuk semua model); verifikasi sesudah pilihan yang memutuskan.
+- `list_agents` memadatkan: `@fast` jadi flag `fast` pada model, dan `efforts` disebut sekali bila sama untuk semua model.
+- Berlaku untuk roles bawaan: tanpa berkas peran, tiga peran bawaan (D6) dipakai (`source: built-in`); `implementer` bawaan berworktree `new` sehingga di Fase 1 butuh `worktree: "current"` atau agent eksplisit.
+- `max_parallel` dihitung dari delegasi proses MCP itu sendiri (bukan semua yang ada di jembatan).
+
+
+## Delegasi lewat MCP — perbaikan review dan Fase 2 (5 Des 2026, branch `feat/acp-delegate`)
+
+Rincian kontrak: `docs/acp-contract.md` §16.2 (token, plafon), §16.6 (perbaikan review), §16.7 (Fase 2).
+
+**A. Guardrails.** `net-trust` gagal di `acp-mcp` (laporan Fase 1 yang menulis 11/11 keliru). Perbaikan: dependensi `net-trust`, `net_trust::agent_config_for("http://127.0.0.1:<port>")`, `max_redirects(0)`. `scripts/guardrails.sh` dijalankan ulang di akhir dengan PATH rustup: lihat Verifikasi.
+
+**B. Temuan review (Mythos 5.2) menjadi:**
+
+| Temuan | Jadi |
+|---|---|
+| H1 plafon mode | `policy.rs` + `delegate-policy.json` dibaca tiap permintaan; dipaksakan di jembatan pada create/agent/model/prompt untuk token; MCP memvalidasi mode eksplisit dan mode peran; `list_agents` hanya menampilkan mode yang diizinkan; Pi ditolak kecuali `allow_modeless` |
+| H2 pembacaan token | `vcs/*`, daftar session, `message/:mid` dicabut; `capabilities` hanya untuk lingkup penuh; `delegate_refusal` meluas ke semua GET per-session dan `acp/delegate/:sid`; SSE token = `{type, sessionID}` hanya untuk session yang di-mark |
+| M1 rekor mark | batas 64 KB, hash 12 heks; galat menyebut id session |
+| M2 selesai | hasil dari akhir pesan asisten bila turn diikuti prompt (tanpa `idle`); membaca halaman `cursor.next` |
+| M3 SSE terputus 45 d | `timeout_per_read` |
+| M4 yatim | cek cancel sebelum prompt; id session di semua galat; timeout dipotong ke sisa waktu |
+| M5 git | `deleted`, `reverted`, catatan pemotongan, `--no-renames`, tanpa `split_at`, `GIT_LITERAL_PATHSPECS` |
+| M6 | state `unreachable` |
+| M7 | satu-session gagal-tertutup |
+| M8 | slot `max_parallel` di bawah mutex (daftar dari jembatan); berkas peran proyek sampai puncak repo; `enabled:false` berlaku untuk `agent` eksplisit |
+| M9 | token hanya me-`mark` session buatannya (`Meta.delegable`) |
+| Low | `Guard.delegate: Option`; berkas tmp `create_new`; `Phase` membawa data; `CallState`; tanpa `Instant::now()` di `step`; `Stale` tanpa `since`; batch → -32600, pra-`initialize` → -32002, non-UTF-8, thread gagal tetap dijawab; retry 503 via `Failure::Http`; `Timeout` terpisah; satu agent ureq per jembatan; `find` memakai sesi yang diketahui; jalur relatif dijadikan absolut. `launch/mod.rs` tetap 799 baris (file itu tidak disentuh) |
+
+**C. Fase 2:** `follow_up` (+`queued`), `needs_permission` + `waiting_since`, `stalled`, progres, rekonstruksi, `worktree: new`, `worktree_remove`, sandbox di jembatan, `review` (+`reviewer_modified`), Pi + `force`.
+
+**Verifikasi** (app Drive terisolasi `RUNE_DIRS_ROOT`, jembatan mandiri dengan password diketahui untuk pemeriksaan token, Devin model default, repo git kecil di scratch):
+- Token: sesi pengguna (tanpa mark) 403 untuk semua GET/POST; `vcs*`, daftar session, `message/:mid`, `project`, `fs`, terminal, izin, DELETE, PATCH 403; mode di atas plafon 403 (juga id mentah `smart`/`bypass`) saat buat, ganti, dan prompt setelah pengguna menaikkan mode; mark session pengguna 403; SSE token tanpa muatan.
+- Fase 1 diulang: `list_agents` (mode yang diizinkan), `roles`, penolakan mode/Pi di MCP, omp dengan model/effort/mode terverifikasi.
+- Fase 2 (kriteria §6): izin tertunda terlapor dengan isi, disetujui di dock lewat Drive, `wait` kembali `idle`; `follow_up` → `queued` → jawaban "second"; `stalled` dan rekonstruksi dari proses MCP baru; dua implementer paralel di worktree masing-masing (tiga serentak → satu ditolak oleh `max_parallel`), tree utama tidak tersentuh; `worktree_remove` menolak kotor/belum merge/di luar dan menghapus setelah merge; sandbox di `/api/project`, `/api/worktree`, `/api/location`; `review` omp (Opus 5.5, `plan`) tanpa mengubah tree, dan `reviewer_modified: true` terdeteksi pada reviewer yang sengaja diminta menulis; Pi dengan `allow_modeless`, ditolak saat sibuk, `force` menghentikan turn lain.
+- Dibersihkan: sesi Devin uji (hanya `cwd` di scratch, lewat `session/delete`). Sesi omp dan Pi uji tidak bisa dihapus lewat ACP.
+
+**Belum diverifikasi:** Windows; pengelompokan sandbox **di UI** (hanya jawaban jembatan yang diukur, Drive tidak membuka pohon proyek ACP); Claude Code/OpenCode sebagai orchestrator lewat skill dan pendaftaran MCP (Fase 3, menunggu izin pengguna); model Devin non-default; `review` untuk tree yang sangat besar (diff dipotong 120 KB).
+
+**Risiko / catatan:**
+- Agent tidak meng-commit sendiri di worktree; orchestrator harus meng-commit (atau tugas menyuruh) sebelum merge, dan `worktree_remove` menolak selama kotor.
+- Mode bukan penjaga (reviewer omp `default` menulis ke repo asli saat diminta); `reviewer_modified` hanya melapor, tidak mencegah.
+- Satu eksekusi Devin `accept edits` pernah berakhir "model ended its turn without a response" setelah izin disetujui (Fase 1), tidak terulang di Fase 2.
+- Slot `max_parallel` dihitung dari session yang berjalan di jembatan; delegasi yang prompt-nya masih menunggu sinkronisasi pilihan bisa terlewat sesaat.
+
+## Delegasi Fase 3 (5 Des 2026, branch `feat/acp-delegate`)
+
+Pengguna mengizinkan tiga hal: pasang app baru, daftarkan MCP di `opencode.json`, dan tulis skill orchestrator. Tidak dikerjakan: pendaftaran di Claude Code (tidak diminta) dan halaman Settings "Agent roles" (tidak diminta).
+
+**App:** build `feat/acp-delegate` terpasang di `~/Applications` lewat `bundle.sh` dengan `MAC_APP_FLAGS=--no-rune-ready`. Pemasangan biasa gagal di tanda "siap" seperti sebelumnya. Ketiga jembatan (Devin, omp, Pi) menulis `endpoint.json`.
+
+**Pendaftaran:** `~/.config/opencode/opencode.json` diberi `mcp.agents = {type: "local", command: ["<app>/Contents/MacOS/opencode-desktop", "--acp-mcp"], enabled: true}`. Cadangannya `opencode.json.bak-before-agents-mcp`, dan entri lain tidak diubah. Server OpenCode langsung memuatnya, sehingga sembilan tool `agents_*` tersedia di session OpenCode. `opencode mcp list` dari CLI Bun melaporkan "No MCP servers configured", jadi CLI itu membaca konfigurasi dengan cara lain dan tidak menjadi acuan.
+
+**Skill:** `~/.config/opencode/skills/delegate-to-agents/SKILL.md` berisi alur orchestrator: roles, tulis task, `wait` dan cara menangani tiap status, review, `follow_up`, merge worktree, `worktree_remove`, laporan, serta aturan (izin tetap di pengguna, tidak mengedit tree pekerja, Pi satu session, kuota, tanpa rekursi). OpenCode langsung mengenalinya.
+
+**Uji ujung ke ujung:** session OpenCode berperan sebagai orchestrator, lalu `delegate` dengan peran `explorer` (Devin, model default Fusion, mode Ask) di repo uji kecil berisi bug `add()`.
+- Hasilnya `idle` dalam satu panggilan, dengan jawaban yang menunjuk baris 2 (`a - b` → `a + b`) dan `changed_files: []`.
+- Session `⇢` tampil di app.
+- Judul yang diberikan diganti oleh judul Devin, tapi awalan `⇢` tetap ada.
+
+**MCP terhadap app sungguhan:** `initialize`, `tools/list` (9 tool), `list_agents` (semua model Devin), dan `roles` (tiga peran bawaan valid). Tidak ada baris stdout yang rusak.

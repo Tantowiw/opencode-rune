@@ -8,7 +8,8 @@
 //! requests here (`fetch` with `no-cors` and a valid `Host`), so nothing is buffered before the
 //! request is known to be authorized: the head is read within [`HEAD_LIMIT`] bytes and
 //! [`HEAD_DEADLINE`], `Host` and auth are checked from it, and only then is a body (at most
-//! [`BODY_LIMIT`]) read. Connections are capped at [`MAX_CONNECTIONS`], and writes time out.
+//! [`BODY_LIMIT`]) read. Connections are capped at [`MAX_CONNECTIONS`], and writes time out. The delegate
+//! token (`crate::endpoint`) passes the same checks but reaches only a short list of routes.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -21,6 +22,7 @@ use base64::Engine;
 use serde_json::{Value, json};
 
 use crate::bridge::Event;
+use crate::endpoint::Scope;
 
 /// Idle keep-alive: longer than the 5 s OpenCode's own server keeps (`keep-alive: timeout=5`).
 const IDLE: Duration = Duration::from_secs(30);
@@ -43,6 +45,8 @@ pub struct Request {
     /// Whether `X-OpenCode-Capabilities` was sent: an explicit open, not a prefetch
     /// (`crates/opencode-kit/src/client/http.rs:150-170`).
     pub capabilities: bool,
+    /// Which credential it carried ([`crate::endpoint::Scope`]).
+    pub scope: crate::endpoint::Scope,
 }
 
 impl Request {
@@ -79,6 +83,7 @@ impl Response {
         let tag = match status {
             400 => "BadRequest",
             401 => "Unauthorized",
+            403 => "Forbidden",
             404 => "NotFound",
             409 => "Conflict",
             413 => "PayloadTooLarge",
@@ -93,9 +98,13 @@ pub type Reply = Sender<Response>;
 
 pub struct Guard {
     pub password: String,
+    /// The delegate token (`crate::endpoint`): opens only the routes the scope lists.
+    pub delegate: Option<String>,
     pub port: u16,
     /// The bridge's home folder (`/api/fs/list` is served on the connection thread from it).
     pub home: String,
+    /// Session terminals, served on the connection thread too (`term`).
+    pub terms: Arc<crate::term::Terminals>,
 }
 
 /// Starts accepting on `listener`.
@@ -112,8 +121,7 @@ pub fn serve(listener: TcpListener, guard: Arc<Guard>, tx: Sender<Event>) -> std
             }
             let (guard, tx, count) = (guard.clone(), tx.clone(), open.clone());
             let spawned = std::thread::Builder::new().name("acp-http-conn".into()).spawn(move || {
-                connection(stream, &guard, &tx);
-                count.fetch_sub(1, Ordering::SeqCst);
+                connection(stream, &guard, &tx, &count);
             });
             if spawned.is_err() {
                 // The thread never ran, so it never gave its place back.
@@ -124,62 +132,103 @@ pub fn serve(listener: TcpListener, guard: Arc<Guard>, tx: Sender<Event>) -> std
     Ok(())
 }
 
-fn connection(stream: TcpStream, guard: &Guard, tx: &Sender<Event>) {
+/// Serves one connection, then gives its place under [`MAX_CONNECTIONS`] back (a terminal socket
+/// gives it back as it upgrades: sockets have their own limit, `term`).
+fn connection(stream: TcpStream, guard: &Guard, tx: &Sender<Event>, count: &AtomicUsize) {
+    let upgraded = serve_connection(stream, guard, tx, count);
+    if !upgraded {
+        count.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// True when it became a terminal socket (its place already given back).
+fn serve_connection(stream: TcpStream, guard: &Guard, tx: &Sender<Event>, count: &AtomicUsize) -> bool {
     stream.set_nodelay(true).ok();
     stream.set_write_timeout(Some(WRITE_TIMEOUT)).ok();
-    let Ok(read_half) = stream.try_clone() else { return };
+    let Ok(read_half) = stream.try_clone() else { return false };
     let mut reader = BufReader::new(read_half);
     let mut out = stream;
     loop {
         let head = match read_head(&mut reader) {
             Head::Lines(lines) => lines,
-            Head::Closed => return,
+            Head::Closed => return false,
             Head::TooLarge => {
                 write(&mut out, Response::error(431, "Request head too large"), true).ok();
-                return;
+                return false;
             }
         };
         let Some(parsed) = parse_head(&head) else {
             write(&mut out, Response::error(400, "Malformed request"), true).ok();
-            return;
+            return false;
         };
         if !host_allowed(parsed.header("host"), guard.port) {
             write(&mut out, Response::error(403, "Host not allowed"), true).ok();
-            return;
+            return false;
+        }
+        // A terminal's socket carries no Authorization: its single-use ticket, minted behind the
+        // password, is its pass (`crates/opencode-kit/src/persistent_pty.rs:168-191`).
+        if let Some(pty) = crate::term_ws::target(&parsed.method, &parsed.segments) {
+            let upgrade = parsed.header("upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket"));
+            let Some(key) = parsed.header("sec-websocket-key").filter(|_| upgrade).map(str::to_owned) else {
+                write(&mut out, Response::error(400, "Expected a WebSocket upgrade"), true).ok();
+                return false;
+            };
+            let q = |k: &str| parsed.query.iter().find(|(name, _)| name == k).map(|(_, v)| v.as_str());
+            let Some(slot) = guard.terms.redeem(q("ticket").unwrap_or(""), &pty) else {
+                write(&mut out, Response::error(401, "Unauthorized"), true).ok();
+                return false;
+            };
+            let attachment = q("attachment_id").filter(|a| !a.is_empty()).map_or_else(|| crate::ids::ascending("att"), str::to_owned);
+            let connect = crate::term_ws::Connect {
+                pty,
+                cursor: q("cursor").and_then(|c| c.parse().ok()).unwrap_or(0),
+                attachment,
+                observer: q("role") == Some("observer"),
+                takeover: q("takeover") == Some("true"),
+            };
+            count.fetch_sub(1, Ordering::SeqCst);
+            let early = reader.buffer().to_vec();
+            crate::term_ws::serve(out, early, &key, &guard.terms, &connect, slot);
+            return true;
         }
         // The body (if any) is never read for an unauthorized request: the connection closes.
-        if !authorized(parsed.header("authorization"), &guard.password) {
+        let Some(scope) = authorize(parsed.header("authorization"), guard) else {
             write(&mut out, Response::error(401, "Unauthorized"), true).ok();
-            return;
+            return false;
+        };
+        // The delegate token's reach is checked here, before the files and terminal routes answer.
+        if scope == Scope::Delegate && !crate::endpoint::delegate_allows(&parsed.method, &parsed.segments) {
+            write(&mut out, Response::error(403, "Not within the delegation scope"), true).ok();
+            return false;
         }
         let body = match read_body(&mut reader, &parsed) {
             Body::Read(body) => body,
             Body::TooLarge => {
                 write(&mut out, Response::error(413, "Request body too large"), true).ok();
-                return;
+                return false;
             }
-            Body::Failed => return,
+            Body::Failed => return false,
         };
         let close = parsed.close;
-        let request = Request { method: parsed.method, segments: parsed.segments, query: parsed.query, body, capabilities: parsed.capabilities };
+        let request = Request { method: parsed.method, segments: parsed.segments, query: parsed.query, body, capabilities: parsed.capabilities && scope == Scope::Full, scope };
         // Disk and git reads that touch no session state stay off the event loop (`files`).
-        if let Some(response) = crate::files::serve(&guard.home, &request) {
+        if let Some(response) = crate::files::serve(&guard.home, &request).or_else(|| guard.terms.serve(&guard.home, &request)) {
             if write(&mut out, response, close).is_err() || close {
-                return;
+                return false;
             }
             continue;
         }
         let (reply, answer) = mpsc::channel();
         if tx.send(Event::Http(request, reply)).is_err() {
-            return;
+            return false;
         }
-        let Ok(response) = answer.recv() else { return };
+        let Ok(response) = answer.recv() else { return false };
         if let Response::Sse(frames) = response {
             stream_events(&mut out, &frames);
-            return;
+            return false;
         }
         if write(&mut out, response, close).is_err() || close {
-            return;
+            return false;
         }
     }
 }
@@ -341,18 +390,30 @@ fn host_allowed(host: Option<&str>, port: u16) -> bool {
     host.is_some_and(|h| h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}"))
 }
 
-/// Basic auth as user `opencode` (`crates/opencode-kit/src/client.rs:205-207`).
-fn authorized(header: Option<&str>, password: &str) -> bool {
-    let Some(encoded) = header.and_then(|h| h.strip_prefix("Basic ").or_else(|| h.strip_prefix("basic "))) else { return false };
-    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded.trim()) else { return false };
-    let Some((user, given)) = decoded.iter().position(|b| *b == b':').map(|i| (&decoded[..i], &decoded[i + 1..])) else { return false };
-    // Constant time over the longer length, so the comparison doesn't tell how much matched.
-    let want = password.as_bytes();
+/// Basic auth as user `opencode` (`crates/opencode-kit/src/client.rs:205-207`), with the password
+/// ([`Scope::Full`]) or the delegate token ([`Scope::Delegate`]). Both are compared, so the time
+/// taken doesn't say which one was near.
+fn authorize(header: Option<&str>, guard: &Guard) -> Option<Scope> {
+    let encoded = header.and_then(|h| h.strip_prefix("Basic ").or_else(|| h.strip_prefix("basic ")))?;
+    let decoded = base64::engine::general_purpose::STANDARD.decode(encoded.trim()).ok()?;
+    let i = decoded.iter().position(|b| *b == b':')?;
+    let (user, given) = (&decoded[..i], &decoded[i + 1..]);
+    // A bridge with no delegate token (the OS gave no random bytes) has no delegate scope at all.
+    let (full, delegate) = (same(given, guard.password.as_bytes()), guard.delegate.as_deref().is_some_and(|d| same(given, d.as_bytes())));
+    match (user == b"opencode", full, delegate) {
+        (true, true, _) => Some(Scope::Full),
+        (true, false, true) => Some(Scope::Delegate),
+        _ => None,
+    }
+}
+
+/// Constant time over the longer length, so the comparison doesn't tell how much matched.
+fn same(given: &[u8], want: &[u8]) -> bool {
     let mut diff = given.len() ^ want.len();
     for i in 0..given.len().max(want.len()) {
         diff |= usize::from(given.get(i).copied().unwrap_or(0) ^ want.get(i).copied().unwrap_or(0));
     }
-    diff == 0 && user == b"opencode"
+    diff == 0
 }
 
 fn reason(status: u16) -> &'static str {

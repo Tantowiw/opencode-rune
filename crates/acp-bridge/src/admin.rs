@@ -148,6 +148,10 @@ impl Bridge {
     /// (cancelled and finished, so their partial replies and idle notices are kept), live sessions
     /// close in the agent, the map is saved.
     pub fn quit(&mut self) {
+        // Nobody is sent to a bridge on its way out (the file's token says whose it was).
+        if let Some(published) = self.published.take() {
+            published.retract();
+        }
         let now = Instant::now();
         let live: Vec<String> =
             if self.agent.ready() { self.sessions.values().filter_map(|s| matches!(s.link, Link::Active { .. }).then(|| s.acp()).flatten()).collect() } else { Vec::new() };
@@ -186,6 +190,7 @@ impl Bridge {
     /// The last of it: the map on disk, the agent stopped.
     pub fn shutdown(&mut self) {
         self.save_map_now();
+        self.terms.end_all();
         if let AgentEffect::Unusable { stop: Some(mut process) } = agent::step(&mut self.agent, AgentEvent::Gone { reason: "the bridge closed".into() }) {
             process.stop();
         }
@@ -364,6 +369,7 @@ impl Bridge {
             self.deleted.insert(acp);
         }
         self.disk.remove_transcript(sid);
+        self.terms.end_session(sid);
         self.save_map_now();
         self.emit_as(ids::ascending("evt"), "session.deleted", sid, false, json!({ "sessionID": sid }));
         self.pump_loads();

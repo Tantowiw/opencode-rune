@@ -102,6 +102,8 @@ terminal = { path = "../../crates/terminal" }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # `--acp-bridge`: the app's binary as the ACP bridge process (`crates/acp-bridge`, docs/acp-plan.md).
 acp-bridge = { path = "../../crates/acp-bridge" }
+# `--acp-mcp`: the same binary as the MCP server that delegates to the bridges (`crates/acp-mcp`, docs/acp-delegate-plan.md).
+acp-mcp = { path = "../../crates/acp-mcp" }
 rune-drive = { path = "../../crates/rune-drive" }
 browser-extensions = { path = "../../crates/browser-extensions" }
 browser-pane = { path = "../../crates/browser-pane" }

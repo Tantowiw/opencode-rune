@@ -13,7 +13,7 @@ use rune_kit::ButtonVariant;
 use rune_theme_opencode::icons as ic;
 use opencode_ui::palette::{Pal, kit};
 
-use super::{BODY, NAME, catalog, header_with, page, section};
+use super::{BODY, NAME, catalog, claude_folders, header_with, page, section};
 use crate::PROVIDER_REMOVAL_OVERLAY_ID;
 use crate::host::{ProviderRow, SettingsHost};
 use crate::jobs::{SettingsJob, SettingsRequest};
@@ -127,10 +127,17 @@ pub fn step_accounts(s: &mut dyn SettingsHost, event: Event, tx: &mut Tx) {
         match effect {
             Effect::Remove(Removal::Provider { id, name, .. }) => disconnect_provider(s, &id, &name),
             Effect::Remove(Removal::Account { credential, provider, .. }) => remove_account(s, &credential, &provider, tx),
-            Effect::Rename { credential, label } => rename_account(s, credential, label),
+            // Fork-only: a Claude login folder's name lives in the app's list, not on the server.
+            Effect::Rename { credential, label } => match credential.strip_prefix(CLAUDE_FOLDER) {
+                Some(dir) => claude_folders::rename(s, dir.to_owned(), label),
+                None => rename_account(s, credential, label),
+            },
         }
     }
 }
+
+/// Fork-only: the rename target id of a Claude login folder that isn't the default ([`claude_folders`]).
+const CLAUDE_FOLDER: &str = "claude-folder:";
 
 fn ask_disconnect_provider(s: &mut dyn SettingsHost, id: &str, name: &str, tx: &mut Tx) {
     let providers = s.provider_rows(None);
@@ -278,6 +285,7 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
         .gap(32.0)
         .mt(8.0)
         .child(section(p, "connected-providers-section", Some(t!("settings.providers.section.connected")), connected_list))
+        .children(claude_usage(s, p, integrations))
         .child(
             col()
                 .w_full()
@@ -290,6 +298,17 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
                 .child(more),
         );
     page(p, "settings-providers-page", header_with(p, t!("settings.providers.title"), t!("settings.providers.description"), super::servers::switcher(s, p)), body)
+}
+
+/// Fork-only: each Claude login folder's plan usage, under Connected, while the Claude Agent row
+/// lists its folders ([`claude_folders::usage`]).
+fn claude_usage<H: SettingsHost + 'static>(s: &H, p: &Pal, integrations: &[Integration]) -> Option<El> {
+    let integration = integrations.iter().find(|i| i.id == claude_folders::PROVIDER)?;
+    let credential = integration.accounts().first().map(|a| a.label.clone()).unwrap_or_default();
+    match claude_folders::offer(s, claude_folders::PROVIDER, &credential) {
+        claude_folders::Offer::Folders { rows, .. } => Some(claude_folders::usage::view::section(s, p, &rows)),
+        _ => None,
+    }
 }
 
 fn toggle_console_providers(s: &mut dyn SettingsHost, tx: &mut Tx) {
@@ -517,9 +536,22 @@ fn popular_row<H: SettingsHost + 'static>(p: &Pal, id: &str, name: &str) -> El {
 fn account_menu<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, provider: &str, id: &str, name: &str, integration: Option<&Integration>) -> El {
     let accounts = integration.map(Integration::accounts).unwrap_or_default();
     let active = accounts.first().map(|a| (a.id.clone(), a.label.clone()));
-    if let (Accounts::Renaming { provider: row, credential, field }, Some((active_id, _))) = (&s.settings_pages().accounts, &active)
+    let credential_label = active.as_ref().map(|a| a.1.clone()).unwrap_or_default();
+    // Fork-only: the Claude Agent row lists its login folders instead of its one credential.
+    let (label, claude_rows, blocked, other) = match claude_folders::offer(s, id, &credential_label) {
+        claude_folders::Offer::Folders { rows, active, other } => (active, rows, None, other),
+        claude_folders::Offer::Blocked(reason) => (credential_label, Vec::new(), Some(reason), None),
+        claude_folders::Offer::Official => (credential_label, Vec::new(), None, None),
+    };
+    // With another folder than the default active, the row's account is that folder (its name in
+    // the list), not the server's credential, which is the default folder's login.
+    let target = match &other {
+        Some(dir) => Some((format!("{CLAUDE_FOLDER}{dir}"), label.clone())),
+        None => active.clone(),
+    };
+    if let (Accounts::Renaming { provider: row, credential, field }, Some((target_id, _))) = (&s.settings_pages().accounts, &target)
         && row == provider
-        && credential == active_id
+        && credential == target_id
     {
         return rune_kit::TextInput::new(field)
             .label(t!("settings.providers.account.name"))
@@ -531,7 +563,6 @@ fn account_menu<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, provider:
             .on_key(|s: &mut H, ev: &KeyEvent, tx: &mut Tx| rename_key(s, ev, tx))
             .build(kit(p));
     }
-    let label = active.as_ref().map(|a| a.1.clone()).unwrap_or_default();
     let accounts_anchor = format!("settings-provider-accounts-{provider}");
     let options_anchor = format!("settings-provider-options-{provider}");
     let accounts_open = s.popup().open_at(&accounts_anchor);
@@ -546,18 +577,49 @@ fn account_menu<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, provider:
         .build(kit(p))
         .key(accounts_anchor.clone())
         .menu_button(accounts_anchor, move |s: &mut H, tx: &mut Tx| {
-            let items = account_list.iter().enumerate().map(|(at, (cid, clabel))| Item::new(format!("acct:{cid}"), clabel.clone()).checked(at == 0));
-            let menu = PopupMenu::new(t!("settings.providers.account.group"))
+            let items: Vec<Item> = if claude_rows.is_empty() {
+                account_list.iter().enumerate().map(|(at, (cid, clabel))| Item::new(format!("acct:{cid}"), clabel.clone()).checked(at == 0)).collect()
+            } else {
+                // Fork-only: each folder's weekly usage once read, as "NoSpam · 41%" (a native menu
+                // has titles only, so it joins the title there).
+                claude_rows
+                    .iter()
+                    .map(|r| {
+                        let id = format!("claude:{}", r.dir);
+                        let item = match r.weekly {
+                            Some(pct) if popup::NATIVE => Item::new(id, format!("{} · {pct}%", r.label)),
+                            Some(pct) => Item::new(id, r.label.clone()).hint(format!("{pct}%")),
+                            None => Item::new(id, r.label.clone()),
+                        };
+                        item.checked(r.checked)
+                    })
+                    .collect()
+            };
+            let mut menu = PopupMenu::new(t!("settings.providers.account.group"))
                 .align(Align::End)
                 .gap(6.0)
                 .min_width(220.0)
                 .group(t!("settings.providers.account.group"))
-                .items(items)
-                .separator()
-                .item(Item::new("add", t!("settings.providers.account.add")).slot_icon(&ic::PLUS));
+                .items(items);
+            if let Some(reason) = blocked {
+                menu = menu.item(Item::new("claude-blocked", reason).detail());
+            }
+            let mut menu = menu.separator().item(Item::new("add", t!("settings.providers.account.add")).slot_icon(&ic::PLUS));
+            // Fork-only: a folder Add account made can be dropped from the list again (the folder and its login stay).
+            if claude_rows.iter().any(|r| r.removable) {
+                menu = menu.separator();
+            }
+            for r in claude_rows.iter().filter(|r| r.removable) {
+                menu = menu.item(Item::new(format!("claude-remove:{}", r.dir), format!("Remove “{}” from list", r.label)));
+            }
             let (account_list, add_id, provider_name) = (account_list.clone(), add_id.clone(), provider_name.clone());
+            let own_add = !claude_rows.is_empty();
             popup::open(s, menu, accounts_anchor_click.clone(), tx, move |s: &mut H, picked, tx| match picked {
+                // Fork-only: with the folder list shown, Add account makes a new folder, not the official Connect step.
+                Some("add") if own_add => add_claude_folder(s, tx),
                 Some("add") => add_account(s, &add_id, tx),
+                Some(raw) if raw.starts_with("claude:") => select_claude_folder(s, raw["claude:".len()..].to_owned(), tx),
+                Some(raw) if raw.starts_with("claude-remove:") => remove_claude_folder(s, raw["claude-remove:".len()..].to_owned(), tx),
                 Some(raw) => {
                     if let Some(cid) = raw.strip_prefix("acct:")
                         && let Some((_, clabel)) = account_list.iter().find(|(id, _)| id == cid)
@@ -568,8 +630,9 @@ fn account_menu<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, provider:
                 None => {}
             });
         });
-    let options_label = t!("dialog.provider.accounts.options", account = active.as_ref().map(|a| a.1.as_str()).unwrap_or_default());
-    let (opt_provider, opt_name, opt_active, opt_last) = (provider.to_owned(), name.to_owned(), active.clone(), accounts.len() == 1);
+    let options_label = t!("dialog.provider.accounts.options", account = target.as_ref().map(|a| a.1.as_str()).unwrap_or_default());
+    let (opt_provider, opt_name, opt_active, opt_last) = (provider.to_owned(), name.to_owned(), target.clone(), accounts.len() == 1);
+    let folder_active = other.is_some();
     let options_anchor_click = options_anchor.clone();
     let dots = el()
         .key(options_anchor.clone())
@@ -584,11 +647,12 @@ fn account_menu<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, provider:
         .press(p.pressed)
         .menu_button(options_anchor, move |s: &mut H, tx: &mut Tx| {
             let Some((cid, clabel)) = opt_active.clone() else { return };
-            let menu = PopupMenu::new(t!("common.moreOptions"))
-                .align(Align::End)
-                .gap(6.0)
-                .item(Item::new("rename", t!("common.rename")))
-                .item(Item::new("remove", t!("dialog.provider.accounts.remove")));
+            let mut menu = PopupMenu::new(t!("common.moreOptions")).align(Align::End).gap(6.0).item(Item::new("rename", t!("common.rename")));
+            // Fork-only: with another Claude folder active, Remove would disconnect the default
+            // folder's login (the server's one credential), so it is offered only for the default.
+            if !folder_active {
+                menu = menu.item(Item::new("remove", t!("dialog.provider.accounts.remove")));
+            }
             let (opt_provider, opt_name) = (opt_provider.clone(), opt_name.clone());
             popup::open(s, menu, options_anchor_click.clone(), tx, move |s: &mut H, picked, tx| match picked {
                 Some("rename") => step_accounts(s, Event::Rename { provider: opt_provider.clone(), credential: cid.clone(), label: clabel.clone() }, tx),
@@ -633,6 +697,30 @@ fn activate_account(s: &mut dyn SettingsHost, credential: &str, provider: &str, 
         provider: provider.to_owned(),
         label: label.to_owned(),
     }));
+}
+
+/// Fork-only: makes a Claude login folder the provider's active one ([`claude_folders`]).
+fn select_claude_folder(s: &mut dyn SettingsHost, dir: String, tx: &mut Tx) {
+    tx.instant();
+    let _ = s.settings_pages_mut().accounts.step(Event::Close);
+    if !require_writable(s) {
+        return;
+    }
+    claude_folders::select(s, dir);
+}
+
+/// Fork-only: Add account on the Claude Agent row, with the folder list shown ([`claude_folders::add`]).
+fn add_claude_folder(s: &mut dyn SettingsHost, tx: &mut Tx) {
+    tx.instant();
+    let _ = s.settings_pages_mut().accounts.step(Event::Close);
+    claude_folders::add::open(s, tx);
+}
+
+/// Fork-only: Remove from list on a folder Add account made.
+fn remove_claude_folder(s: &mut dyn SettingsHost, dir: String, tx: &mut Tx) {
+    tx.instant();
+    let _ = s.settings_pages_mut().accounts.step(Event::Close);
+    claude_folders::remove(s, dir);
 }
 
 fn remove_account(s: &mut dyn SettingsHost, credential: &str, provider: &str, tx: &mut Tx) {

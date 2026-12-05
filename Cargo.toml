@@ -36,6 +36,7 @@ members = [
     "features/updater",
     "features/workspace-tools",
     "crates/acp-bridge",
+    "crates/acp-mcp",
     "crates/authenticode",
     "crates/browser-extensions",
     "crates/browser-pane",
