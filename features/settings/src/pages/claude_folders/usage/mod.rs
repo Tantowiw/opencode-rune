@@ -28,7 +28,8 @@ pub enum Trigger {
     /// The timer while Providers stays on screen: every five minutes (the endpoint answers 429
     /// to a client that asks too often).
     Timer,
-    /// The refresh button: always.
+    /// The refresh button: not within [`BUTTON_GAP_MS`] of the last read (a click per second would
+    /// only keep Anthropic's limit on).
     Button,
 }
 
@@ -37,10 +38,16 @@ impl Trigger {
         match self {
             Trigger::Shown => 60_000,
             Trigger::Timer => 5 * 60_000,
-            Trigger::Button => 0,
+            Trigger::Button => BUTTON_GAP_MS,
         }
     }
 }
+
+/// The least time between two reads the refresh button starts.
+const BUTTON_GAP_MS: i64 = 15_000;
+
+/// How long the endpoint is left alone after it answers 429 and names no time of its own.
+pub const LIMITED_MS: i64 = 5 * 60_000;
 
 /// How often the cards' "Updated …" line is drawn again while Providers stays on screen.
 const REDRAW_MS: i64 = 30_000;
@@ -103,6 +110,8 @@ pub enum Failure {
     NotSignedIn,
     /// The token's time is up (or Anthropic refused it): the next use of the account refreshes it.
     Expired,
+    /// Anthropic answered 429: no trigger, the button included, reads again for `wait_ms`.
+    Limited { wait_ms: i64 },
     Other(String),
 }
 
@@ -141,6 +150,7 @@ impl State {
         match self {
             State::Idle => Some(i64::MIN),
             State::Fetching { .. } => None,
+            State::Failed { why: Failure::Limited { wait_ms }, at, .. } => Some(at + (*wait_ms).max(trigger.min_age_ms())),
             State::Shown(Shown { at, .. }) | State::Failed { at, .. } => Some(at + trigger.min_age_ms()),
         }
     }
