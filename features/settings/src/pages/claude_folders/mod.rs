@@ -5,15 +5,22 @@
 //! knows (`~/.claude` plus every `configDir` of the provider's models and of the provider itself)
 //! and a pick writes `providers["claude-agent"].settings.configDir` into the server's global config
 //! file (see [`config`]). It is offered only for a local server whose config file is plain JSON;
-//! anywhere else the row is the official one.
+//! anywhere else the row is the official one. Add account then creates a second account in a new
+//! folder instead of the official Connect step ([`add`], [`check`]); the folders it adds are kept in
+//! the app's own storage ([`stored`]).
 
+pub mod add;
+pub mod check;
 pub mod config;
+pub mod dialog;
+mod stored;
 
 use std::collections::HashMap;
 use std::time::Duration;
 
 use opencode_i18n::t;
 use opencode_kit::servers::ServerKey;
+use rune::TextEdit;
 use rune::machine::Effects;
 
 use self::config::{Choice, DEFAULT_DIR, Folder, Label, Snapshot, Why};
@@ -53,6 +60,10 @@ pub enum Event {
     Select(String),
     /// The write finished.
     Saved(Result<(), String>),
+    /// Add account made a folder: listed now.
+    Stored(Folder),
+    /// Remove from list: the stored folder `dir` isn't listed any more.
+    Removed(String),
 }
 
 pub enum Effect {
@@ -69,14 +80,48 @@ fn merged(known: Vec<Folder>, found: Vec<Folder>) -> Vec<Folder> {
     let mut all = known;
     for f in found {
         match all.iter_mut().find(|k| k.dir == f.dir) {
-            Some(k) => k.label = f.label,
+            Some(k) => {
+                k.label = f.label;
+                k.stored = f.stored;
+            }
             None => all.push(f),
         }
     }
     all
 }
 
+impl State {
+    fn folders_mut(&mut self) -> Option<(&mut Vec<Folder>, &str)> {
+        match self {
+            State::Loaded { folders, active } | State::Saving { folders, active, .. } => Some((folders, active)),
+            _ => None,
+        }
+    }
+}
+
 pub fn step(state: &mut State, event: Event) -> Effects<Effect> {
+    // The list changes under a switch in flight too; the active folder never leaves it.
+    match event {
+        Event::Stored(folder) => {
+            if let Some((folders, _)) = state.folders_mut()
+                && !folders.iter().any(|f| f.dir == folder.dir)
+            {
+                folders.push(folder);
+            }
+            Effects::none()
+        }
+        Event::Removed(dir) => {
+            if let Some((folders, active)) = state.folders_mut() {
+                let active = active.to_owned();
+                folders.retain(|f| f.dir != dir || !f.stored || f.dir == active);
+            }
+            Effects::none()
+        }
+        event => step_loaded(state, event),
+    }
+}
+
+fn step_loaded(state: &mut State, event: Event) -> Effects<Effect> {
     use State::*;
     match (std::mem::take(state), event) {
         (Unknown | Unavailable { .. }, Event::Load) => {
@@ -141,10 +186,15 @@ pub fn step(state: &mut State, event: Event) -> Effects<Effect> {
     }
 }
 
-/// Every server's folder switch.
+/// Every server's folder switch, and the one Add account dialog.
 #[derive(Default)]
 pub struct Store {
     servers: HashMap<ServerKey, State>,
+    pub add: add::Add,
+    /// Checks started, so an answer to an earlier one is told apart.
+    pub attempts: u32,
+    /// Targets for the dialog's field callbacks when it isn't open any more.
+    scratch: [TextEdit; 2],
 }
 
 impl Store {
@@ -152,10 +202,38 @@ impl Store {
         static UNKNOWN: State = State::Unknown;
         self.servers.get(key).unwrap_or(&UNKNOWN)
     }
+
+    /// The folders listed for `key` (none until they're read).
+    pub fn folders(&self, key: &ServerKey) -> &[Folder] {
+        match self.get(key) {
+            State::Loaded { folders, .. } | State::Saving { folders, .. } => folders,
+            _ => &[],
+        }
+    }
+
+    pub fn folder_field_mut(&mut self) -> &mut TextEdit {
+        match self.add.form_mut() {
+            Some(form) => &mut form.folder,
+            None => &mut self.scratch[0],
+        }
+    }
+
+    pub fn name_field_mut(&mut self) -> &mut TextEdit {
+        match self.add.form_mut() {
+            Some(form) => &mut form.name,
+            None => &mut self.scratch[1],
+        }
+    }
 }
 
 /// Steps `key`'s state and runs what it asks for.
 pub fn dispatch(host: &mut dyn SettingsHost, key: &ServerKey, event: Event) {
+    // The folders Add account made come with every read.
+    let event = match event {
+        Event::Loaded(Ok(snap)) => Event::Loaded(Ok(stored::with_stored(snap, stored::read(key), config::home().as_deref()))),
+        Event::Reloaded(Ok(snap)) => Event::Reloaded(Ok(stored::with_stored(snap, stored::read(key), config::home().as_deref()))),
+        event => event,
+    };
     let effects = step(host.settings_pages_mut().claude_folders.servers.entry(key.clone()).or_default(), event);
     for effect in effects {
         match effect {
@@ -188,6 +266,15 @@ pub fn select(host: &mut dyn SettingsHost, dir: String) {
     dispatch(host, &key, Event::Select(dir));
 }
 
+/// Remove from list: forgets a stored folder. The folder and its login stay on disk.
+pub fn remove(host: &mut dyn SettingsHost, dir: String) {
+    let key = host.settings_pages().server.key.clone();
+    if host.persists() {
+        stored::remove(&key, &dir);
+    }
+    dispatch(host, &key, Event::Removed(dir));
+}
+
 /// The request a [`Effect::Save`] makes.
 pub fn choice(dir: &str) -> Choice<'_> {
     if dir == DEFAULT_DIR { Choice::Default } else { Choice::Dir(dir) }
@@ -213,6 +300,8 @@ pub struct Row {
     pub dir: String,
     pub label: String,
     pub checked: bool,
+    /// Added by Add account and not the active one: Remove from list is offered.
+    pub removable: bool,
 }
 
 /// What the Claude Agent row's accounts menu shows.
@@ -240,7 +329,7 @@ pub fn offer(host: &dyn SettingsHost, integration: &str, credential: &str) -> Of
         Label::Credential => credential.to_owned(),
         Label::Text(text) => text.clone(),
     };
-    let rows: Vec<Row> = folders.iter().map(|f| Row { dir: f.dir.clone(), label: name(f), checked: f.dir == *active }).collect();
+    let rows: Vec<Row> = folders.iter().map(|f| Row { dir: f.dir.clone(), label: name(f), checked: f.dir == *active, removable: f.stored && f.dir != *active }).collect();
     let active = rows.iter().find(|r| r.checked).map_or_else(|| credential.to_owned(), |r| r.label.clone());
     Offer::Folders { rows, active }
 }

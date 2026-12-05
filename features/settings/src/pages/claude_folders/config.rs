@@ -34,6 +34,8 @@ pub struct Folder {
     /// As written in the config (`~/.claude-2`), or [`DEFAULT_DIR`] for the default folder.
     pub dir: String,
     pub label: Label,
+    /// Added through Add account and kept in the app's own storage (`stored`), not by the config.
+    pub stored: bool,
 }
 
 /// The folders found in the config and which of them is active (a [`Folder::dir`]).
@@ -105,7 +107,7 @@ pub fn plain_json_target(v: &Value) -> Result<PathBuf, Why> {
 }
 
 /// A folder's identity: `~` expanded, no trailing separator.
-fn identity(dir: &str, home: Option<&str>) -> String {
+pub fn identity(dir: &str, home: Option<&str>) -> String {
     let dir = dir.trim();
     let expanded = match (dir.strip_prefix('~'), home) {
         (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(['/', '\\']) => format!("{home}{rest}"),
@@ -173,12 +175,12 @@ pub fn snapshot(v: &Value, home: Option<&str>) -> Result<Snapshot, Why> {
     for dir in &own {
         note(dir, None);
     }
-    let mut folders = vec![Folder { dir: DEFAULT_DIR.to_owned(), label: Label::Credential }];
+    let mut folders = vec![Folder { dir: DEFAULT_DIR.to_owned(), label: Label::Credential, stored: false }];
     for s in seen {
         let mut suffixes = s.names.iter().map(|n| suffix(n));
         let common = suffixes.next().flatten().filter(|first| suffixes.all(|next| next == Some(*first)));
         let label = common.map_or_else(|| file_name(&s.dir), str::to_owned);
-        folders.push(Folder { dir: s.dir, label: Label::Text(label) });
+        folders.push(Folder { dir: s.dir, label: Label::Text(label), stored: false });
     }
     let active = own
         .first()
@@ -190,11 +192,16 @@ pub fn snapshot(v: &Value, home: Option<&str>) -> Result<Snapshot, Why> {
     Ok(Snapshot { folders, active })
 }
 
-fn home() -> Option<String> {
+pub fn home() -> Option<String> {
     // The local server runs as this user, so its `~` is this process's home (`std::env::var` is
     // reserved for the platform boundary; `var_os` is how `features/office` reads its overrides).
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
     home.into_string().ok().filter(|h| !h.is_empty())
+}
+
+/// `dir` with its leading `~` replaced by the home folder (a variable doesn't expand it).
+pub fn expand(dir: &str) -> String {
+    identity(dir, home().as_deref())
 }
 
 /// Reads the server's config and works out the folders. Off the UI thread.

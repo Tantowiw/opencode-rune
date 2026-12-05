@@ -6,6 +6,7 @@
 //! (`H: SettingsHost + 'static` or `H: SettingsHost + PopupHost + 'static`) appear strictly at
 //! `rune::El` view/callback boundaries and delegate in 1 line to non-generic functions.
 
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use opencode_kit::integration::{Integration, McpServer};
@@ -31,12 +32,26 @@ use crate::types::{ReduceMotion, TabLayout, TextRenderer};
 pub struct SettingsConfig {
     pub build_channel: &'static str,
     pub build_version: &'static str,
+    /// The user's login-shell environment (a GUI launch's `PATH` lacks `~/.local/bin`); `None`
+    /// where there is none. Called off the UI thread: the first call may probe the login shell.
+    /// Fork-only: Settings › Providers runs `claude auth status` with it (`pages/claude_folders`).
+    pub login_env: fn() -> Option<BTreeMap<String, String>>,
+}
+
+fn no_login_env() -> Option<BTreeMap<String, String>> {
+    None
 }
 
 const DEFAULT_CONFIG: SettingsConfig = SettingsConfig {
     build_channel: "local",
     build_version: "0.0.0",
+    login_env: no_login_env,
 };
+
+/// See [`SettingsConfig::login_env`].
+pub fn login_env() -> Option<BTreeMap<String, String>> {
+    (CONFIG.get().map_or(DEFAULT_CONFIG.login_env, |c| c.login_env))()
+}
 
 static CONFIG: OnceLock<SettingsConfig> = OnceLock::new();
 

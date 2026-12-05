@@ -219,6 +219,7 @@ impl State {
     pub fn blur_fields(&mut self) {
         self.search.focused = false;
         self.accounts.blur();
+        self.claude_folders.add.blur();
         self.find.query.focused = false;
         self.fonts.blur();
         self.theme_picker.blur();
@@ -255,6 +256,10 @@ pub fn show_page(host: &mut dyn SettingsHost, page: Page) {
     let _ = host.settings_pages_mut().accounts.step(providers::Event::Close);
     if was_confirm {
         host.on_overlay_closed(crate::PROVIDER_REMOVAL_OVERLAY_ID);
+    }
+    if host.settings_pages().claude_folders.add.is_open() {
+        let _ = claude_folders::add::step(&mut host.settings_pages_mut().claude_folders.add, claude_folders::add::Event::Close);
+        host.on_overlay_closed(crate::CLAUDE_ADD_OVERLAY_ID);
     }
     // Leaving the page stops a recording (`page.synced`); the row just saved keeps its +.
     let _ = host.settings_pages_mut().shortcuts.capture.step(shortcuts::Event::Cancelled);

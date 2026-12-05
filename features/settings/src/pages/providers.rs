@@ -534,7 +534,7 @@ fn account_menu<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, provider:
     let label = active.as_ref().map(|a| a.1.clone()).unwrap_or_default();
     // Fork-only: the Claude Agent row lists its login folders instead of its one credential.
     let (label, claude_rows, blocked) = match claude_folders::offer(s, id, &label) {
-        claude_folders::Offer::Folders { rows, active } => (active, rows.into_iter().map(|r| (r.dir, r.label, r.checked)).collect::<Vec<_>>(), None),
+        claude_folders::Offer::Folders { rows, active } => (active, rows, None),
         claude_folders::Offer::Blocked(reason) => (label, Vec::new(), Some(reason)),
         claude_folders::Offer::Official => (label, Vec::new(), None),
     };
@@ -555,7 +555,7 @@ fn account_menu<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, provider:
             let items: Vec<Item> = if claude_rows.is_empty() {
                 account_list.iter().enumerate().map(|(at, (cid, clabel))| Item::new(format!("acct:{cid}"), clabel.clone()).checked(at == 0)).collect()
             } else {
-                claude_rows.iter().map(|(dir, clabel, checked)| Item::new(format!("claude:{dir}"), clabel.clone()).checked(*checked)).collect()
+                claude_rows.iter().map(|r| Item::new(format!("claude:{}", r.dir), r.label.clone()).checked(r.checked)).collect()
             };
             let mut menu = PopupMenu::new(t!("settings.providers.account.group"))
                 .align(Align::End)
@@ -566,11 +566,22 @@ fn account_menu<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, provider:
             if let Some(reason) = blocked {
                 menu = menu.item(Item::new("claude-blocked", reason).detail());
             }
-            let menu = menu.separator().item(Item::new("add", t!("settings.providers.account.add")).slot_icon(&ic::PLUS));
+            let mut menu = menu.separator().item(Item::new("add", t!("settings.providers.account.add")).slot_icon(&ic::PLUS));
+            // Fork-only: a folder Add account made can be dropped from the list again (the folder and its login stay).
+            if claude_rows.iter().any(|r| r.removable) {
+                menu = menu.separator();
+            }
+            for r in claude_rows.iter().filter(|r| r.removable) {
+                menu = menu.item(Item::new(format!("claude-remove:{}", r.dir), format!("Remove “{}” from list", r.label)));
+            }
             let (account_list, add_id, provider_name) = (account_list.clone(), add_id.clone(), provider_name.clone());
+            let own_add = !claude_rows.is_empty();
             popup::open(s, menu, accounts_anchor_click.clone(), tx, move |s: &mut H, picked, tx| match picked {
+                // Fork-only: with the folder list shown, Add account makes a new folder, not the official Connect step.
+                Some("add") if own_add => add_claude_folder(s, tx),
                 Some("add") => add_account(s, &add_id, tx),
                 Some(raw) if raw.starts_with("claude:") => select_claude_folder(s, raw["claude:".len()..].to_owned(), tx),
+                Some(raw) if raw.starts_with("claude-remove:") => remove_claude_folder(s, raw["claude-remove:".len()..].to_owned(), tx),
                 Some(raw) => {
                     if let Some(cid) = raw.strip_prefix("acct:")
                         && let Some((_, clabel)) = account_list.iter().find(|(id, _)| id == cid)
@@ -656,6 +667,20 @@ fn select_claude_folder(s: &mut dyn SettingsHost, dir: String, tx: &mut Tx) {
         return;
     }
     claude_folders::select(s, dir);
+}
+
+/// Fork-only: Add account on the Claude Agent row, with the folder list shown ([`claude_folders::add`]).
+fn add_claude_folder(s: &mut dyn SettingsHost, tx: &mut Tx) {
+    tx.instant();
+    let _ = s.settings_pages_mut().accounts.step(Event::Close);
+    claude_folders::add::open(s, tx);
+}
+
+/// Fork-only: Remove from list on a folder Add account made.
+fn remove_claude_folder(s: &mut dyn SettingsHost, dir: String, tx: &mut Tx) {
+    tx.instant();
+    let _ = s.settings_pages_mut().accounts.step(Event::Close);
+    claude_folders::remove(s, dir);
 }
 
 fn remove_account(s: &mut dyn SettingsHost, credential: &str, provider: &str, tx: &mut Tx) {

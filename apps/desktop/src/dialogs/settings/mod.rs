@@ -30,6 +30,7 @@ pub fn init() {
     opencode_feature_settings::configure(SettingsConfig {
         build_channel: crate::updater::build_channel(),
         build_version: crate::updater::build_version(),
+        login_env: crate::servers::sidecar::login_env,
     });
 }
 
