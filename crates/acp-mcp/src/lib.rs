@@ -40,7 +40,19 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 /// How the server is started.
+/// Who started this server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Seat {
+    /// An orchestrator (OpenCode, Claude Code, …): every tool.
+    Orchestrator,
+    /// An agent a bridge runs (`OPENCODE_ACP_WORKER` set by `acp_bridge`'s agent spawn): no tools,
+    /// so a delegated agent can't delegate again.
+    Worker { agent: String },
+}
+
 pub struct Config {
+    /// Who started this server.
+    pub seat: Seat,
     /// `<data folder>/acp-bridge`: where the bridges publish `endpoint.json`.
     pub bridges_dir: PathBuf,
     /// How long a tool call waits for the agent before it answers with where things stand.
@@ -51,6 +63,7 @@ pub struct Config {
 
 /// What the tool calls share.
 pub struct Hub {
+    pub seat: Seat,
     pub discovery: Arc<discover::Discovery>,
     pub board: Arc<events::Board>,
     pub wait: Duration,
@@ -79,6 +92,7 @@ impl Hub {
 /// to stdout.
 pub fn run(config: Config) -> i32 {
     let hub = Arc::new(Hub {
+        seat: config.seat,
         discovery: Arc::new(discover::Discovery::new(config.bridges_dir)),
         board: Arc::new(events::Board::default()),
         wait: config.wait,

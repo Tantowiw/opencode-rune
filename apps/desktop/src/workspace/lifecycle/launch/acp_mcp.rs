@@ -29,8 +29,10 @@ pub fn run_if_asked() {
     };
     // The process boundary: the one place these settings are read from the environment.
     #[allow(clippy::disallowed_methods)]
-    let (wait, roles) = (std::env::var("ACP_MCP_WAIT_SECONDS").ok(), std::env::var("ACP_MCP_ROLES").ok());
+    let (wait, roles, worker) = (std::env::var("ACP_MCP_WAIT_SECONDS").ok(), std::env::var("ACP_MCP_ROLES").ok(), std::env::var("OPENCODE_ACP_WORKER").ok());
+    // Started by an agent a bridge runs (`acp_bridge::agent::WORKER_ENV`): a worker, which can't delegate.
+    let seat = worker.filter(|w| !w.is_empty()).map_or(acp_mcp::Seat::Orchestrator, |agent| acp_mcp::Seat::Worker { agent });
     let wait = wait.and_then(|s| s.trim().parse::<f64>().ok()).filter(|s| *s >= 0.0).unwrap_or(50.0);
-    let config = acp_mcp::Config { bridges_dir: data.join("acp-bridge"), wait: Duration::from_secs_f64(wait.min(3600.0)), roles_path: roles.filter(|r| !r.is_empty()).map(PathBuf::from).map(absolute) };
+    let config = acp_mcp::Config { seat, bridges_dir: data.join("acp-bridge"), wait: Duration::from_secs_f64(wait.min(3600.0)), roles_path: roles.filter(|r| !r.is_empty()).map(PathBuf::from).map(absolute) };
     std::process::exit(acp_mcp::run(config));
 }

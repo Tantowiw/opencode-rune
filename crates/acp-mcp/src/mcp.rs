@@ -70,7 +70,10 @@ fn error(id: &Value, code: i64, message: &str) -> Effect {
     Effect::Send(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }))
 }
 
-fn initialized(id: &Value, params: &Value) -> Effect {
+/// A worker's server (`crate::Seat::Worker`): it lists no tools.
+const WORKER_INSTRUCTIONS: &str = "This agent is itself working on a task delegated from OpenCode (Rune), so delegating further is turned off here: this server offers no tools. Do the task yourself.";
+
+fn initialized(id: &Value, params: &Value, seat: &crate::Seat) -> Effect {
     let asked = params["protocolVersion"].as_str().unwrap_or("");
     let version = VERSIONS.iter().find(|v| **v == asked).copied().unwrap_or("2025-06-18");
     reply(
@@ -79,12 +82,15 @@ fn initialized(id: &Value, params: &Value) -> Effect {
             "protocolVersion": version,
             "capabilities": { "tools": { "listChanged": false } },
             "serverInfo": { "name": "opencode-acp-delegate", "version": env!("CARGO_PKG_VERSION") },
-            "instructions": INSTRUCTIONS,
+            "instructions": match seat {
+                crate::Seat::Orchestrator => INSTRUCTIONS,
+                crate::Seat::Worker { .. } => WORKER_INSTRUCTIONS,
+            },
         }),
     )
 }
 
-fn step(conn: &mut Conn, event: Event) -> Vec<Effect> {
+fn step(conn: &mut Conn, seat: &crate::Seat, event: Event) -> Vec<Effect> {
     match event {
         Event::Eof => {
             *conn = Conn::Closed;
@@ -94,7 +100,7 @@ fn step(conn: &mut Conn, event: Event) -> Vec<Effect> {
             match serde_json::from_str::<Value>(&line) {
                 Err(_) => vec![error(&Value::Null, -32700, "Parse error")],
                 Ok(Value::Array(_)) => vec![error(&Value::Null, -32600, "Batch requests are not supported: send one message per line")],
-                Ok(msg) => line_in(conn, &msg),
+                Ok(msg) => line_in(conn, seat, &msg),
             }
         }
         Event::Done { id, outcome } => {
@@ -121,7 +127,7 @@ fn step(conn: &mut Conn, event: Event) -> Vec<Effect> {
     }
 }
 
-fn line_in(conn: &mut Conn, msg: &Value) -> Vec<Effect> {
+fn line_in(conn: &mut Conn, seat: &crate::Seat, msg: &Value) -> Vec<Effect> {
     let method = msg["method"].as_str().unwrap_or("");
     let id = msg.get("id").filter(|i| !i.is_null());
     let params = &msg["params"];
@@ -139,12 +145,16 @@ fn line_in(conn: &mut Conn, msg: &Value) -> Vec<Effect> {
         (Conn::Closed, _) => Vec::new(),
         (Conn::AwaitingInitialize, "initialize") => {
             *conn = Conn::Ready { calls: Vec::new() };
-            vec![initialized(id, params)]
+            vec![initialized(id, params, seat)]
         }
         (_, "ping") => vec![reply(id, json!({}))],
         (Conn::AwaitingInitialize, "tools/list" | "tools/call") => vec![error(id, -32002, "Server not initialized: send initialize first")],
-        (Conn::Ready { .. }, "initialize") => vec![initialized(id, params)],
-        (Conn::Ready { .. }, "tools/list") => vec![reply(id, json!({ "tools": schema::tools() }))],
+        (Conn::Ready { .. }, "initialize") => vec![initialized(id, params, seat)],
+        (Conn::Ready { .. }, "tools/list") => match seat {
+            crate::Seat::Orchestrator => vec![reply(id, json!({ "tools": schema::tools() }))],
+            crate::Seat::Worker { .. } => vec![reply(id, json!({ "tools": [] }))],
+        },
+        (Conn::Ready { .. }, "tools/call") if matches!(seat, crate::Seat::Worker { .. }) => vec![error(id, -32602, WORKER_INSTRUCTIONS)],
         (Conn::Ready { calls }, "tools/call") => {
             let Some(name) = params["name"].as_str().filter(|n| tools::known(n)) else { return vec![error(id, -32602, "Unknown tool")] };
             let cancel = Arc::new(Cancel::default());
@@ -182,7 +192,7 @@ pub fn serve(hub: &Arc<Hub>) -> i32 {
     let mut conn = Conn::AwaitingInitialize;
     let mut out = std::io::stdout().lock();
     for event in &rx {
-        for effect in step(&mut conn, event) {
+        for effect in step(&mut conn, &hub.seat, event) {
             match effect {
                 Effect::Send(v) => {
                     if writeln!(out, "{v}").and_then(|()| out.flush()).is_err() {
