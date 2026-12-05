@@ -11,7 +11,7 @@ use rune::{Cx, El, Key, KeyEvent, TextStyle, Tx, col, el, icon, row, spacer, tex
 use rune_kit::{ButtonVariant, TextInput};
 use rune_theme_opencode::icons as ic;
 
-use super::add::{self, Add, Failure};
+use super::add::{self, Add, Failure, Models};
 use crate::host::SettingsHost;
 use crate::pages::BODY;
 
@@ -95,7 +95,7 @@ pub fn view<H: SettingsHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> Vec<El> {
     let state = &pages.claude_folders.add;
     let (title, body, actions) = match state {
         Add::Closed => return Vec::new(),
-        Add::Added { name, account, .. } => added::<H>(p, name, account),
+        Add::Added { name, account, models, .. } => added::<H>(p, name, account, models),
         Add::Editing { .. } | Add::Checking { .. } | Add::Failed { .. } => form::<H>(s, p, state),
     };
     let inner = col().w_full().clip_rounded(12.0).child(col().padding(16.0).gap(16.0).child(text(title.clone()).font(TITLE).color(p.text).wrap()).child(body)).child(actions);
@@ -110,7 +110,7 @@ pub fn view<H: SettingsHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> Vec<El> {
     sized_modal("claude-add-modal", p, DialogSize::Large, Fit::Content, dialog_window(cx, s.zoom()), card)
 }
 
-fn added<H: SettingsHost + 'static>(p: &Pal, name: &str, account: &super::check::Account) -> (String, El, El) {
+fn added<H: SettingsHost + 'static>(p: &Pal, name: &str, account: &super::check::Account, models: &Models) -> (String, El, El) {
     let who = match (&account.email, &account.plan) {
         (Some(email), Some(plan)) => format!("{email} ({plan})"),
         (Some(email), None) => email.clone(),
@@ -125,7 +125,8 @@ fn added<H: SettingsHost + 'static>(p: &Pal, name: &str, account: &super::check:
                 .child(icon(&ic::CIRCLE_CHECK, 16.0).color(p.text))
                 .child(text(format!("Signed in as {who}.")).font(BODY).color(p.text).wrap().grow(1.0).shrink()),
         )
-        .child(text("It is in the account list now. Your current account is unchanged until you pick it there.").font(BODY).color(p.muted).wrap());
+        .child(text("It is in the account list now. Your current account is unchanged until you pick it there.").font(BODY).color(p.muted).wrap())
+        .child(models_line(p, models));
     let actions = row()
         .padding(16.0)
         .gap(8.0)
@@ -133,6 +134,23 @@ fn added<H: SettingsHost + 'static>(p: &Pal, name: &str, account: &super::check:
         .child(button("Done", ButtonVariant::Ghost).on_press_tx(|s: &mut H, tx: &mut Tx| add::close(s, tx)).build(kit(p)).key("claude-add-done"))
         .child(button("Use it now", ButtonVariant::Submit).on_press_tx(|s: &mut H, tx: &mut Tx| add::use_now(s, tx)).build(kit(p)).key("claude-add-use").autofocus());
     (format!("Added “{name}”"), body, actions)
+}
+
+/// How writing the folder's model entries (the composer's model picker) went.
+fn models_line(p: &Pal, models: &Models) -> El {
+    match models {
+        Models::Writing => text("Adding its models to the model picker…").key("claude-add-models").font(BODY).color(p.muted).wrap(),
+        Models::Written(r) if r.changed > 0 => {
+            let s = if r.changed == 1 { "" } else { "s" };
+            text(format!("{} model{s} added to the model picker; they appear in a few seconds.", r.changed)).key("claude-add-models").font(BODY).color(p.muted).wrap()
+        }
+        Models::Written(_) => text("The model picker already has this folder's models.").key("claude-add-models").font(BODY).color(p.muted).wrap(),
+        Models::Failed(why) => row()
+            .key("claude-add-models")
+            .gap(8.0)
+            .child(icon(&ic::CIRCLE_BAN_SIGN, 14.0).color(p.danger).mt(3.0))
+            .child(text(format!("Its models couldn't be added to the model picker: {why}")).role("alert").font(BODY).color(p.text).wrap().grow(1.0).shrink()),
+    }
 }
 
 fn form<H: SettingsHost + 'static>(s: &H, p: &Pal, state: &Add) -> (String, El, El) {

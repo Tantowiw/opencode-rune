@@ -2,7 +2,9 @@
 //!
 //! FORK-ONLY (see [`super`]): not in the server's config, whose schema may reject an unknown key
 //! (<https://opencode.ai/docs/claude-agent>, "Use a second Claude account", only names `configDir`).
-//! They sit in `opencode.global.dat` under their own key, as `{ "<server key>": [{ dir, label }] }`.
+//! They sit in `opencode.global.dat` under their own key, as `{ "<server key>": [{ dir, label, added? }] }`;
+//! `added: false` marks a folder the config names that was only renamed (an entry from before the
+//! mark was always made by Add account).
 
 use opencode_kit::servers::ServerKey;
 use opencode_platform::storage;
@@ -21,7 +23,8 @@ pub fn read(server: &ServerKey) -> Vec<Folder> {
         .filter_map(|v| {
             let dir = v["dir"].as_str().map(str::trim).filter(|d| !d.is_empty())?;
             let label = v["label"].as_str().map(str::trim).filter(|l| !l.is_empty())?;
-            Some(Folder { dir: dir.to_owned(), label: Label::Text(label.to_owned()), stored: true })
+            let added = v["added"].as_bool().unwrap_or(true);
+            Some(Folder { dir: dir.to_owned(), label: Label::Text(label.to_owned()), stored: true, added })
         })
         .collect()
 }
@@ -31,7 +34,8 @@ fn write(server: &ServerKey, folders: &[Folder]) {
         let list: Vec<Value> = folders
             .iter()
             .filter_map(|f| match &f.label {
-                Label::Text(label) => Some(json!({ "dir": f.dir, "label": label })),
+                Label::Text(label) if f.added => Some(json!({ "dir": f.dir, "label": label })),
+                Label::Text(label) => Some(json!({ "dir": f.dir, "label": label, "added": false })),
                 Label::Credential => None,
             })
             .collect();

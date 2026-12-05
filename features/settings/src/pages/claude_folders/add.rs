@@ -14,6 +14,7 @@ use rune::{TextEdit, Tx};
 
 use super::check::{self, Account, Verdict};
 use super::config::{self, DEFAULT_DIR, Folder, Label};
+use super::models::{Edit, Report};
 use super::{Event as FolderEvent, dispatch as dispatch_folders, stored};
 use crate::CLAUDE_ADD_OVERLAY_ID;
 use crate::host::SettingsHost;
@@ -59,7 +60,16 @@ pub enum Add {
     /// `claude auth status` runs; `attempt` tells its answer from an earlier one's.
     Checking { form: Box<Form>, attempt: u32 },
     Failed { form: Box<Form>, why: Failure },
-    Added { dir: String, name: String, account: Account },
+    /// The folder is listed; `models` is how writing its model entries went.
+    Added { dir: String, name: String, account: Account, models: Models },
+}
+
+/// The model entries written for an added folder ([`super::models`]).
+pub enum Models {
+    Writing,
+    Written(Report),
+    /// The folder is listed, but the config couldn't take the entries.
+    Failed(String),
 }
 
 pub enum Event {
@@ -70,6 +80,8 @@ pub enum Event {
     Checked { attempt: u32, result: Result<Verdict, String> },
     /// Added, and make it the active account.
     UseNow,
+    /// The write of the folder's model entries finished.
+    ModelsWritten { dir: String, result: Result<Report, String> },
     Close,
 }
 
@@ -79,6 +91,8 @@ pub enum Effect {
     Verify { attempt: u32, dir: String },
     /// Keep the folder in the app's storage and list it.
     Keep { dir: String, name: String },
+    /// Write the folder's model entries into the server's config.
+    WriteModels { dir: String, label: String },
     Select(String),
 }
 
@@ -157,8 +171,8 @@ pub fn step(state: &mut Add, event: Event) -> Effects<Effect> {
         (Add::Checking { form, attempt }, Event::Checked { attempt: got, result }) if got == attempt => match result {
             Ok(Verdict::SignedIn(account)) => {
                 let (dir, name) = form.values();
-                *state = Add::Added { dir: dir.clone(), name: name.clone(), account };
-                Effects::one(Effect::Keep { dir, name })
+                *state = Add::Added { dir: dir.clone(), name: name.clone(), account, models: Models::Writing };
+                Effects::two(Effect::Keep { dir: dir.clone(), name: name.clone() }, Effect::WriteModels { dir, label: name })
             }
             Ok(Verdict::SameAccount(_)) => {
                 *state = Add::Failed { form, why: Failure::SameAccount };
@@ -174,6 +188,14 @@ pub fn step(state: &mut Add, event: Event) -> Effects<Effect> {
             }
         },
         (Add::Added { dir, .. }, Event::UseNow) => Effects::two(Effect::Select(dir), Effect::Closed),
+        (Add::Added { dir, name, account, models: Models::Writing }, Event::ModelsWritten { dir: written, result }) if dir == written => {
+            let models = match result {
+                Ok(report) => Models::Written(report),
+                Err(why) => Models::Failed(why),
+            };
+            *state = Add::Added { dir, name, account, models };
+            Effects::none()
+        }
         (Add::Closed, Event::Close) => Effects::none(),
         (_, Event::Close) => Effects::one(Effect::Closed),
         (s, _) => {
@@ -195,7 +217,8 @@ pub fn dispatch(host: &mut dyn SettingsHost, event: Event, tx: &mut Tx) {
                 server: key.clone(),
                 request: SettingsRequest::CheckClaudeFolder { attempt, dir },
             }),
-            Effect::Keep { dir, name } => keep(host, &key, Folder { dir, label: Label::Text(name), stored: true }),
+            Effect::Keep { dir, name } => keep(host, &key, Folder { dir, label: Label::Text(name), stored: true, added: true }),
+            Effect::WriteModels { dir, label } => super::spawn_models(host, &key, Edit::Add { dir, label }),
             Effect::Select(dir) => {
                 if host.can_write() {
                     super::select(host, dir);
@@ -264,4 +287,10 @@ pub fn use_now(host: &mut dyn SettingsHost, tx: &mut Tx) {
 pub fn checked(host: &mut dyn SettingsHost, attempt: u32, result: Result<Verdict, String>, tx: &mut Tx) {
     tx.instant();
     dispatch(host, Event::Checked { attempt, result }, tx);
+}
+
+/// The write of the added folder's model entries finished.
+pub fn models_written(host: &mut dyn SettingsHost, dir: String, result: Result<Report, String>, tx: &mut Tx) {
+    tx.instant();
+    dispatch(host, Event::ModelsWritten { dir, result }, tx);
 }

@@ -15,7 +15,8 @@ use serde::Serialize as _;
 use serde_json::ser::{PrettyFormatter, Serializer};
 use serde_json::{Map, Value};
 
-const PROVIDER: &str = "claude-agent";
+pub(super) const PROVIDER_ID: &str = "claude-agent";
+const PROVIDER: &str = PROVIDER_ID;
 
 /// The folder `claude` logs in to when nothing says otherwise (`~/.claude`).
 pub const DEFAULT_DIR: &str = "~/.claude";
@@ -34,8 +35,11 @@ pub struct Folder {
     /// As written in the config (`~/.claude-2`), or [`DEFAULT_DIR`] for the default folder.
     pub dir: String,
     pub label: Label,
-    /// Added through Add account and kept in the app's own storage (`stored`), not by the config.
+    /// Listed from the app's own storage (`stored`), not (only) from the config.
     pub stored: bool,
+    /// Made by Add account, so it owns the model entries Add account wrote for it: Remove from list
+    /// and Rename reach those (a folder the config names by hand, or that was only renamed, isn't).
+    pub added: bool,
 }
 
 /// The folders found in the config and which of them is active (a [`Folder::dir`]).
@@ -67,18 +71,18 @@ pub enum Choice<'a> {
 }
 
 /// `GET /api/config` as its entries (`{ type: "document" | "directory", path, info }`).
-fn entries(v: &Value) -> Option<&[Value]> {
+pub(super) fn entries(v: &Value) -> Option<&[Value]> {
     v["data"].as_array().or_else(|| v.as_array()).map(Vec::as_slice)
 }
 
 /// The global documents, in merge order: those before the first `directory` entry
 /// (`configured_shell` in `features/terminal-surface/src/calls.rs` has the same convention).
-fn globals(entries: &[Value]) -> Vec<&Value> {
+pub(super) fn globals(entries: &[Value]) -> Vec<&Value> {
     let end = entries.iter().position(|e| e["type"] == "directory").unwrap_or(entries.len());
     entries[..end].iter().filter(|e| e["type"] == "document").collect()
 }
 
-fn provider(doc: &Value) -> &Value {
+pub(super) fn provider(doc: &Value) -> &Value {
     &doc["info"]["providers"][PROVIDER]
 }
 
@@ -107,7 +111,7 @@ pub fn plain_json_target(v: &Value) -> Result<PathBuf, Why> {
 }
 
 /// A folder's identity: `~` expanded, no trailing separator.
-pub fn identity(dir: &str, home: Option<&str>) -> String {
+pub(super) fn identity(dir: &str, home: Option<&str>) -> String {
     let dir = dir.trim();
     let expanded = match (dir.strip_prefix('~'), home) {
         (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(['/', '\\']) => format!("{home}{rest}"),
@@ -175,12 +179,12 @@ pub fn snapshot(v: &Value, home: Option<&str>) -> Result<Snapshot, Why> {
     for dir in &own {
         note(dir, None);
     }
-    let mut folders = vec![Folder { dir: DEFAULT_DIR.to_owned(), label: Label::Credential, stored: false }];
+    let mut folders = vec![Folder { dir: DEFAULT_DIR.to_owned(), label: Label::Credential, stored: false, added: false }];
     for s in seen {
         let mut suffixes = s.names.iter().map(|n| suffix(n));
         let common = suffixes.next().flatten().filter(|first| suffixes.all(|next| next == Some(*first)));
         let label = common.map_or_else(|| file_name(&s.dir), str::to_owned);
-        folders.push(Folder { dir: s.dir, label: Label::Text(label), stored: false });
+        folders.push(Folder { dir: s.dir, label: Label::Text(label), stored: false, added: false });
     }
     let active = own
         .first()
@@ -274,12 +278,28 @@ fn indent_of(text: &str) -> Vec<u8> {
 }
 
 fn rewrite(path: &Path, choice: Choice<'_>) -> Result<(), String> {
+    rewrite_with(path, "switch", |root| apply(root, choice).map(|changed| (changed, ())))
+}
+
+static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Reads `path` (a plain JSON object), runs `edit` on it and writes it back, in the file's own
+/// indent, line endings and mode, only when `edit` says it changed something. `what` names the
+/// action in the error ("Can't <what>: …"). The edit's result comes back with whether it wrote.
+pub(super) fn rewrite_with<T>(path: &Path, what: &str, edit: impl FnOnce(&mut Value) -> Result<(bool, T), String>) -> Result<T, String> {
+    // One edit at a time: a switch and a model edit run on different threads, and each reads the
+    // file whole and replaces it.
+    let _one_at_a_time = WRITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     // Through a symlink to the real file, so the link stays a link.
     let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
     let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let mut root: Value = serde_json::from_str(&text).map_err(|_| "Can't switch: config isn't plain JSON".to_owned())?;
-    if !apply(&mut root, choice)? {
-        return Ok(());
+    let mut root: Value = serde_json::from_str(&text).map_err(|_| format!("Can't {what}: config isn't plain JSON"))?;
+    if !root.is_object() {
+        return Err(format!("Can't {what}: config isn't plain JSON"));
+    }
+    let (changed, result) = edit(&mut root)?;
+    if !changed {
+        return Ok(result);
     }
     let mut out = Vec::new();
     let indent = indent_of(&text);
@@ -291,7 +311,8 @@ fn rewrite(path: &Path, choice: Choice<'_>) -> Result<(), String> {
     if text.contains("\r\n") {
         out = out.replace('\n', "\r\n");
     }
-    write_atomic(&path, out.as_bytes()).map_err(|e| e.to_string())
+    write_atomic(&path, out.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(result)
 }
 
 /// Temp file in the same folder (so the rename stays on one filesystem), the file's permissions,

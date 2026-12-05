@@ -13,6 +13,7 @@ pub mod add;
 pub mod check;
 pub mod config;
 pub mod dialog;
+pub mod models;
 mod stored;
 
 use std::collections::HashMap;
@@ -24,6 +25,7 @@ use rune::TextEdit;
 use rune::machine::Effects;
 
 use self::config::{Choice, DEFAULT_DIR, Folder, Label, Snapshot, Why};
+use self::models::{Edit, Report};
 use crate::host::SettingsHost;
 use crate::jobs::{SettingsJob, SettingsRequest};
 
@@ -62,10 +64,15 @@ pub enum Event {
     Saved(Result<(), String>),
     /// Add account made a folder: listed now.
     Stored(Folder),
-    /// Remove from list: the stored folder `dir` isn't listed any more.
+    /// Remove from list: the folder `dir` (made by Add account, not the active one) isn't listed any
+    /// more, nor are its model entries.
     Removed(String),
-    /// Rename on a folder other than the default: `dir` is listed as `label` (and kept so).
+    /// Rename on a folder other than the default: `dir` is listed as `label` (and kept so); a folder
+    /// Add account made has its model entries renamed too.
     Renamed { dir: String, label: String },
+    /// A write of model entries finished; `changed`: the config file now differs, so the server
+    /// reloads it and the pickers are read again.
+    ModelsEdited { changed: bool },
 }
 
 pub enum Effect {
@@ -74,6 +81,12 @@ pub enum Effect {
     Save { dir: String },
     Fail(String),
     SyncCatalogs,
+    /// Keep `folder`'s entry (its label, and whether Add account made it) in the app's storage.
+    Remember(Folder),
+    /// Drop `dir`'s entry from the app's storage.
+    Forget(String),
+    /// Edit the folder's model entries in the server's config.
+    EditModels(Edit),
 }
 
 /// The folders a reload found, after those already listed: a folder that nothing in the config
@@ -85,6 +98,7 @@ fn merged(known: Vec<Folder>, found: Vec<Folder>) -> Vec<Folder> {
             Some(k) => {
                 k.label = f.label;
                 k.stored = f.stored;
+                k.added = f.added;
             }
             None => all.push(f),
         }
@@ -113,20 +127,28 @@ pub fn step(state: &mut State, event: Event) -> Effects<Effect> {
             Effects::none()
         }
         Event::Removed(dir) => {
-            if let Some((folders, active)) = state.folders_mut() {
-                let active = active.to_owned();
-                folders.retain(|f| f.dir != dir || !f.stored || f.dir == active);
+            let Some((folders, active)) = state.folders_mut() else { return Effects::none() };
+            // Only a folder Add account made, and never the one in use.
+            if dir == active || !folders.iter().any(|f| f.dir == dir && f.added) {
+                return Effects::none();
             }
-            Effects::none()
+            folders.retain(|f| f.dir != dir);
+            let mut effects = Effects::one(Effect::Forget(dir.clone()));
+            effects.extend([Effect::EditModels(Edit::Remove { dir })]);
+            effects
         }
         Event::Renamed { dir, label } => {
-            if let Some((folders, _)) = state.folders_mut()
-                && let Some(f) = folders.iter_mut().find(|f| f.dir == dir)
+            let Some((folders, _)) = state.folders_mut() else { return Effects::none() };
+            let Some(f) = folders.iter_mut().find(|f| f.dir == dir) else { return Effects::none() };
+            let was = std::mem::replace(&mut f.label, Label::Text(label.clone()));
+            f.stored = true;
+            let mut effects = Effects::one(Effect::Remember(f.clone()));
+            if let (true, Label::Text(from)) = (f.added, was)
+                && from != label
             {
-                f.label = Label::Text(label);
-                f.stored = true;
+                effects.extend([Effect::EditModels(Edit::Rename { dir, from, to: label })]);
             }
-            Effects::none()
+            effects
         }
         event => step_loaded(state, event),
     }
@@ -181,6 +203,11 @@ fn step_loaded(state: &mut State, event: Event) -> Effects<Effect> {
         (Loaded { folders, active }, Event::Select(dir)) if dir != active && folders.iter().any(|f| f.dir == dir) => {
             *state = Saving { folders, active: dir.clone(), previous: active };
             Effects::one(Effect::Save { dir })
+        }
+        // The server reloads the config it was just given; read it once it has.
+        (Loaded { folders, active }, Event::ModelsEdited { changed: true }) => {
+            *state = Loaded { folders, active: active.clone() };
+            Effects::one(Effect::Probe { expect: Some(active) })
         }
         (Saving { folders, active, .. }, Event::Saved(Ok(()))) => {
             *state = Loaded { folders, active: active.clone() };
@@ -262,6 +289,17 @@ pub fn dispatch(host: &mut dyn SettingsHost, key: &ServerKey, event: Event) {
                     host.sync_catalogs(None);
                 }
             }
+            Effect::Remember(folder) => {
+                if host.persists() {
+                    stored::add(key, &folder);
+                }
+            }
+            Effect::Forget(dir) => {
+                if host.persists() {
+                    stored::remove(key, &dir);
+                }
+            }
+            Effect::EditModels(edit) => spawn_models(host, key, edit),
         }
     }
 }
@@ -280,9 +318,6 @@ pub fn select(host: &mut dyn SettingsHost, dir: String) {
 /// Remove from list: forgets a stored folder. The folder and its login stay on disk.
 pub fn remove(host: &mut dyn SettingsHost, dir: String) {
     let key = host.settings_pages().server.key.clone();
-    if host.persists() {
-        stored::remove(&key, &dir);
-    }
     dispatch(host, &key, Event::Removed(dir));
 }
 
@@ -290,10 +325,24 @@ pub fn remove(host: &mut dyn SettingsHost, dir: String) {
 /// Never the server's credential, which is the default folder's login.
 pub fn rename(host: &mut dyn SettingsHost, dir: String, label: String) {
     let key = host.settings_pages().server.key.clone();
-    if host.persists() {
-        stored::add(&key, &Folder { dir: dir.clone(), label: Label::Text(label.clone()), stored: true });
-    }
     dispatch(host, &key, Event::Renamed { dir, label });
+}
+
+/// Runs a model-entry edit off the UI thread; its answer comes back to [`models_edited`].
+pub(super) fn spawn_models(host: &mut dyn SettingsHost, key: &ServerKey, edit: Edit) {
+    host.spawn_job(SettingsJob::ForServer { server: key.clone(), request: SettingsRequest::EditClaudeModels { key: key.clone(), edit } });
+}
+
+/// A model-entry edit finished. Add account's own dialog shows how its write went; a failed Rename
+/// or Remove from list says so (the list and the app's storage are already changed).
+pub fn models_edited(host: &mut dyn SettingsHost, key: &ServerKey, edit: Edit, result: Result<Report, String>, tx: &mut rune::Tx) {
+    let changed = result.as_ref().is_ok_and(|r| r.changed > 0);
+    match (&edit, result) {
+        (Edit::Add { dir, .. }, result) => add::models_written(host, dir.clone(), result, tx),
+        (_, Err(message)) => host.toast_fail(t!("common.requestFailed").into(), message),
+        (_, Ok(_)) => {}
+    }
+    dispatch(host, key, Event::ModelsEdited { changed });
 }
 
 /// The request a [`Effect::Save`] makes.
@@ -321,7 +370,7 @@ pub struct Row {
     pub dir: String,
     pub label: String,
     pub checked: bool,
-    /// Added by Add account and not the active one: Remove from list is offered.
+    /// Made by Add account and not the active one: Remove from list is offered.
     pub removable: bool,
 }
 
@@ -352,7 +401,7 @@ pub fn offer(host: &dyn SettingsHost, integration: &str, credential: &str) -> Of
         Label::Credential => credential.to_owned(),
         Label::Text(text) => text.clone(),
     };
-    let rows: Vec<Row> = folders.iter().map(|f| Row { dir: f.dir.clone(), label: name(f), checked: f.dir == *active, removable: f.stored && f.dir != *active }).collect();
+    let rows: Vec<Row> = folders.iter().map(|f| Row { dir: f.dir.clone(), label: name(f), checked: f.dir == *active, removable: f.added && f.dir != *active }).collect();
     let other = folders.iter().find(|f| f.dir == *active && matches!(f.label, Label::Text(_))).map(|f| f.dir.clone());
     let active = rows.iter().find(|r| r.checked).map_or_else(|| credential.to_owned(), |r| r.label.clone());
     Offer::Folders { rows, active, other }
