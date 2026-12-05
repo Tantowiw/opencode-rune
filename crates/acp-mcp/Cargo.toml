@@ -8,8 +8,10 @@ license.workspace = true
 [dependencies]
 base64.workspace = true
 serde_json.workspace = true
-# Plain HTTP to 127.0.0.1 (no TLS): not opencode-kit, which pulls the whole UI stack in.
+# Plain HTTP to 127.0.0.1 (no TLS): not opencode-kit, which pulls the whole UI stack in. Its agents start
+# from net-trust, as every agent of the app does (an `http://` base reads no certificate store).
 ureq.workspace = true
+net-trust = { path = "../net-trust" }
 # Session and message ids, from the OS.
 getrandom = "0.2"
 

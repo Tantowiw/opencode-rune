@@ -20,7 +20,9 @@ pub fn run_if_asked() {
         return;
     }
     let flag = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).filter(|v| !v.trim().is_empty() && !v.starts_with("--"));
-    let data = flag("--data-dir").map(PathBuf::from).or_else(crate::workspace::system::dirs::data);
+    // A relative path means the folder this process starts in, which an orchestrator chooses: made absolute now.
+    let absolute = |p: PathBuf| std::path::absolute(&p).unwrap_or(p);
+    let data = flag("--data-dir").map(PathBuf::from).map(absolute).or_else(crate::workspace::system::dirs::data);
     let Some(data) = data else {
         eprintln!("acp-mcp: no data folder");
         std::process::exit(1);
@@ -29,6 +31,6 @@ pub fn run_if_asked() {
     #[allow(clippy::disallowed_methods)]
     let (wait, roles) = (std::env::var("ACP_MCP_WAIT_SECONDS").ok(), std::env::var("ACP_MCP_ROLES").ok());
     let wait = wait.and_then(|s| s.trim().parse::<f64>().ok()).filter(|s| *s >= 0.0).unwrap_or(50.0);
-    let config = acp_mcp::Config { bridges_dir: data.join("acp-bridge"), wait: Duration::from_secs_f64(wait.min(3600.0)), roles_path: roles.filter(|r| !r.is_empty()).map(PathBuf::from) };
+    let config = acp_mcp::Config { bridges_dir: data.join("acp-bridge"), wait: Duration::from_secs_f64(wait.min(3600.0)), roles_path: roles.filter(|r| !r.is_empty()).map(PathBuf::from).map(absolute) };
     std::process::exit(acp_mcp::run(config));
 }

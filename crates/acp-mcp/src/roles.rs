@@ -100,10 +100,35 @@ pub fn load(path: &Path, directory: Option<&str>) -> Roles {
         Err(_) => Roles { path: path.to_owned(), ..built_in() },
         Ok(bytes) => parse(path, &bytes),
     };
-    if let Some(dir) = directory {
-        restrict(&mut roles, &Path::new(dir).join(".opencode").join("agent-roles.json"));
+    // The project files from the repository's top folder down to `directory` (a restriction anywhere on
+    // the way applies; they only ever restrict, so the order does not matter).
+    for dir in project_dirs(directory) {
+        restrict(&mut roles, &dir.join(".opencode").join("agent-roles.json"));
     }
     roles
+}
+
+/// `directory` and the folders above it up to its repository's top folder (just `directory` outside git).
+fn project_dirs(directory: Option<&str>) -> Vec<PathBuf> {
+    let Some(directory) = directory else { return Vec::new() };
+    let top = crate::git::top(directory).map(PathBuf::from);
+    let mut out = vec![PathBuf::from(directory)];
+    if let Some(top) = top {
+        let mut cur = PathBuf::from(directory);
+        while cur != top && cur.starts_with(&top) {
+            let Some(parent) = cur.parent().map(Path::to_path_buf) else { break };
+            out.push(parent.clone());
+            cur = parent;
+        }
+    }
+    out
+}
+
+impl Roles {
+    /// Whether a role of `agent` is switched off here: the agent is not to be delegated to by name either.
+    pub fn disabled(&self, agent: &str) -> Option<&Role> {
+        self.roles.iter().find(|r| r.agent == agent && !r.enabled)
+    }
 }
 
 fn parse(path: &Path, bytes: &[u8]) -> Roles {
@@ -187,6 +212,11 @@ pub struct Catalog {
     pub models: Vec<String>,
     pub efforts: Vec<String>,
     pub modes: Vec<String>,
+    /// The modes the user's delegation policy lets the delegate token use (`None`: the agent has no
+    /// ordered modes), whether an agent with none may be delegated to, and the file that says.
+    pub allowed_modes: Option<Vec<String>>,
+    pub modeless_allowed: bool,
+    pub policy_file: String,
 }
 
 /// The problems of a role against the catalog of its agent (`None`: that agent is not running).
@@ -209,10 +239,17 @@ pub fn problems(role: &Role, catalog: Option<&Catalog>) -> Vec<String> {
     {
         out.push(format!("effort {effort} is not among the levels the bridge lists now (those of the model it saw last): {}", c.efforts.join(", ")));
     }
-    if let Some(mode) = &role.mode
-        && resolve_mode(c, mode).is_none()
-    {
-        out.push(format!("mode {mode} is not one of: {}", c.modes.join(", ")));
+    if let Some(mode) = &role.mode {
+        match resolve_mode(c, mode) {
+            None => out.push(format!("mode {mode} is not one of: {}", c.modes.join(", "))),
+            Some(id) if c.allowed_modes.as_ref().is_some_and(|a| !a.contains(&id)) => {
+                out.push(format!("mode {id} is above the delegation policy's ceiling (allowed: {}); edit {} to change it", c.allowed_modes.iter().flatten().cloned().collect::<Vec<_>>().join(", "), c.policy_file));
+            }
+            Some(_) => {}
+        }
+    }
+    if c.allowed_modes.is_none() && !c.modeless_allowed {
+        out.push(format!("{} has no permission modes, so the delegation policy refuses it; edit {} (allow_modeless) to change that", role.agent, c.policy_file));
     }
     out
 }

@@ -1,4 +1,5 @@
-//! The tools: `list_agents`, `roles`, `delegate` (`delegate`), `wait`, `result` and `stop`. A tool
+//! The tools: `list_agents`, `roles`, `delegate` (`delegate`), `wait`, `follow_up`, `result`, `review`
+//! (`review`), `stop` and `worktree_remove` (`worktrees`). A tool
 //! gets what it needs from the [`Hub`], reports through `progress` (sent only when the client asked
 //! for it), and ends when its `cancel` is set (a wait ends; the agent's turn goes on).
 
@@ -10,7 +11,7 @@ use crate::client::encode;
 use crate::events::Cancel;
 use crate::session::{self, Handle};
 use crate::status::{self, State};
-use crate::{Hub, catalog, delegate, git, roles};
+use crate::{Hub, catalog, delegate, git, ids, review, roles, worktrees};
 use std::sync::Arc;
 
 /// The reply `result` carries at most, in characters; `offset` reads on.
@@ -21,7 +22,7 @@ const DIFF_LIMIT: usize = 200_000;
 const STOP: Duration = Duration::from_secs(15);
 
 pub fn known(name: &str) -> bool {
-    matches!(name, "list_agents" | "roles" | "delegate" | "wait" | "result" | "stop")
+    matches!(name, "list_agents" | "roles" | "delegate" | "wait" | "follow_up" | "result" | "review" | "stop" | "worktree_remove")
 }
 
 /// A session id as the bridge makes them: `ses_` and letters and digits.
@@ -35,8 +36,11 @@ pub fn call(hub: &Arc<Hub>, name: &str, args: &Value, cancel: &Cancel, progress:
         "roles" => roles_tool(hub, args),
         "delegate" => delegate::delegate(hub, args, cancel, progress),
         "wait" => wait(hub, args, cancel, progress),
+        "follow_up" => follow_up(hub, args, cancel, progress),
         "result" => result(hub, args),
+        "review" => review::review(hub, args, cancel, progress),
         "stop" => stop(hub, args, cancel, progress),
+        "worktree_remove" => worktrees::worktree_remove(hub, args),
         other => Err(format!("unknown tool {other}")),
     }
 }
@@ -64,7 +68,7 @@ fn roles_tool(hub: &Arc<Hub>, args: &Value) -> Result<Value, String> {
     let catalogs: Vec<(&str, Option<roles::Catalog>)> = agents
         .into_iter()
         .map(|agent| {
-            let found = hub.discovery.connect(agent).ok().and_then(|(endpoint, _)| catalog::fetch(&endpoint, agent, directory).ok()).map(|c| c.for_roles());
+            let found = hub.discovery.connect(agent).ok().and_then(|(endpoint, info)| catalog::fetch(&endpoint, agent, directory).ok().map(|c| c.for_roles(&info)));
             (agent, found)
         })
         .collect();
@@ -96,10 +100,30 @@ fn wait(hub: &Arc<Hub>, args: &Value, cancel: &Cancel, progress: &dyn Fn(&str)) 
         .zip(waited.looks)
         .map(|(h, look)| match look {
             Ok((facts, turn)) => session::status_json(h, &facts, &turn),
-            Err(why) => json!({ "session_id": h.sid, "agent": h.record.agent, "state": "failed", "error": why }),
+            Err(why) => json!({ "session_id": h.sid, "agent": h.record.agent, "state": "unreachable", "error": why }),
         })
         .collect();
     Ok(Value::Array(statuses))
+}
+
+/// Sends a delegated session another message: it goes after the turn that runs (`queued` until it
+/// starts), and the Status is of the new turn.
+fn follow_up(hub: &Arc<Hub>, args: &Value, cancel: &Cancel, progress: &dyn Fn(&str)) -> Result<Value, String> {
+    let handle = session_arg(hub, args)?;
+    let message = args["message"].as_str().map(str::trim).filter(|m| !m.is_empty()).ok_or("message is required")?;
+    let deadline = Instant::now() + delegate::wait_arg(args)?.unwrap_or(hub.wait);
+    let prompt = ids::message();
+    let path = format!("/api/session/{}/prompt", encode(&handle.sid));
+    let body = json!({ "id": prompt, "text": message });
+    hub.discovery.call(&handle.record.agent, |e| e.post(&path, &body, Duration::from_secs(20))).map_err(|f| session::explain(hub, &handle.record.agent, &f))?;
+    // From here on the session's turn is the new prompt's.
+    hub.set_prompt(&handle.sid, &prompt);
+    let waited = session::wait_for(hub, std::slice::from_ref(&handle), deadline, cancel, progress);
+    match waited.looks.into_iter().next() {
+        Some(Ok((facts, turn))) => Ok(session::status_json(&handle, &facts, &turn)),
+        Some(Err(why)) => Err(why),
+        None => Err("internal error: nothing was looked at".to_owned()),
+    }
 }
 
 fn session_arg(hub: &Hub, args: &Value) -> Result<Handle, String> {
@@ -127,10 +151,13 @@ fn result(hub: &Arc<Hub>, args: &Value) -> Result<Value, String> {
     let record = &handle.record;
     if record.base.git {
         let files = git::changes(&record.directory, &record.base);
-        let (diff, cut) = git::diff(&record.directory, &record.base, &files, DIFF_LIMIT);
+        let (diff, cut, omitted) = git::diff(&record.directory, &record.base, &files, DIFF_LIMIT);
         out["diff"] = diff.into();
         if cut {
             out["diff_truncated"] = true.into();
+        }
+        if omitted > 0 {
+            out["diff_files_omitted"] = omitted.into();
         }
     } else {
         // Not a git folder: the agent's own per-turn diff is all there is (it misses shell changes).

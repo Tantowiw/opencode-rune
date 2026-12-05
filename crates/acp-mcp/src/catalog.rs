@@ -51,14 +51,22 @@ pub fn fetch(endpoint: &Endpoint, agent: &str, directory: Option<&str>) -> Resul
 
 impl Catalog {
     /// The same lists as plain ids, for [`roles`].
-    pub fn for_roles(&self) -> roles::Catalog {
+    pub fn for_roles(&self, info: &Value) -> roles::Catalog {
         let mut efforts: Vec<String> = Vec::new();
         for e in self.models.iter().flat_map(|m| m.efforts.iter()) {
             if !efforts.contains(e) {
                 efforts.push(e.clone());
             }
         }
-        roles::Catalog { models: self.models.iter().map(|m| m.id.clone()).collect(), efforts, modes: self.modes.iter().map(|m| m.0.clone()).collect() }
+        let policy = &info["acp"]["delegate"];
+        roles::Catalog {
+            models: self.models.iter().map(|m| m.id.clone()).collect(),
+            efforts,
+            modes: self.modes.iter().map(|m| m.0.clone()).collect(),
+            allowed_modes: policy["allowed_modes"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()),
+            modeless_allowed: policy["modeless_allowed"].as_bool().unwrap_or(false),
+            policy_file: policy["policy_file"].as_str().unwrap_or("delegate-policy.json").to_owned(),
+        }
     }
 }
 
@@ -98,8 +106,18 @@ pub fn entry(endpoint: &Endpoint, info: &Value) -> Value {
                 })
                 .collect();
             out["default_model"] = json!(c.default_model);
-            out["modes"] = c.modes.iter().map(|(id, name)| json!({ "id": id, "name": name })).collect();
-            out["default_mode"] = json!(c.default_mode);
+            // Only the modes the user's delegation policy allows are offered (the bridge refuses the rest).
+            let allowed = info["acp"]["delegate"]["allowed_modes"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>());
+            out["modes"] = c.modes.iter().filter(|(id, _)| allowed.as_ref().is_none_or(|a| a.contains(&id.as_str()))).map(|(id, name)| json!({ "id": id, "name": name })).collect();
+            let default_ok = c.default_mode.as_deref().is_some_and(|d| allowed.as_ref().is_none_or(|a| a.contains(&d)));
+            out["default_mode"] = json!(c.default_mode.as_deref().filter(|_| default_ok));
+            let delegable = allowed.is_some() || info["acp"]["delegate"]["modeless_allowed"] == true;
+            out["delegation"] = json!({ "allowed": delegable, "policy_file": info["acp"]["delegate"]["policy_file"] });
+            if !delegable {
+                out["delegation"]["why"] = "this agent has no permission modes (it never asks before it writes or runs a command): allow it in the policy file (allow_modeless) to delegate to it".into();
+            } else if !default_ok && !c.modes.is_empty() {
+                out["delegation"]["why"] = "the agent's default mode is above the policy's ceiling: pass one of modes".into();
+            }
         }
         Err(f) => out["catalog_error"] = f.message().into(),
     }

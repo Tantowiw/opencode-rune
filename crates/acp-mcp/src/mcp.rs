@@ -4,8 +4,11 @@
 //!
 //! ```text
 //! AwaitingInitialize --initialize--> Ready{calls} --stdin closed--> Closed
-//! Ready: tools/call adds a call, its Done removes it; notifications/cancelled ends a call's *wait*
-//!        (never the agent's turn) and its answer is not sent; progress goes out only for a call that sent a progressToken
+//! AwaitingInitialize: only initialize and ping are answered; the rest is -32002 "not initialized"
+//! Ready: tools/call adds a call (Running), its Done removes it; notifications/cancelled makes it Cancelled:
+//!        its *wait* ends (never the agent's turn) and its answer is not sent; progress goes out only for a
+//!        call that sent a progressToken
+//! A batch (a JSON array) is not supported: -32600. A call whose thread cannot start still gets an answer.
 //! ```
 //!
 //! A tool that fails answers `isError: true` with its message, not a JSON-RPC error: the model reads it.
@@ -31,10 +34,17 @@ pub enum Event {
     Progress { id: Value, message: String },
 }
 
+#[derive(PartialEq, Eq)]
+enum CallState {
+    Running,
+    /// The client cancelled the request: it is not answered.
+    Cancelled,
+}
+
 struct Call {
     id: Value,
     cancel: Arc<Cancel>,
-    cancelled: bool,
+    state: CallState,
     token: Option<Value>,
     sent: u64,
 }
@@ -81,15 +91,18 @@ fn step(conn: &mut Conn, event: Event) -> Vec<Effect> {
             vec![Effect::Exit]
         }
         Event::Line(line) => {
-            let Ok(msg) = serde_json::from_str::<Value>(&line) else { return vec![error(&Value::Null, -32700, "Parse error")] };
-            line_in(conn, &msg)
+            match serde_json::from_str::<Value>(&line) {
+                Err(_) => vec![error(&Value::Null, -32700, "Parse error")],
+                Ok(Value::Array(_)) => vec![error(&Value::Null, -32600, "Batch requests are not supported: send one message per line")],
+                Ok(msg) => line_in(conn, &msg),
+            }
         }
         Event::Done { id, outcome } => {
             let Conn::Ready { calls } = conn else { return Vec::new() };
             let Some(at) = calls.iter().position(|c| c.id == id) else { return Vec::new() };
             let call = calls.remove(at);
             // A cancelled request is not answered (MCP: the receiver SHOULD NOT respond).
-            if call.cancelled {
+            if call.state == CallState::Cancelled {
                 return Vec::new();
             }
             let result = match outcome {
@@ -100,7 +113,7 @@ fn step(conn: &mut Conn, event: Event) -> Vec<Effect> {
         }
         Event::Progress { id, message } => {
             let Conn::Ready { calls } = conn else { return Vec::new() };
-            let Some(call) = calls.iter_mut().find(|c| c.id == id && !c.cancelled) else { return Vec::new() };
+            let Some(call) = calls.iter_mut().find(|c| c.id == id && c.state == CallState::Running) else { return Vec::new() };
             let Some(token) = call.token.clone() else { return Vec::new() };
             call.sent += 1;
             vec![Effect::Send(json!({ "jsonrpc": "2.0", "method": "notifications/progress", "params": { "progressToken": token, "progress": call.sent, "message": message } }))]
@@ -117,7 +130,7 @@ fn line_in(conn: &mut Conn, msg: &Value) -> Vec<Effect> {
         if let (Conn::Ready { calls }, "notifications/cancelled") = (&mut *conn, method)
             && let Some(call) = calls.iter_mut().find(|c| params["requestId"] == c.id)
         {
-            call.cancelled = true;
+            call.state = CallState::Cancelled;
             return vec![Effect::Cancel(call.cancel.clone())];
         }
         return Vec::new();
@@ -129,6 +142,7 @@ fn line_in(conn: &mut Conn, msg: &Value) -> Vec<Effect> {
             vec![initialized(id, params)]
         }
         (_, "ping") => vec![reply(id, json!({}))],
+        (Conn::AwaitingInitialize, "tools/list" | "tools/call") => vec![error(id, -32002, "Server not initialized: send initialize first")],
         (Conn::Ready { .. }, "initialize") => vec![initialized(id, params)],
         (Conn::Ready { .. }, "tools/list") => vec![reply(id, json!({ "tools": schema::tools() }))],
         (Conn::Ready { calls }, "tools/call") => {
@@ -136,7 +150,7 @@ fn line_in(conn: &mut Conn, msg: &Value) -> Vec<Effect> {
             let cancel = Arc::new(Cancel::default());
             let token = params["_meta"]["progressToken"].clone();
             let token = (!token.is_null()).then_some(token);
-            calls.push(Call { id: id.clone(), cancel: cancel.clone(), cancelled: false, token: token.clone(), sent: 0 });
+            calls.push(Call { id: id.clone(), cancel: cancel.clone(), state: CallState::Running, token: token.clone(), sent: 0 });
             vec![Effect::Spawn { id: id.clone(), name: name.to_owned(), args: params["arguments"].clone(), cancel, progress: token.is_some() }]
         }
         (_, _) => vec![error(id, -32601, "Method not found")],
@@ -186,7 +200,7 @@ pub fn serve(hub: &Arc<Hub>) -> i32 {
 
 fn spawn(hub: &Arc<Hub>, tx: &Sender<Event>, id: Value, name: String, args: Value, cancel: Arc<Cancel>, progress: bool) {
     let (hub, tx_done, tx_progress) = (hub.clone(), tx.clone(), tx.clone());
-    let call_id = id.clone();
+    let (call_id, failed_id) = (id.clone(), id.clone());
     let spawned = std::thread::Builder::new().name(format!("acp-mcp-{name}")).spawn(move || {
         let say = move |message: &str| {
             if progress {
@@ -198,5 +212,7 @@ fn spawn(hub: &Arc<Hub>, tx: &Sender<Event>, id: Value, name: String, args: Valu
     });
     if spawned.is_err() {
         eprintln!("acp-mcp: could not start a thread for a tool call");
+        // The call is still answered.
+        tx.send(Event::Done { id: failed_id, outcome: Err("the server could not start a thread for this call".to_owned()) }).ok();
     }
 }

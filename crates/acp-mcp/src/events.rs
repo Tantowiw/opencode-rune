@@ -161,9 +161,9 @@ fn run(board: &Board, discovery: &Discovery, agent: &str) {
 
 fn connect(discovery: &Discovery, agent: &str) -> Option<BufReader<Box<dyn std::io::Read + Send + Sync>>> {
     let endpoint = discovery.refresh(agent)?;
-    let http = ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(3))).timeout_recv_response(Some(Duration::from_secs(10))).timeout_recv_body(Some(SILENCE)).http_status_as_error(false).proxy(None).build();
-    let http: ureq::Agent = http.into();
-    let response = http.get(&endpoint.url("/api/event")).header("authorization", endpoint.authorization()).call().ok()?;
+    // No time for the whole stream (it lasts); `SILENCE` for each read, which the heartbeat keeps from running out.
+    let request = endpoint.agent().get(&endpoint.url("/api/event")).config().timeout_global(None).timeout_recv_response(Some(Duration::from_secs(10))).timeout_per_read(Some(SILENCE)).build().header("authorization", endpoint.authorization());
+    let response = request.call().ok()?;
     if response.status().as_u16() != 200 {
         return None;
     }

@@ -1,5 +1,6 @@
 //! HTTP to one bridge, as the delegate token (`acp_bridge::endpoint`): Basic auth as user
-//! `opencode`, JSON in and out, on 127.0.0.1 only.
+//! `opencode`, JSON in and out, on 127.0.0.1 only. One agent per bridge, kept as long as the bridge's
+//! endpoint is the same (the connection is reused); each call has a time of its own.
 
 use std::time::Duration;
 
@@ -16,14 +17,16 @@ pub struct Endpoint {
     pub bridge_version: String,
     pub delegate_api: u32,
     pub one_session: bool,
+    http: ureq::Agent,
 }
 
 /// Why a call to a bridge did not give an answer.
 #[derive(Clone, Debug)]
 pub enum Failure {
-    /// Nothing answered (refused, reset, timed out): the bridge is not running, or is not the one
-    /// the file says.
+    /// Nothing answered (refused, reset): the bridge is not running, or is not the one the file says.
     Down(String),
+    /// It did not answer in the time given: it is there, and busy.
+    Timeout,
     /// The token is not this bridge's: the app restarted it with a new one.
     Unauthorized,
     /// The bridge answered with an error.
@@ -36,6 +39,7 @@ impl Failure {
     pub fn message(&self) -> String {
         match self {
             Failure::Down(why) => format!("the bridge does not answer ({why})"),
+            Failure::Timeout => "the bridge did not answer in the time allowed (it may be busy)".to_owned(),
             Failure::Unauthorized => "the bridge refused the token (it was restarted)".to_owned(),
             Failure::Http { status, message } => format!("the bridge said {status}: {message}"),
             Failure::Protocol(why) => format!("unexpected answer from the bridge: {why}"),
@@ -46,11 +50,6 @@ impl Failure {
     pub fn stale(&self) -> bool {
         matches!(self, Failure::Down(_) | Failure::Unauthorized)
     }
-}
-
-fn agent(timeout: Duration) -> ureq::Agent {
-    // No proxy: this is loopback, and `ALL_PROXY` in the environment must not take it elsewhere.
-    ureq::Agent::config_builder().timeout_global(Some(timeout)).timeout_connect(Some(Duration::from_secs(3))).http_status_as_error(false).proxy(None).build().into()
 }
 
 /// Percent-encodes a query value.
@@ -66,7 +65,25 @@ pub fn encode(s: &str) -> String {
     out
 }
 
+/// The parts of an `endpoint.json` file.
+pub struct Published {
+    pub port: u16,
+    pub token: String,
+    pub name: String,
+    pub title: String,
+    pub bridge_version: String,
+    pub delegate_api: u32,
+    pub one_session: bool,
+}
+
 impl Endpoint {
+    pub fn new(p: Published) -> Endpoint {
+        // net-trust's agent for a plain `http://` base (no certificate store is read). No proxy (this is
+        // loopback, and `ALL_PROXY` must not take it elsewhere) and no redirect (a bridge sends none).
+        let http = net_trust::agent_config_for(&format!("http://127.0.0.1:{}", p.port)).timeout_connect(Some(Duration::from_secs(3))).http_status_as_error(false).proxy(None).max_redirects(0).build().into();
+        Endpoint { port: p.port, token: p.token, name: p.name, title: p.title, bridge_version: p.bridge_version, delegate_api: p.delegate_api, one_session: p.one_session, http }
+    }
+
     pub fn authorization(&self) -> String {
         format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("opencode:{}", self.token)))
     }
@@ -75,21 +92,33 @@ impl Endpoint {
         format!("http://127.0.0.1:{}{path}", self.port)
     }
 
+    /// The agent, for a stream whose reads have a time of their own (`events`).
+    pub fn agent(&self) -> &ureq::Agent {
+        &self.http
+    }
+
     pub fn get(&self, path: &str, timeout: Duration) -> Result<Value, Failure> {
-        let response = agent(timeout).get(&self.url(path)).header("authorization", self.authorization()).call();
-        answer(response)
+        let request = self.http.get(&self.url(path)).config().timeout_global(Some(timeout)).build().header("authorization", self.authorization());
+        answer(request.call())
     }
 
     pub fn post(&self, path: &str, body: &Value, timeout: Duration) -> Result<Value, Failure> {
-        let request = agent(timeout).post(&self.url(path)).header("authorization", self.authorization()).content_type("application/json");
+        let request = self.http.post(&self.url(path)).config().timeout_global(Some(timeout)).build().header("authorization", self.authorization()).content_type("application/json");
         answer(request.send(body.to_string()))
     }
 }
 
+fn down(e: ureq::Error) -> Failure {
+    match e {
+        ureq::Error::Timeout(_) => Failure::Timeout,
+        other => Failure::Down(other.to_string()),
+    }
+}
+
 fn answer(response: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<Value, Failure> {
-    let mut response = response.map_err(|e| Failure::Down(e.to_string()))?;
+    let mut response = response.map_err(down)?;
     let status = response.status().as_u16();
-    let text = response.body_mut().with_config().limit(64 * 1024 * 1024).read_to_string().map_err(|e| Failure::Down(e.to_string()))?;
+    let text = response.body_mut().with_config().limit(64 * 1024 * 1024).read_to_string().map_err(down)?;
     let value: Value = if text.trim().is_empty() { Value::Null } else { serde_json::from_str(&text).map_err(|e| Failure::Protocol(e.to_string()))? };
     match status {
         200..=299 => Ok(value),

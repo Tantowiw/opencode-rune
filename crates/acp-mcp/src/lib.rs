@@ -26,14 +26,17 @@ mod events;
 mod git;
 mod ids;
 mod mcp;
+mod review;
 mod roles;
 mod schema;
 mod session;
 mod status;
 mod tools;
+mod worktrees;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 /// How the server is started.
@@ -52,8 +55,24 @@ pub struct Hub {
     pub board: Arc<events::Board>,
     pub wait: Duration,
     pub roles_path: Option<PathBuf>,
-    /// The delegations this server started (for `max_parallel`); the bridge holds the rest.
-    pub started: Mutex<Vec<session::Handle>>,
+    /// The delegations this server started or found, by session id (the bridge holds the records).
+    pub known: Mutex<BTreeMap<String, session::Handle>>,
+    /// The latest prompt this server sent to each session (a restarted server reads it from the
+    /// transcript: the newest one).
+    pub prompts: Mutex<BTreeMap<String, String>>,
+    /// Held from a delegation's validation to its prompt for a role with `max_parallel`, so two
+    /// at once never both see room for one.
+    pub gate: Mutex<()>,
+}
+
+impl Hub {
+    pub fn remember(&self, h: &session::Handle) {
+        self.known.lock().unwrap_or_else(PoisonError::into_inner).insert(h.sid.clone(), h.clone());
+    }
+
+    pub fn set_prompt(&self, sid: &str, prompt: &str) {
+        self.prompts.lock().unwrap_or_else(PoisonError::into_inner).insert(sid.to_owned(), prompt.to_owned());
+    }
 }
 
 /// Serves MCP on stdin and stdout until stdin closes; the process exit code. Nothing else may print
@@ -64,7 +83,9 @@ pub fn run(config: Config) -> i32 {
         board: Arc::new(events::Board::default()),
         wait: config.wait,
         roles_path: config.roles_path,
-        started: Mutex::new(Vec::new()),
+        known: Mutex::new(BTreeMap::new()),
+        prompts: Mutex::new(BTreeMap::new()),
+        gate: Mutex::new(()),
     });
     mcp::serve(&hub)
 }

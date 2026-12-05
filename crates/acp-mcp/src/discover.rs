@@ -5,17 +5,17 @@
 //!
 //! ```text
 //! Unknown --Read(file)--> Found{endpoint}   Unknown --Read(none)--> Stale
-//! Found --Failed--> Stale{since}            Stale --Read(file)--> Found     (read again on a refused or 401 call)
+//! Found --Failed--> Stale                   Stale --Read(file)--> Found     (read again on a refused or 401 call)
 //! ```
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::client::{Endpoint, Failure};
+use crate::client::{Endpoint, Failure, Published};
 
 /// The version of the delegation routes this server speaks (`acp_bridge::endpoint::DELEGATE_API`).
 pub const DELEGATE_API: u32 = 1;
@@ -24,20 +24,20 @@ const PROBE: Duration = Duration::from_secs(3);
 enum Slot {
     Unknown,
     Found(Endpoint),
-    Stale { since: Instant },
+    Stale,
 }
 
 enum SlotEvent {
+    /// The file was read: its endpoint (the same bridge keeps its connection), or none.
     Read(Option<Endpoint>),
     Failed,
 }
 
 fn step(slot: &mut Slot, event: SlotEvent) {
     *slot = match (&*slot, event) {
+        (Slot::Found(old), SlotEvent::Read(Some(new))) if old.port == new.port && old.token == new.token => Slot::Found(old.clone()),
         (_, SlotEvent::Read(Some(endpoint))) => Slot::Found(endpoint),
-        (Slot::Stale { since }, SlotEvent::Read(None)) => Slot::Stale { since: *since },
-        (_, SlotEvent::Read(None)) | (Slot::Found(_) | Slot::Unknown, SlotEvent::Failed) => Slot::Stale { since: Instant::now() },
-        (Slot::Stale { since }, SlotEvent::Failed) => Slot::Stale { since: *since },
+        (_, SlotEvent::Read(None) | SlotEvent::Failed) => Slot::Stale,
     };
 }
 
@@ -61,7 +61,7 @@ impl Discovery {
             return None;
         }
         let v: Value = serde_json::from_slice(&std::fs::read(self.dir.join(agent).join("endpoint.json")).ok()?).ok()?;
-        Some(Endpoint {
+        Some(Endpoint::new(Published {
             port: u16::try_from(v["port"].as_u64()?).ok()?,
             token: v["token"].as_str()?.to_owned(),
             name: v["name"].as_str()?.to_owned(),
@@ -69,15 +69,19 @@ impl Discovery {
             bridge_version: v["bridge_version"].as_str().unwrap_or("").to_owned(),
             delegate_api: u32::try_from(v["delegate_api"].as_u64().unwrap_or(0)).unwrap_or(0),
             one_session: v["one_session"].as_bool().unwrap_or(false),
-        })
+        }))
     }
 
     /// Reads `agent`'s file again (after a refused or 401 call, or the first time).
     pub fn refresh(&self, agent: &str) -> Option<Endpoint> {
         let read = self.read(agent);
         let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
-        step(slots.entry(agent.to_owned()).or_insert(Slot::Unknown), SlotEvent::Read(read.clone()));
-        read
+        let slot = slots.entry(agent.to_owned()).or_insert(Slot::Unknown);
+        step(slot, SlotEvent::Read(read));
+        match slot {
+            Slot::Found(endpoint) => Some(endpoint.clone()),
+            Slot::Unknown | Slot::Stale => None,
+        }
     }
 
     fn failed(&self, agent: &str) {
@@ -146,6 +150,7 @@ impl Discovery {
         let info = match self.call(agent, |e| e.get("/api/info", PROBE)) {
             Ok(info) if info["acp"]["agent"] == agent => info,
             Ok(_) => return Err(format!("The bridge published for {agent} answers as another agent. Restart OpenCode (Rune).")),
+            Err(Failure::Timeout) => return Err(format!("The {agent} bridge is there but did not answer in {} s (busy?). Try again.", PROBE.as_secs())),
             Err(_) => return Err(self.none_found(Some(agent))),
         };
         let endpoint = self.endpoint(agent).unwrap_or(endpoint);
