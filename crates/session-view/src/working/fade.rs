@@ -29,9 +29,9 @@ pub struct Fades {
     pub interrupted: Fade,
     /// A finished turn's Copy + Sources chip, which show as the run ends (`timeline::tail::turn_tail`).
     pub footer: Fade,
-    /// Flight-synchronized visibility gate for `RowContent::PendingFooter`: held at `0.0` by
-    /// `Tx::launch_gated` while any prompt bubble is launching into the timeline, then released
-    /// to `1.0` the exact frame it settles so `Pending` never pops early or collides with a flight.
+    /// Flight-synchronized visibility gate for a newly opened turn's `TurnTail` status lane
+    /// (`timeline::tail::status_row`): held at `0.0` by `Tx::launch_gated` while the prompt
+    /// bubble opening that turn flies into the timeline, then released to `1.0` on landing.
     pub pending_gate: Live<f32>,
     /// The prompt whose bubble `Tx::launch_gated` last flew into the timeline (see [`Self::launch`]).
     launched: RefCell<Launched>,
@@ -60,6 +60,13 @@ impl Default for Fades {
 }
 
 impl Fades {
+    pub fn visible_mask(&self, key: &str) -> [bool; 3] {
+        [
+            self.working.is_visible_for(key),
+            self.interrupted.is_visible_for(key),
+            self.footer.is_visible_for(key),
+        ]
+    }
     /// Whether a fade has finished leaving by `now` and waits for [`Self::settle`].
     pub fn due(&self, now: f64) -> bool {
         self.leaving_until().is_some_and(|u| now >= u)
@@ -93,12 +100,26 @@ impl Fades {
     pub fn launched(&self, prompt: &str) -> bool {
         self.launched.borrow().prompt == prompt
     }
+    /// Takeoff epoch for `prompt` when it is the active launched prompt, pairing composer and
+    /// timeline `El::matched` image thumbnails without colliding across consecutive turns.
+    pub fn launched_epoch(&self, prompt: &str) -> Option<u64> {
+        let l = self.launched.borrow();
+        (l.prompt == prompt).then(|| l.count.saturating_sub(1))
+    }
+    /// Bumps the status-line match epoch without holding [`Self::pending_gate`]: for a
+    /// scrolled-up submit that cuts the timeline straight to the bottom while the composer
+    /// shrinks smoothly.
+    pub fn cut(&self) {
+        let mut l = self.launched.borrow_mut();
+        l.count += 1;
+        l.prompt.clear();
+    }
     /// How many bubbles have launched, which keys the status line's match.
     pub fn launches(&self) -> u64 {
         self.launched.borrow().count
     }
-    /// Opacity binding for `Pending`: fades out fast (70 ms) when a steer launches so the flying
-    /// bubble never crosses visible text, then fades in gently (140 ms) once the flight settles.
+    /// Opacity binding for a newly launched turn's `TurnTail` status lane (`tail::status_row`):
+    /// stays hidden while the turn's opening prompt bubble flies in, then eases in over `140 ms`.
     pub fn binding_pending(&self) -> rune::live::Binding<f32> {
         self.pending_gate
             .smooth_with(Anim::from(Curve::tween(FADE_IN, Easing::EASE_OUT)))
@@ -178,7 +199,10 @@ fn step(state: &mut State, event: Event) -> Effects {
                 None
             };
             if fresh {
-                state.key = key.to_owned();
+                key.clone_into(&mut state.key);
+                if state.key.capacity() > 512 && state.key.len() < 128 {
+                    state.key.shrink_to(128);
+                }
             }
             let changed = next != state.phase;
             state.phase = next;

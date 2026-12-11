@@ -19,9 +19,9 @@ use rune_theme_opencode::icons as ic;
 use super::{DockHost, Variant, button, face_transition, morph};
 use crate::palette::{Elevate as _, Pal};
 
-/// `permission-header-title`: 13 px medium on the base line height.
-const TITLE: TextStyle = TextStyle::new(13.0, 500.0).lh(20.0);
-const HINT: TextStyle = TextStyle::new(13.0, 400.0).lh(20.0);
+/// `permission-header-title`: 13 px Inter optical 530/440 on the base line height.
+const TITLE: TextStyle = TextStyle::new(13.0, 530.0).lh(20.0).tracking(-0.04);
+const HINT: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0).tracking(-0.04);
 /// Queue position (`1 of 3`): muted tabular digits so width stays steady as the queue drains.
 const COUNTER: TextStyle = TextStyle::new(12.0, 440.0).lh(20.0).features("\"tnum\"");
 /// `permission-action`, `permission-input code` and `permission-patterns code`.
@@ -117,27 +117,157 @@ fn queue<S: DockHost>(s: &S) -> Vec<Pending> {
     let Some(id) = s.active_session_id() else {
         return Vec::new();
     };
+    let pending = s.dock_pending(id);
+    if pending.is_empty() {
+        return pending;
+    }
     let auto_accept = s.dock_auto_accept();
-    let child = s.dock_parent(id).is_some();
+    let mut child = None;
     // `model.ts:154-156` (`opencode#67687`): requests with `metadata.required === true` bypass auto-accept.
-    s.dock_pending(id)
+    pending
         .into_iter()
         .filter(|p| {
             matches!(p, Pending::Permission { required, .. } if !auto_accept || *required)
-                && (!child || under(s, p.session(), id))
+                && (!*child.get_or_insert_with(|| s.dock_parent(id).is_some()) || under(s, p.session(), id))
         })
         .collect()
+}
+
+/// Last reconciled permission-sync inputs stored directly on `Dock` (interior-mutable so
+/// settled-frame updates never dirty the tracked `Dock` slot, with full per-host isolation).
+pub(super) struct SettledSync {
+    session: String,
+    stamp: u64,
+    auto_accept: bool,
+    pinned: Option<String>,
+}
+
+fn queue_matches(state: &QueueState, session: &str, pinned: Option<&str>) -> bool {
+    match (state, pinned) {
+        (QueueState::Empty, None) => true,
+        (QueueState::Showing { session: cur, request_id }, Some(id)) => {
+            cur == session && request_id == id
+        }
+        _ => false,
+    }
+}
+
+fn sync_str(slot: &mut String, value: &str) {
+    if slot != value {
+        slot.clear();
+        slot.push_str(value);
+    }
+}
+
+fn is_settled(dock: &super::Dock, session: &str, stamp: u64, auto_accept: bool) -> bool {
+    dock.permission_sync.borrow().as_ref().is_some_and(|e| {
+        e.stamp == stamp
+            && e.auto_accept == auto_accept
+            && e.session == session
+            && queue_matches(&dock.permission, session, e.pinned.as_deref())
+    })
+}
+
+fn record_settled(
+    dock: &super::Dock,
+    session: &str,
+    stamp: u64,
+    auto_accept: bool,
+    pinned: Option<&str>,
+) {
+    let mut slot = dock.permission_sync.borrow_mut();
+    if let Some(entry) = slot.as_mut() {
+        sync_str(&mut entry.session, session);
+        entry.stamp = stamp;
+        entry.auto_accept = auto_accept;
+        match (&mut entry.pinned, pinned) {
+            (Some(cur), Some(val)) => sync_str(cur, val),
+            (p, val) => *p = val.map(str::to_owned),
+        }
+        return;
+    }
+    *slot = Some(SettledSync {
+        session: session.to_owned(),
+        stamp,
+        auto_accept,
+        pinned: pinned.map(str::to_owned),
+    });
+}
+
+fn clear_settled(dock: &super::Dock) {
+    *dock.permission_sync.borrow_mut() = None;
 }
 
 /// Reconciles the pinned permission request with the active session's FIFO queue. Only writes to
 /// `Dock` when the state actually changes so idle frames never dirty the tracked dock slot.
 pub fn sync<S: DockHost>(s: &mut S) -> bool {
-    let session = s.active_session_id().map(str::to_owned);
-    let asks = queue(s);
-    let ids: Vec<&str> = asks.iter().map(Pending::id).collect();
-    let mut next = s.dock().permission.clone();
-    if !step(&mut next, QueueEvent::Sync { session: session.as_deref(), queue: &ids }) {
+    let Some(session) = s.active_session_id() else {
+        if matches!(s.dock().permission, QueueState::Empty) {
+            return false;
+        }
+        clear_settled(s.dock());
+        s.dock_mut().permission = QueueState::Empty;
+        return true;
+    };
+    let auto_accept = s.dock_auto_accept();
+    let stamp = s.dock_pending_stamp(session);
+    if let Some(stamp) = stamp
+        && is_settled(s.dock(), session, stamp, auto_accept)
+    {
         return false;
+    }
+    let pending = s.dock_pending(session);
+    if pending.is_empty() {
+        if let Some(stamp) = stamp {
+            record_settled(s.dock(), session, stamp, auto_accept, None);
+        }
+        if matches!(s.dock().permission, QueueState::Empty) {
+            return false;
+        }
+        s.dock_mut().permission = QueueState::Empty;
+        return true;
+    }
+    let mut child = None;
+    let pinned = match &s.dock().permission {
+        QueueState::Showing { session: cur, request_id } if cur == session => Some(request_id.as_str()),
+        _ => None,
+    };
+    let mut first: Option<&str> = None;
+    for p in &pending {
+        if !matches!(p, Pending::Permission { required, .. } if !auto_accept || *required) {
+            continue;
+        }
+        if *child.get_or_insert_with(|| s.dock_parent(session).is_some()) && !under(s, p.session(), session) {
+            continue;
+        }
+        if pinned == Some(p.id()) {
+            if let Some(stamp) = stamp {
+                record_settled(s.dock(), session, stamp, auto_accept, pinned);
+            }
+            return false;
+        }
+        if first.is_none() {
+            first = Some(p.id());
+        }
+    }
+    let next = match first {
+        Some(request_id) => QueueState::Showing { session: session.to_owned(), request_id: request_id.to_owned() },
+        None => {
+            if matches!(s.dock().permission, QueueState::Empty) {
+                if let Some(stamp) = stamp {
+                    record_settled(s.dock(), session, stamp, auto_accept, None);
+                }
+                return false;
+            }
+            QueueState::Empty
+        }
+    };
+    if let Some(stamp) = stamp {
+        let next_pinned = match &next {
+            QueueState::Empty => None,
+            QueueState::Showing { request_id, .. } => Some(request_id.as_str()),
+        };
+        record_settled(s.dock(), session, stamp, auto_accept, next_pinned);
     }
     s.dock_mut().permission = next;
     true
@@ -234,7 +364,7 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
         .w_full()
         .gap(8.0)
         .center_y()
-        .child(el().key("permission-icon").size(ICON_W, 20.0).center().child(icon(&ic::WARNING, 16.0).color(p.v1_icon_warning)))
+        .child(el().key("permission-icon").size(ICON_W, 20.0).center().child(icon(&ic::WARNING, 16.0).color(p.warning)))
         .child(text(opencode_i18n::t!("notification.permission.title")).key("permission-title").font(TITLE).color(p.text).shrink())
         .children(origin.map(|who| {
             row()
@@ -261,31 +391,34 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
     let input = (!input.is_empty()).then(|| {
         // A plain `overflow-y: auto` box's bar (`message-part.css:1583-1586`).
         let list = col().key("permission-input-list").w_full().gap(2.0).children(input.iter().enumerate().map(|(i, line)| {
-            text(line.clone()).key(format!("input-{i}")).font(CODE).color(p.v1_text_weak).wrap_anywhere()
+            text(line.clone()).key(format!("input-{i}")).font(CODE).color(p.muted).wrap_anywhere()
         }));
         crate::scroller::scroller("permission-input").build::<S>(p, col().w_full().max_h(INPUT_MAX_H).mt(8.0), list)
     });
     let patterns = (!resources.is_empty()).then(|| {
-        // No bar, as Desktop hides it (`message-part.css:1604-1612`).
+        // The user approves every command in this list, so its scrollbar thumb stays visible without
+        // hover whenever the list overflows (`message-part.css:1747-1766`, `opencode#68250`).
         let list = col().key("permission-pattern-list").w_full().gap(6.0).pt(1.0).pb(8.0).children(resources.iter().enumerate().map(|(i, r)| {
-            text(r.clone()).key(format!("pattern-{i}")).font(CODE).color(p.v1_text_base).wrap_anywhere()
+            text(r.clone()).key(format!("pattern-{i}")).font(CODE).color(p.text).wrap_anywhere()
         }));
-        crate::scroller::scroller("permission-patterns").hidden(col().w_full().max_h(PATTERNS_MAX_H).scroll_edge_fade(16.0).mt(8.0).mb(16.0), list)
+        crate::scroller::scroller("permission-patterns")
+            .always_visible()
+            .build::<S>(p, col().w_full().max_h(PATTERNS_MAX_H).scroll_edge_fade(16.0).mt(8.0).mb(12.0), list)
     });
     let body = col()
         .key("permission")
         .w_full()
-        .px(12.0)
-        .pt(12.0)
-        .gap(16.0)
+        .px(16.0)
+        .pt(14.0)
+        .gap(12.0)
         .child(header)
         // Keyed by request: the next one's words fade in over the last's instead of swapping.
         .child(col().key(format!("permission-{id}")).w_full().pl(INDENT).gap(4.0).transition(fade()).child(what).children(message).children(input).children(patterns));
     let live = !s.dock_busy(&id);
     let answer = |key: &str, label: &str, variant: Variant, decision: &'static str| {
         let id = id.clone();
-        let b = button(p, key, label, variant, None, live).h(28.0).px(12.0);
-        if live { b.on_press_tx(move |s: &mut S, tx: &mut Tx| decide(s, &id, decision, tx)) } else { b }
+        let b = button(p, key, label, variant, None, live);
+        if live { b.on_press(move |s: &mut S, tx: &mut Tx| decide(s, &id, decision, tx)) } else { b }
     };
     let footer = row()
         .key("permission-footer")
@@ -315,7 +448,7 @@ pub fn face<S: DockHost>(s: &S, p: &Pal) -> Option<Vec<El>> {
         .focusable(true)
         .tab_index(-1)
         .w_full()
-        .radius(12.0)
+        .radius(crate::composer::RADIUS)
         .fill(crate::composer::composer_fill(p))
         .box_shadow(Pal::ring_out(p.bg_base))
         .elevate(p.raised)

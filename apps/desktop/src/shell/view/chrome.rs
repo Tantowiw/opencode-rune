@@ -106,7 +106,8 @@ pub(crate) fn saved_mac_titlebar() -> Titlebar {
         settings.tab_layout = TabLayout::parse(Some(&layout));
     }
     let zoom = crate::tabs::load_zoom().or_else(|| crate::arg("--zoom").and_then(|z| z.parse::<f32>().ok())).unwrap_or(1.0);
-    mac_titlebar(settings.effective_tab_layout(), zoom.clamp(crate::shortcuts::ZOOM_MIN, crate::shortcuts::ZOOM_MAX), false)
+    let eff = super::active_zoom(zoom.clamp(crate::shortcuts::ZOOM_MIN, crate::shortcuts::ZOOM_MAX), settings.font_scale());
+    mac_titlebar(settings.effective_tab_layout(), eff, false)
 }
 
 /// Notes the window's chrome for this frame's view (`view::app`), drawn at the app's `zoom`.
@@ -134,6 +135,21 @@ pub(crate) fn set_chrome(insets: ChromeInsets, zoom: f32, scale: f32, layout: Ta
     let bottom = narrow && bottom && (WINDOWS || !caption_row);
     let chrome = WindowChrome { lights_end: insets.leading, row_h, row_pad, caption_w: insets.trailing, hairline, layout, narrow, bottom, caption_row };
     CHROME.with(|c| c.set(chrome));
+}
+
+impl std::hash::Hash for WindowChrome {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        [
+            self.lights_end.to_bits(),
+            self.row_h.to_bits(),
+            self.row_pad.to_bits(),
+            self.caption_w.to_bits(),
+            self.hairline.to_bits(),
+        ]
+        .hash(state);
+        self.layout.hash(state);
+        [self.narrow, self.bottom, self.caption_row].hash(state);
+    }
 }
 
 /// The window's chrome for the view being built.

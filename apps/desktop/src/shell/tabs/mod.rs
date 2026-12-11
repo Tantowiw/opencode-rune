@@ -12,12 +12,14 @@ pub mod auto_groups;
 pub mod badges;
 pub mod groups;
 pub mod hints;
+pub(crate) mod navigation;
 pub mod navigation_switch;
 pub mod pins;
 pub mod recently_closed;
 pub mod sections;
 pub mod snooze;
 pub mod strip_motion;
+pub(crate) mod undo_history;
 
 use opencode_servers::tabs as doc;
 use opencode_kit::servers::{ServerKey, TabKey};
@@ -89,6 +91,14 @@ impl Tab {
         }
     }
 
+    /// Zero-allocation equivalent of `self.uid() == key`.
+    pub fn uid_eq(&self, key: &str) -> bool {
+        match self.kind {
+            TabKind::Session => session_uid_eq(&self.server, &self.id, key),
+            TabKind::Draft => self.id == key,
+        }
+    }
+
     /// Its identity in the window's file (`tabKey`).
     pub fn key(&self) -> TabKey {
         match self.kind {
@@ -131,35 +141,23 @@ pub fn session_uid(server: &ServerKey, id: &str) -> String {
     if server.is_sidecar() { id.to_owned() } else { format!("{id}~{:08x}", fnv(server.as_str())) }
 }
 
+/// Zero-allocation equivalent of `session_uid(server, id) == uid`.
+pub fn session_uid_eq(server: &ServerKey, id: &str, uid: &str) -> bool {
+    if server.is_sidecar() {
+        id == uid
+    } else {
+        let Some(hex) = uid.strip_prefix(id).and_then(|s| s.strip_prefix('~')) else {
+            return false;
+        };
+        hex.len() == 8
+            && hex.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            && u32::from_str_radix(hex, 16) == Ok(fnv(server.as_str()))
+    }
+}
+
 /// FNV-1a: the same mark for a server on every run (element keys stay put across launches).
 fn fnv(text: &str) -> u32 {
     text.bytes().fold(0x811c_9dc5, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
-}
-
-/// Line-break characters that split a text run onto multiple lines in Parley / Unicode UAX #14.
-fn is_line_break(c: char) -> bool {
-    matches!(c, '\n' | '\r' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}')
-}
-
-/// Collapses runs of whitespace (tabs, line breaks, repeated spaces) into single spaces.
-fn collapse_inline_whitespace(s: &str) -> String {
-    if !s.contains(|c: char| c.is_whitespace() && c != ' ') && !s.contains("  ") {
-        return s.to_owned();
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut in_space = false;
-    for ch in s.chars() {
-        if ch.is_whitespace() {
-            if !in_space {
-                out.push(' ');
-                in_space = true;
-            }
-        } else {
-            out.push(ch);
-            in_space = false;
-        }
-    }
-    out
 }
 
 /// Single-line title for an unsent draft: the first non-empty line with internal whitespace
@@ -171,9 +169,9 @@ fn collapse_inline_whitespace(s: &str) -> String {
 /// a fixed-height sidebar row.
 pub fn draft_title(raw: Option<&str>) -> String {
     raw.and_then(|text| {
-        text.split(is_line_break).find_map(|line| {
+        text.split(opencode_ui::style::is_line_break).find_map(|line| {
             let trimmed = line.trim();
-            (!trimmed.is_empty()).then(|| collapse_inline_whitespace(trimmed))
+            (!trimmed.is_empty()).then(|| opencode_ui::style::collapse_inline_whitespace(trimmed))
         })
     })
     .unwrap_or_else(|| opencode_i18n::t!("command.session.new").to_owned())
@@ -187,10 +185,8 @@ pub fn tab_title(title: &str) -> String {
     let fallback = ["New session - ", "Child session - "].iter().any(|p| trimmed.strip_prefix(p).is_some_and(is_iso_stamp));
     if trimmed.is_empty() || fallback {
         opencode_i18n::t!("session.tab.session").into()
-    } else if trimmed.contains(|c: char| is_line_break(c) || (c.is_whitespace() && c != ' ')) {
-        collapse_inline_whitespace(trimmed)
     } else {
-        trimmed.to_owned()
+        opencode_ui::style::single_line_title(trimmed, opencode_i18n::t!("session.tab.session")).into_owned()
     }
 }
 
@@ -217,6 +213,14 @@ pub fn draft_id() -> String {
 /// How many closed tabs Desktop keeps for reopening (`CLOSED_TAB_LIMIT`).
 pub const CLOSED_LIMIT: usize = 100;
 
+/// Sidebar section or manual tab group a tab belonged to when closed, so ⇧⌘T puts it back
+/// in its group (even recreating a 1-tab group that dissolved when its last tab closed).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ClosedGroup {
+    Section { id: String, name: String, member_index: usize, collapsed: bool },
+    ManualGroup { id: String, name: String, color: &'static str, member_index: usize },
+}
+
 /// A closed session tab and the place it had (`TabStorage.ClosedTab`). `prompted`: its session
 /// had a prompt, so "Recently closed" lists it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -224,6 +228,7 @@ pub struct ClosedTab {
     pub tab: Tab,
     pub index: usize,
     pub prompted: bool,
+    pub group: Option<ClosedGroup>,
 }
 
 /// Closed tabs, oldest first, as Desktop's `tabs.closed`: a session appears once, at its latest
@@ -278,7 +283,7 @@ impl Closed {
                 continue;
             }
             let tab = Tab::draft(id, d["directory"].as_str().unwrap_or_default());
-            let entry = ClosedTab { tab, index: d["index"].as_u64().unwrap_or(0) as usize, prompted: false };
+            let entry = ClosedTab { tab, index: d["index"].as_u64().unwrap_or(0) as usize, prompted: false, group: None };
             self.push_draft(entry, at);
         }
         expired
@@ -349,7 +354,7 @@ impl Closed {
         let mut closed = Closed::default();
         for c in list {
             let tab = Tab::from_doc(&doc::Tab::Session(c.tab.clone()), c.info.as_ref());
-            closed.push(ClosedTab { tab, index: c.index as usize, prompted: c.info.as_ref().and_then(|i| i.prompted).unwrap_or(false) });
+            closed.push(ClosedTab { tab, index: c.index as usize, prompted: c.info.as_ref().and_then(|i| i.prompted).unwrap_or(false), group: None });
         }
         closed
     }

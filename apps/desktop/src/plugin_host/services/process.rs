@@ -81,6 +81,7 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
     opencode_plugin_runtime::process::service::build(
         ctx,
         obj,
+        super::spec_half(vmx.half.kind),
         vmx.half.procs.clone(),
         move || v_vm.vm.get(),
         vmx.script_signal.clone(),
@@ -90,6 +91,10 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
 
 pub fn drain(half: &Half, vm: u64) -> Vec<(JsVal, Data)> {
     half.procs.drain(vm)
+}
+
+pub fn drain_bounded(half: &Half, vm: u64, limit: Option<usize>) -> (Vec<(JsVal, Data)>, bool) {
+    half.procs.drain_bounded(vm, limit)
 }
 
 pub fn reap(half: &Half, keep_vm: Option<u64>) {

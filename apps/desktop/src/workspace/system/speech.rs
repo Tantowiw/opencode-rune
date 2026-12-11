@@ -386,34 +386,53 @@ fn poll_inner(app: &mut App, tx: &mut Tx) {
         }
         return;
     }
-    app.kernel.slots.get_mut(&SPEECH).mode.step(ModeEvent::Assistive(true));
+    if !matches!(app.kernel.slots.untracked(&SPEECH).mode, Mode::Listening(_)) {
+        app.kernel.slots.get_mut(&SPEECH).mode.step(ModeEvent::Assistive(true));
+    }
     let shown = dock_request(app);
-    if let Mode::Listening(l) = &mut app.kernel.slots.get_mut(&SPEECH).mode
-        && shown.as_ref().map(|(id, _, _)| id) != l.dock.as_ref()
+    let dock_changed = matches!(
+        &app.kernel.slots.untracked(&SPEECH).mode,
+        Mode::Listening(l) if shown.as_ref().map(|(id, _, _)| id) != l.dock.as_ref()
+    );
+    if dock_changed
+        && let Mode::Listening(l) = &mut app.kernel.slots.get_mut(&SPEECH).mode
     {
-        if let Some((_, words, focus)) = &shown {
-            l.queued.push(Say { words: words.clone(), how: LiveRegion::Assertive });
+        if let Some((id, words, focus)) = shown {
+            l.queued.push(Say { words, how: LiveRegion::Assertive });
             if l.in_prompt {
-                tx.focus(focus.clone(), tx.focus_visible());
+                tx.focus(focus, tx.focus_visible());
             }
+            l.dock = Some(id);
+        } else {
+            l.dock = None;
         }
-        l.dock = shown.map(|(id, _, _)| id);
     }
     terminal_output(app, tx);
-    let queued = match &mut app.kernel.slots.get_mut(&SPEECH).mode {
-        Mode::Listening(l) => std::mem::take(&mut l.queued),
-        Mode::Silent => Vec::new(),
+    let has_queued = matches!(
+        &app.kernel.slots.untracked(&SPEECH).mode,
+        Mode::Listening(l) if !l.queued.is_empty()
+    );
+    let queued = if has_queued {
+        match &mut app.kernel.slots.get_mut(&SPEECH).mode {
+            Mode::Listening(l) => std::mem::take(&mut l.queued),
+            Mode::Silent => Vec::new(),
+        }
+    } else {
+        Vec::new()
     };
     if !queued.is_empty() {
         let how = if queued.iter().any(|s| s.how == LiveRegion::Assertive) { LiveRegion::Assertive } else { LiveRegion::Polite };
-        let words = queued.into_iter().map(|s| s.words).filter(|w| !w.trim().is_empty()).collect::<Vec<_>>().join(". ");
+        let words = join_queued(queued);
         if crate::flag("--log-speech") {
             eprintln!("speech: say {how:?} {words:?}");
         }
         tx.announce(words, how);
     }
-    if let Mode::Listening(l) = &mut app.kernel.slots.get_mut(&SPEECH).mode {
-        l.in_prompt = tx.focused().is_none_or(|k| k == "prompt");
+    let in_prompt = tx.focused().is_none_or(|k| k == "prompt");
+    if matches!(&app.kernel.slots.untracked(&SPEECH).mode, Mode::Listening(l) if l.in_prompt != in_prompt)
+        && let Mode::Listening(l) = &mut app.kernel.slots.get_mut(&SPEECH).mode
+    {
+        l.in_prompt = in_prompt;
     }
 }
 
@@ -425,7 +444,9 @@ fn poll_inner(app: &mut App, tx: &mut Tx) {
 fn terminal_output(app: &mut App, tx: &mut Tx) {
     let focused = tx.focused() == Some(crate::terminal::grid::SCREEN_KEY);
     let Some((wk, id)) = app.terminal_focus().filter(|_| focused) else {
-        if let Mode::Listening(l) = &mut app.kernel.slots.get_mut(&SPEECH).mode {
+        if matches!(&app.kernel.slots.untracked(&SPEECH).mode, Mode::Listening(l) if !matches!(l.terminal, Output::Detached))
+            && let Mode::Listening(l) = &mut app.kernel.slots.get_mut(&SPEECH).mode
+        {
             l.terminal.step(OutputEvent::Blurred);
         }
         return;
@@ -471,10 +492,45 @@ fn dock_request(app: &App) -> Option<(String, String, String)> {
     Some((form.id.clone(), format!("{}. {ask}", opencode_i18n::t!("notification.question.title")), session_view::dock::question::initial_focus(app)))
 }
 
+fn join_queued(mut queued: Vec<Say>) -> String {
+    queued.retain(|s| !s.words.trim().is_empty());
+    if queued.len() <= 1 {
+        return queued.pop().map_or_else(String::new, |s| s.words);
+    }
+    let cap: usize = queued.iter().map(|s| s.words.len()).sum::<usize>() + (queued.len() - 1) * 2;
+    let mut out = String::with_capacity(cap);
+    for (i, s) in queued.into_iter().enumerate() {
+        if i > 0 {
+            out.push_str(". ");
+        }
+        out.push_str(&s.words);
+    }
+    out
+}
+
 /// "Permission required. Run shell commands. git push origin main".
 fn permission_words(action: &str, target: Option<&str>) -> String {
+    let title = opencode_i18n::t!("notification.permission.title");
     let what = session_view::dock::permission::description(action).unwrap_or_else(|| crate::turns::tool_title(action));
-    [opencode_i18n::t!("notification.permission.title"), what, target.unwrap_or("")].into_iter().filter(|w| !w.is_empty()).collect::<Vec<_>>().join(". ")
+    let parts = [title, what, target.unwrap_or("")];
+    let mut cap = 0usize;
+    let mut count = 0usize;
+    for p in parts {
+        if !p.is_empty() {
+            cap += p.len();
+            count += 1;
+        }
+    }
+    let mut out = String::with_capacity(cap + count.saturating_sub(1) * 2);
+    for p in parts {
+        if !p.is_empty() {
+            if !out.is_empty() {
+                out.push_str(". ");
+            }
+            out.push_str(p);
+        }
+    }
+    out
 }
 
 fn open_root(app: &App) -> Option<String> {
@@ -507,7 +563,7 @@ fn hear(app: &App, ty: &str, data: &Value, sid: &str) -> Option<Heard> {
         "session.execution.failed" if open => Heard::Failed { session, error: data["error"]["message"].as_str().or(data["error"].as_str()).map(str::to_owned) },
         "session.execution.interrupted" if open => Heard::Interrupted { session },
         "session.execution.succeeded" | "session.execution.failed" if eligible() => {
-            let title = app.session(sid).filter(|s| s.parent.is_none()).map(|s| s.title.clone())?;
+            let title = app.session(sid).filter(|s| s.parent.is_none()).map(|s| s.title.to_string())?;
             Heard::Elsewhere { title, failed: ty == "session.execution.failed" }
         }
         // The open page's own requests are said as its dock shows them (`poll`).
@@ -529,7 +585,7 @@ fn hear(app: &App, ty: &str, data: &Value, sid: &str) -> Option<Heard> {
 fn first_sentence(app: &App, sid: &str) -> Option<String> {
     let text = app.transcripts.get(sid)?.messages.iter().rev().find_map(|m| match m {
         Message::Assistant(a) => a.parts.iter().find_map(|p| match p {
-            Part::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
+            Part::Text { text } if !text.is_blank() => Some(text.as_cow()),
             _ => None,
         }),
         _ => None,

@@ -32,6 +32,20 @@ module.exports = plugin.defineWindow((ctx) => {
     const state = machine.new();
     // Fired on every real change: it redraws the window and keys the menu's memo.
     const changed = ctx.CreateSignal();
+    let attachTimer = null;
+    let disposed = false;
+
+    function cancelAttachTimer() {
+        if (attachTimer != null) {
+            task.cancel(attachTimer);
+            attachTimer = null;
+        }
+    }
+
+    ctx.Disposing.Connect(() => {
+        disposed = true;
+        cancelAttachTimer();
+    });
 
     // Runs one request under `attempt` and settles it once: its answer, or its timeout.
     function guard(timeout, request, done, timedOut) {
@@ -81,6 +95,15 @@ module.exports = plugin.defineWindow((ctx) => {
                     },
                     { type: "snapshot.failed", attempt }
                 );
+            } else if (effect.type === "schedule-attach") {
+                cancelAttachTimer();
+                const token = effect.token;
+                attachTimer = task.delay(effect.delay, () => {
+                    attachTimer = null;
+                    dispatch({ type: "attach.due", token });
+                });
+            } else if (effect.type === "cancel-attach") {
+                cancelAttachTimer();
             } else if (effect.type === "schedule-retry") {
                 const attempt = effect.attempt;
                 task.delay(effect.delay, () => {
@@ -92,7 +115,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 const body = { name: "goal", text: effect.action };
                 guard(
                     machine.COMMAND_TIMEOUT,
-                    () => Server.RequestAsync("POST", `/api/session/${key}/command`, body),
+                    () => Server.RequestAsync("POST", `/api/session/${Server.EncodeUri(key)}/command`, body),
                     (res) => ({
                         type: "command.settled",
                         key,
@@ -122,6 +145,9 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     function dispatch(event) {
+        if (disposed) {
+            return;
+        }
         const [previous, oldGoal, oldBusy] = shown();
         const effects = machine.step(state, event);
         const [key, goal, busy] = shown();
@@ -137,9 +163,9 @@ module.exports = plugin.defineWindow((ctx) => {
         run(effects);
     }
 
-    // The goal attaches to the routed session and its folder, again when either changes. The
-    // session changes for much else (its title, cost, messages): those leave the goal as it is,
-    // and redraw nothing.
+    // The goal attaches to the routed session and its folder, again when either changes (including
+    // `session.moved` directory updates, which `Sessions.RoutedChanged` tracks). Other session
+    // fields (title, cost, messages) leave the goal as it is without triggering a session sweep.
     function attach(session) {
         if (session && session.id !== "") {
             // The machine keeps an attach to its own target as it is (`machine.step`).
@@ -148,15 +174,11 @@ module.exports = plugin.defineWindow((ctx) => {
                 return;
             }
             dispatch({ type: "attach", key: session.id, directory: session.directory });
+        } else if (state.target != null || state.pace.kind !== "idle") {
+            dispatch({ type: "detach" });
         }
     }
     Sessions.RoutedChanged.Connect(attach);
-    Sessions.Changed.Connect((session) => {
-        const routed = Sessions.Routed();
-        if (routed && routed.id === session.id) {
-            attach(session);
-        }
-    });
     attach(Sessions.Routed());
 
     Server.OnEvent("rpc.opencode.goal.changed").Connect((event) => {
@@ -235,13 +257,43 @@ module.exports = plugin.defineWindow((ctx) => {
                     children.push(
                         ui.col({ key: "goal-why", w: "full" }, [
                             ui.text(I18n.T(look.status), STATUS, { key: "goal-status", color: look.color }),
-                            ui.text(reason, BODY, { key: "goal-reason", selectable: true }),
+                            // Bound the reason vertically like the objective so long reviewer verdicts
+                            // never push the Dismiss / Clear action row out of the popover.
+                            ui.col({ key: "goal-reason-scroll", w: "full", maxH: 160, scrollY: true }, [
+                                ui.text(reason, BODY, { key: "goal-reason", selectable: true }),
+                            ]),
                         ])
                     );
                 }
                 children.push(ui.row({ key: "goal-actions", w: "full", gap: 8, wrap: true, pt: 4 }, actions));
                 return ui.col({ key: "goal-panel", w: "full", gap: 8, pt: 4, px: INSET - 4, pb: 8 }, children);
             });
+        },
+    });
+
+    ctx.AddCommand({
+        id: "clear",
+        title: I18n.T("clearCommand"),
+        description: I18n.T("clearDescription"),
+        keywords: "goal clear dismiss reached remove",
+        section: "session",
+        requiresSession: true,
+        hidden: () => {
+            const session = Sessions.Routed();
+            return session == null || machine.goal(state, session.id) == null;
+        },
+        enabled: () => {
+            const session = Sessions.Routed();
+            return session != null && machine.goal(state, session.id) != null && !machine.busy(state, session.id);
+        },
+        run: () => {
+            const session = Sessions.Routed();
+            if (session == null || machine.goal(state, session.id) == null) {
+                return false;
+            }
+            Popover.Close();
+            dispatch({ type: "command", key: session.id, action: "clear" });
+            return null;
         },
     });
 });

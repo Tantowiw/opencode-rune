@@ -1,0 +1,299 @@
+//! Idle background tab and completed subagent hibernation.
+//!
+//! Evicts **only** reloadable heavy payloads (`pages`, `transcripts`, `context_windows`, cached
+//! `review` diff blobs, `turn_diffs`) for:
+//! - completed, non-routed, non-open-tab subagents (including nested completed grandchildren)
+//!   after [`SUBAGENT_IDLE_SECS`] (30 s), and
+//! - untouched background tabs outside the [`WARM_BACKGROUND_TABS`] (2) MRU buffer after
+//!   [`TAB_IDLE_SECS`] (90 s).
+//!
+//! Parent timeline rows (`session_view::activity::event_row::subagent`) render purely from the
+//! parent's tool part and `SessionInfo` (`TimelineHost::subagent_run` has no live UI callers),
+//! so completed child `Transcript`s need not stay pinned behind ancestor holds; clicking into a
+//! finished child reloads it on demand via `open_page`. Running subagents, completed subagents
+//! with a running descendant, routed/opening subagents, and subagents shown in another window
+//! stay warm via `collect_protected`'s upward ancestor chains. Before dropping a child's
+//! `Transcript`, an empty `SessionInfo::model` is backfilled from its last assistant step so the
+//! activity panel keeps showing the provider icon and model tooltip (`timeline/subagents.rs:131`).
+//! Open tabs' `App::tabs`, `App::sessions` (titles/badges/unread dots), `SessionReview` UI state
+//! (including subagents whose ancestor root tab is still open), scroll places
+//! (`restore::RESTORE` / `KEPT_PLACES`, `timeline_fx.ends`), composer drafts, and in-app browser
+//! panes (`workspace_panes.browser`) stay untouched. Global `retain_user_messages` is left
+//! strictly to `memory_reclaim` rest sweeps so active sweeps never race peer page workers.
+
+#![forbid(unsafe_code)]
+
+mod sweep;
+
+use opencode_kit::servers::ServerKey;
+use rune::Tracked;
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::{App, Route, Source, windows};
+use sweep::{run_all_servers, scan_active_only};
+
+const SUBAGENT_IDLE_SECS: f64 = 30.0;
+const TAB_IDLE_SECS: f64 = 90.0;
+/// Bounded re-check cadence only for rare transient auxiliary holds outside `Fingerprint`
+/// (`submit::Held`, `echoes`, `QUEUE_OPS`, `REWIND`, `FORK`, `SHELLS`, unsettled transcript).
+const BUSY_RECHECK_SECS: f64 = 60.0;
+/// Short grace when an observation finds an already-overdue session (e.g. pushed out of the
+/// 2-tab MRU buffer) so tab-switch click frames never double-scan or evict synchronously.
+const CLICK_EVICT_DEFER_SECS: f64 = 1.0;
+const WARM_BACKGROUND_TABS: usize = 2;
+const CLOCK_EPS: f64 = 1e-6;
+
+type SessionKey = (ServerKey, String);
+
+/// Idle session category determining its hibernation grace window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CoolKind { Subagent, BackgroundTab }
+
+impl CoolKind {
+    fn grace_secs(self) -> f64 {
+        match self { Self::Subagent => SUBAGENT_IDLE_SECS, Self::BackgroundTab => TAB_IDLE_SECS }
+    }
+}
+
+/// Explicit warmth state machine for one resident session tracked by this window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum TabWarmth {
+    Active,
+    Busy { recheck: bool },
+    WarmMru { left_at: f64 },
+    Cooling { idle_since: f64, kind: CoolKind },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WarmthInput { Active, Busy { recheck: bool }, WarmMru, Idle(CoolKind) }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WarmthOutcome { Keep { state: TabWarmth, due: Option<f64> }, Evict { idle_since: f64, kind: CoolKind } }
+
+fn step_warmth(prev: Option<TabWarmth>, input: WarmthInput, now: f64) -> WarmthOutcome {
+    let since = match prev {
+        Some(TabWarmth::Cooling { idle_since, .. }) => idle_since,
+        Some(TabWarmth::WarmMru { left_at }) => left_at,
+        Some(TabWarmth::Active | TabWarmth::Busy { .. }) | None => now,
+    };
+    match input {
+        WarmthInput::Active => WarmthOutcome::Keep { state: TabWarmth::Active, due: None },
+        WarmthInput::Busy { recheck } => WarmthOutcome::Keep {
+            state: TabWarmth::Busy { recheck },
+            due: recheck.then_some(now + BUSY_RECHECK_SECS),
+        },
+        WarmthInput::WarmMru => WarmthOutcome::Keep { state: TabWarmth::WarmMru { left_at: since }, due: None },
+        WarmthInput::Idle(kind) => {
+            let due = since + kind.grace_secs();
+            if now + CLOCK_EPS >= due {
+                WarmthOutcome::Evict { idle_since: since, kind }
+            } else {
+                WarmthOutcome::Keep { state: TabWarmth::Cooling { idle_since: since, kind }, due: Some(due) }
+            }
+        }
+    }
+}
+
+/// Explicit wake-timer state machine for tab and subagent hibernation sweeps.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum SweepPhase { #[default] Idle, Armed { due: f64 } }
+
+enum PhaseEvent { Observed { now: f64, next_due: Option<f64> }, Tick { now: f64 }, Swept { next_due: Option<f64> } }
+
+enum PhaseEffect { None, WakeAt(f64), RunSweep }
+
+fn step_phase(phase: &mut SweepPhase, event: PhaseEvent) -> PhaseEffect {
+    match (*phase, event) {
+        (_, PhaseEvent::Observed { next_due: None, .. })
+        | (_, PhaseEvent::Swept { next_due: None }) => {
+            *phase = SweepPhase::Idle;
+            PhaseEffect::None
+        }
+        (SweepPhase::Idle, PhaseEvent::Observed { next_due: Some(d), .. })
+        | (_, PhaseEvent::Swept { next_due: Some(d) }) => {
+            *phase = SweepPhase::Armed { due: d };
+            PhaseEffect::WakeAt(d)
+        }
+        // Re-arm whenever a tighter deadline arrives OR the previously armed deadline was already spent.
+        (SweepPhase::Armed { due }, PhaseEvent::Observed { now, next_due: Some(d) })
+            if d + CLOCK_EPS < due || due <= now + CLOCK_EPS =>
+        {
+            *phase = SweepPhase::Armed { due: d };
+            PhaseEffect::WakeAt(d)
+        }
+        (SweepPhase::Armed { due }, PhaseEvent::Tick { now }) if now + CLOCK_EPS >= due => PhaseEffect::RunSweep,
+        _ => PhaseEffect::None,
+    }
+}
+
+/// Untracked snapshot skipping steady-state frames without allocating or bumping `Tracked` cells.
+/// Omits `transcripts` version so streaming token deltas never trigger scans (only map size does).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Fingerprint {
+    route_ver: u64, tabs_ver: u64, running_ver: u64, stops_ver: u64,
+    pending_ver: u64, requests_ver: u64, inboxes_ver: u64, unsent_ver: u64,
+    starts_ver: u64, checkout_ver: u64, parked_stamp: u64,
+    transcripts_len: usize, sessions_len: usize, has_pool: bool,
+    opening_present: bool, other_unreported: bool, live: bool, online: bool,
+}
+
+impl Fingerprint {
+    fn capture(s: &App) -> Self {
+        let live = matches!(*Tracked::untracked(&s.source), Source::Live { .. });
+        Self {
+            route_ver: Tracked::version(&s.route),
+            tabs_ver: Tracked::version(&s.tabs),
+            running_ver: Tracked::version(&s.running),
+            stops_ver: Tracked::version(&s.stops),
+            pending_ver: Tracked::version(&s.pending),
+            requests_ver: Tracked::version(&s.requests),
+            inboxes_ver: Tracked::version(&s.inboxes),
+            unsent_ver: Tracked::version(&s.unsent),
+            starts_ver: Tracked::version(&s.queue.starts),
+            checkout_ver: s.checkout.version(),
+            parked_stamp: s.checkout.parked_hibernate_stamp(),
+            transcripts_len: Tracked::untracked(&s.transcripts).len(),
+            sessions_len: Tracked::untracked(&s.sessions).len(),
+            has_pool: Tracked::untracked(&s.pages).has_pool(),
+            opening_present: Tracked::untracked(&s.opening).is_some(),
+            other_unreported: windows::any_other_window_unreported(&Tracked::untracked(&s.window).id),
+            live,
+            online: live && !crate::reconnect::down(s),
+        }
+    }
+
+    fn full_scan(prev: Option<Self>, next: Self) -> bool {
+        prev.is_none_or(|p| {
+            p.route_ver != next.route_ver
+                || p.tabs_ver != next.tabs_ver
+                || p.checkout_ver != next.checkout_ver
+                || p.parked_stamp != next.parked_stamp
+                || p.other_unreported != next.other_unreported
+        })
+    }
+}
+
+/// Per-window hibernation state stored in [`HIBERNATE`].
+#[derive(Default)]
+pub(crate) struct TabHibernate {
+    phase: SweepPhase,
+    observed: Option<Fingerprint>,
+    /// Root tab owning the active route so viewing a subagent never consumes an MRU slot.
+    active_tab: Option<SessionKey>,
+    /// Open non-draft session tabs in most-recently-visited order (index 0 = newest).
+    recent_tabs: Vec<SessionKey>,
+    /// Warmth strictly for currently resident tracked sessions.
+    warmth: FxHashMap<SessionKey, TabWarmth>,
+}
+
+pub(crate) static HIBERNATE: opencode_kernel::Slot<TabHibernate> = opencode_kernel::Slot::new();
+
+/// Scheduled hook (`stage::PERSIST_FLUSH`): zero allocations, zero `DerefMut` bumps, and zero
+/// wakeups on steady-state frames. Always returns `false` (offscreen eviction alters no pixels).
+pub(crate) fn poll(s: &mut App, now: f64, tx: &mut rune::Tx) -> bool {
+    if !now.is_finite() || Tracked::untracked(&s.fixture_run.stage).is_some() {
+        return false;
+    }
+    let fp = Fingerprint::capture(s);
+    let (prev_fp, prev_phase) = s.kernel.slots.try_untracked(&HIBERNATE)
+        .map_or((None, SweepPhase::Idle), |h| (h.observed, h.phase));
+    let changed = prev_fp != Some(fp);
+    let mut probe = prev_phase;
+    let tick_due = matches!(step_phase(&mut probe, PhaseEvent::Tick { now }), PhaseEffect::RunSweep);
+    if !changed && !tick_due {
+        return false;
+    }
+
+    let mut state = std::mem::take(s.kernel.slots.get_or_default(&HIBERNATE));
+    let route_or_tabs = prev_fp.is_none_or(|p| p.route_ver != fp.route_ver || p.tabs_ver != fp.tabs_ver);
+    let sessions_changed = prev_fp.is_none_or(|p| p.sessions_len != fp.sessions_len);
+    let on_session = matches!(Tracked::untracked(&s.route), Route::Session { .. });
+    if route_or_tabs || (on_session && (state.active_tab.is_none() || sessions_changed)) {
+        state.active_tab = update_recent_tabs(s, &mut state.recent_tabs);
+    }
+    let active_tab = state.active_tab.as_ref();
+    // Run an already-due sweep even when non-navigation fingerprint fields change so frequent
+    // background activity (`running`, `inboxes`, `parked_stamp`) cannot starve overdue eviction.
+    // Defer synchronous eviction when `route_or_tabs` changes (tab/route click frames, and
+    // background tab title/dir refreshes that bump `tabs_ver`).
+    let effect = if !changed || (tick_due && !route_or_tabs) {
+        step_phase(&mut state.phase, PhaseEvent::Tick { now })
+    } else {
+        let next_due = if Fingerprint::full_scan(prev_fp, fp) {
+            run_all_servers(s, active_tab, &state.recent_tabs, &mut state.warmth, now, false)
+        } else {
+            scan_active_only(s, active_tab, &state.recent_tabs, &mut state.warmth, now)
+        };
+        step_phase(&mut state.phase, PhaseEvent::Observed { now, next_due })
+    };
+    let final_effect = match effect {
+        PhaseEffect::RunSweep => {
+            let next_due = run_all_servers(s, active_tab, &state.recent_tabs, &mut state.warmth, now, true);
+            step_phase(&mut state.phase, PhaseEvent::Swept { next_due })
+        }
+        other => other,
+    };
+    state.observed = Some(Fingerprint::capture(s));
+    *s.kernel.slots.get_or_default(&HIBERNATE) = state;
+    if let PhaseEffect::WakeAt(due) = final_effect {
+        tx.wake_at(due);
+    }
+    false
+}
+
+fn update_recent_tabs(s: &mut App, recent: &mut Vec<SessionKey>) -> Option<SessionKey> {
+    let open: FxHashSet<SessionKey> = Tracked::untracked(&s.tabs)
+        .iter()
+        .filter(|t| !t.is_draft())
+        .map(|t| (t.server.clone(), t.id.clone()))
+        .collect();
+    recent.retain(|k| open.contains(k));
+    let Route::Session { server, id } = Tracked::untracked(&s.route) else { return None };
+    let (server, id) = (server.clone(), id.clone());
+    let root = crate::servers::runtime::with_server_no_snap(s, &server, |s| s.root_of(&id).to_owned()).unwrap_or(id);
+    let key = (server, root);
+    if !open.contains(&key) { return None; }
+    match recent.iter().position(|k| *k == key) {
+        // Already listed: move it first in place (one shift of its prefix, no `key` clone).
+        Some(pos) => recent[..=pos].rotate_right(1),
+        None => recent.insert(0, key.clone()),
+    }
+    Some(key)
+}
+
+/// Open non-draft session tab IDs on `server` ordered by reconnect priority:
+/// active routed tab, sessions visible in split / peer windows, recently visited (MRU), then the rest.
+pub(crate) fn ordered_tabs(s: &App, server: &ServerKey) -> Vec<String> {
+    let tabs = Tracked::untracked(&s.tabs);
+    let is_open = |id: &str| tabs.iter().any(|t| !t.is_draft() && t.server == *server && t.id == id);
+    let mut out = Vec::with_capacity(tabs.len());
+    let active_srv = crate::servers::runtime::active(s);
+    let mut push = |id: &str| {
+        let root = if server == active_srv { s.root_of(id).to_owned() } else { id.to_owned() };
+        if is_open(&root) && !out.iter().any(|x| x == &root) {
+            out.push(root);
+        }
+    };
+    if let Route::Session { server: srv, id } = Tracked::untracked(&s.route) && srv == server {
+        push(id);
+    }
+    if let Some(o) = Tracked::untracked(&s.opening) {
+        push(&o.id);
+    }
+    for id in windows::other_windows_shown(&Tracked::untracked(&s.window).id, server) {
+        push(&id);
+    }
+    if let Some(h) = s.kernel.slots.try_untracked(&HIBERNATE) {
+        for (srv, id) in &h.recent_tabs {
+            if srv == server {
+                push(id);
+            }
+        }
+    }
+    for t in tabs.iter().filter(|t| !t.is_draft() && t.server == *server) {
+        if !out.iter().any(|x| x == &t.id) {
+            out.push(t.id.clone());
+        }
+    }
+    out
+}

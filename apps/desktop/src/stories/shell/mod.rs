@@ -1,10 +1,10 @@
 pub(crate) mod appearance;
 pub(crate) mod archive_out;
 pub(crate) mod archive_undo;
-pub(crate) mod archived_home;
 pub(crate) mod background;
 pub(crate) mod frosted;
 pub(crate) mod history;
+pub(crate) mod keycaps;
 pub(crate) mod menu;
 pub(crate) mod message_matches;
 pub(crate) mod project;

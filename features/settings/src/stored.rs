@@ -18,11 +18,14 @@ const RUNE: &str = "rune.settings";
 const LANGUAGE: &str = "language";
 
 /// The flat keys kept in `settings.v3`, and where: (flat key, v3 section, v3 key).
-const SHARED: [(&str, &str, &str); 28] = [
+const SHARED: [(&str, &str, &str); 33] = [
     ("showAgentPicker", "general", "showCustomAgents"),
+    ("modelRoles", "general", "modelRoles"),
     ("tabGroups", "general", "tabGroups"),
     ("foldUserMessages", "general", "foldUserMessages"),
     ("questionComposer", "general", "questionComposer"),
+    ("transcriptMedia", "general", "transcriptMedia"),
+    ("modelPresets", "general", "modelPresets"),
     ("sharedSidePanel", "general", "sharedSidePanel"),
     ("sidebarOrganize", "general", "sidebarOrganize"),
     ("mobileTitlebarPosition", "general", "mobileTitlebarPosition"),
@@ -36,11 +39,13 @@ const SHARED: [(&str, &str, &str); 28] = [
     ("wrapCodeBlocks", "general", "wrapCodeBlocks"),
     ("tabLayout", "appearance", "tabLayout"),
     ("navigation", "appearance", "navigation"),
+    ("newNavigation", "", "navigation"),
     ("tabGrouping", "appearance", "tabGrouping"),
     ("reduceMotion", "appearance", "reduceMotion"),
     ("uiFont", "appearance", "sans"),
     ("codeFont", "appearance", "mono"),
     ("terminalFontName", "appearance", "terminal"),
+    ("fontSize", "appearance", "fontSize"),
     ("keybinds", "", "keybinds"),
     ("workspaces", "", "workspaces"),
     ("notifications", "", "notifications"),
@@ -56,12 +61,18 @@ pub fn load() -> Settings {
     let v3 = storage::read_json(GLOBAL, V3).filter(Value::is_object);
     let language = storage::read_json(GLOBAL, LANGUAGE);
     let before_split = rune.as_ref().is_some_and(|r| r.get("showAgentPicker").is_some());
+    // Earlier builds wrote `new_navigation`'s object into `appearance.navigation`; recover and rewrite once.
+    let corrupted_nav = v3
+        .as_ref()
+        .and_then(|v| v.get("appearance"))
+        .and_then(|a| a.get("navigation"))
+        .is_some_and(Value::is_object);
     let flat = match (before_split, rune, v3) {
         (true, Some(rune), _) => rune,
         (_, rune, v3) => flat(rune.unwrap_or_else(|| json!({})), v3.as_ref(), language.as_ref()),
     };
     let settings = Settings::from_json(&flat);
-    if before_split {
+    if before_split || corrupted_nav {
         save(&settings);
     }
     settings
@@ -78,8 +89,6 @@ pub fn save(settings: &Settings) {
             let target = if section.is_empty() { &mut *v3 } else { object(v3, section) };
             target.insert(key.to_owned(), value);
         }
-        // Desktop's required fields that the app doesn't set: its defaults.
-        object(v3, "appearance").entry("fontSize").or_insert(json!(14));
     });
     if let Some(Value::Object(p)) = rune.get("permissions")
         && p.is_empty()
@@ -106,6 +115,19 @@ fn flat(mut rune: Value, v3: Option<&Value>, language: Option<&Value>) -> Value 
                 }
                 // Desktop's "" is its default font: the flat form's default is no name.
                 None if matches!(flat, "uiFont" | "codeFont") && value.as_str() == Some("") => {}
+                // Recover a `NavigationSettings` object an earlier build misplaced in `appearance.navigation`.
+                None if flat == "navigation" && value.is_object() => {
+                    map.insert("newNavigation".to_owned(), value.clone());
+                }
+                None if flat == "newNavigation" => {
+                    let active_or_seeded = |v: &Value| {
+                        v["enabled"].as_bool() == Some(true) || v["seeded"].as_bool() == Some(true)
+                    };
+                    let keep_recovered = map.get("newNavigation").is_some_and(|r| active_or_seeded(r) && !active_or_seeded(value));
+                    if value.is_object() && !keep_recovered {
+                        map.insert(flat.to_owned(), value.clone());
+                    }
+                }
                 None => {
                     map.insert(flat.to_owned(), value.clone());
                 }

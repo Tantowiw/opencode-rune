@@ -37,7 +37,8 @@ pub enum Track {
     },
 }
 
-/// Complete state of sidebar inbox focus rescue.
+/// Complete state of sidebar inbox focus rescue, held untracked on `App` so global key/pointer
+/// modality tracking never bumps `Tracked<SidebarInbox>` or rebuilds the sidebar.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FocusRescue {
     modality: Modality,
@@ -180,7 +181,7 @@ pub(crate) fn card_location(order: &Order, folds: Folds, placement: WorkingPlace
 
 /// Visible inbox card keys (`ib-...`) in display order for `order`, `ui`, and `drafts`.
 pub(crate) fn visible_card_keys_from(order: &Order, ui: InboxUi, drafts: &[String]) -> Vec<String> {
-    order.visible_uids(ui, drafts).into_iter().map(|uid| format!("ib-{uid}")).collect()
+    order.visible_uids(ui, drafts).into_iter().map(|uid| ["ib-", uid.as_str()].concat()).collect()
 }
 
 /// Visible inbox card keys (`ib-...`) in display order from `app`.

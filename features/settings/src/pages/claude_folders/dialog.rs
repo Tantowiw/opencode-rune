@@ -56,7 +56,7 @@ fn command_box<H: SettingsHost + 'static>(p: &Pal, value: String) -> El {
         .center()
         .hover(p.hover)
         .press(p.pressed)
-        .on_press_tx(move |s: &mut H, tx: &mut Tx| {
+        .on_press(move |s: &mut H, tx: &mut Tx| {
             tx.copy(copy.clone());
             s.toast_succeed(t!("common.copied").into(), copy.clone());
         })
@@ -86,7 +86,7 @@ fn command_box<H: SettingsHost + 'static>(p: &Pal, value: String) -> El {
 
 fn field<H: SettingsHost + 'static>(s: &H, p: &Pal, label: &str, input: TextInput) -> El {
     let _ = s;
-    col().w_full().gap(8.0).child(text(label.to_owned()).font(LABEL).color(p.v1_text_weak)).child(input.build(kit(p)))
+    col().w_full().gap(8.0).child(text(label.to_owned()).font(LABEL).color(p.v1_text_weak)).child(input.build(&kit(p)))
 }
 
 /// The dialog while it is open (the overlay's render).
@@ -131,8 +131,8 @@ fn added<H: SettingsHost + 'static>(p: &Pal, name: &str, account: &super::check:
         .padding(16.0)
         .gap(8.0)
         .child(spacer())
-        .child(button("Done", ButtonVariant::Ghost).on_press_tx(|s: &mut H, tx: &mut Tx| add::close(s, tx)).build(kit(p)).key("claude-add-done"))
-        .child(button("Use it now", ButtonVariant::Submit).on_press_tx(|s: &mut H, tx: &mut Tx| add::use_now(s, tx)).build(kit(p)).key("claude-add-use").autofocus());
+        .child(button("Done", ButtonVariant::Ghost).on_press(|s: &mut H, tx: &mut Tx| add::close(s, tx)).build(&kit(p)).key("claude-add-done"))
+        .child(button("Use it now", ButtonVariant::Submit).on_press(|s: &mut H, tx: &mut Tx| add::use_now(s, tx)).build(&kit(p)).key("claude-add-use").autofocus());
     (format!("Added “{name}”"), body, actions)
 }
 
@@ -219,13 +219,13 @@ fn form<H: SettingsHost + 'static>(s: &H, p: &Pal, state: &Add) -> (String, El, 
     let primary = if checking {
         wait_button(p)
     } else {
-        button("Check", ButtonVariant::Submit).on_press_tx(|s: &mut H, tx: &mut Tx| add::press_check(s, tx)).build(kit(p)).key("claude-add-check")
+        button("Check", ButtonVariant::Submit).on_press(|s: &mut H, tx: &mut Tx| add::press_check(s, tx)).build(&kit(p)).key("claude-add-check")
     };
     let actions = row()
         .padding(16.0)
         .gap(8.0)
         .child(spacer())
-        .child(button(t!("common.cancel"), ButtonVariant::Ghost).on_press_tx(|s: &mut H, tx: &mut Tx| add::close(s, tx)).build(kit(p)).key("claude-add-cancel"))
+        .child(button(t!("common.cancel"), ButtonVariant::Ghost).on_press(|s: &mut H, tx: &mut Tx| add::close(s, tx)).build(&kit(p)).key("claude-add-cancel"))
         .child(primary);
     ("Add Claude account".to_owned(), body, actions)
 }
@@ -236,7 +236,7 @@ fn wait_button(p: &Pal) -> El {
     button("Checking…", ButtonVariant::Loading)
         .label_with(move |font, ink| row().gap(6.0).center_y().child(spinner).child(text("Checking…").key("label").font(font).color(ink)))
         .disabled(true)
-        .build(kit(p))
+        .build(&kit(p))
         .pl(6.0)
         .key("claude-add-checking")
         .role("status")

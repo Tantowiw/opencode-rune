@@ -6,7 +6,10 @@
 const plugin = require("@opencode/plugin");
 const limits = require("./limits");
 const machine = require("./machine");
-const view = require("./view");
+let _view = null;
+function getView() {
+    return _view || (_view = require("./view.js"));
+}
 
 // Canonical palette slot matching the former `commands::order::USAGE_VIEW`.
 const PALETTE_ORDER = 560;
@@ -26,21 +29,71 @@ module.exports = plugin.defineWindow((ctx) => {
     const changed = ctx.CreateSignal();
     const cache = {};
     const syncedKeys = {};
-    let badgesPublished = false;
-    let goPublished = false;
+    // Start `true` so the first resolved fetch after waking from dormancy authoritatively clears
+    // host-retained badges/Go usage when signed out or limits are empty; skip clearing on a
+    // pre-fetch cache miss until this VM has resolved a read.
+    let badgesPublished = true;
+    let goPublished = true;
+    let resolvedAny = false;
     let modelPickerOpen = false;
     let openState = null;
     let timeoutHandle = null;
     let tickHandle = null;
     let tickDueMs = null;
+    let catalogEpoch = 0;
+    // Compact per-catalog set of Console-served provider IDs (never retains `Models.List()`).
+    let servedProviders = null;
+    let lastPublished = null;
 
     function cacheKey(directory) {
         return `${Servers.Current() || ""}\n${directory}`;
     }
 
+    function isServedEntry(m) {
+        return (
+            m.providerId !== "opencode-go" &&
+            (m.providerId === "opencode" || m.integration === "opencode")
+        );
+    }
+
+    function recordServedProviders(models, server, epoch) {
+        const set = {};
+        for (const m of models) {
+            if (isServedEntry(m)) {
+                set[m.providerId] = true;
+            }
+        }
+        servedProviders = { server, epoch, set };
+        return set;
+    }
+
+    function isServedProvider(providerId) {
+        if (providerId === "opencode-go") {
+            return false;
+        }
+        if (providerId === "opencode") {
+            return true;
+        }
+        const server = Servers.Current() || "";
+        if (
+            servedProviders != null &&
+            servedProviders.server === server &&
+            servedProviders.epoch === catalogEpoch
+        ) {
+            return servedProviders.set[providerId] === true;
+        }
+        const set = recordServedProviders(Models.List(), server, catalogEpoch);
+        return set[providerId] === true;
+    }
+
     function publishBadges() {
-        const info = cache[cacheKey(Composer.Directory())];
+        const key = cacheKey(Composer.Directory());
+        const info = cache[key];
         if (info == null) {
+            if (!resolvedAny) {
+                return;
+            }
+            lastPublished = null;
             if (badgesPublished) {
                 badgesPublished = false;
                 Models.SetBadges([]);
@@ -51,27 +104,44 @@ module.exports = plugin.defineWindow((ctx) => {
             }
             return;
         }
+        const locale = I18n.Locale().id;
+        if (
+            lastPublished != null &&
+            lastPublished.key === key &&
+            lastPublished.info === info &&
+            lastPublished.epoch === catalogEpoch &&
+            lastPublished.locale === locale
+        ) {
+            return;
+        }
         const badges = [];
-        for (const m of Models.List()) {
-            if (!m.free) {
-                const served =
-                    m.providerId !== "opencode-go" &&
-                    (m.providerId === "opencode" || m.integration === "opencode");
-                const left = limits.modelLeft(info, m.providerId, m.modelId, served);
-                if (left != null) {
-                    const reached = left <= 0;
-                    const label = reached
-                        ? I18n.T("usage.budget.reached")
-                        : I18n.T("usage.budget.left", { amount: view.money(I18n, left, false) });
-                    badges.push({
-                        providerId: m.providerId,
-                        modelId: m.modelId,
-                        label,
-                        critical: reached,
-                        left,
-                    });
+        if (info.budgets.length > 0) {
+            const server = Servers.Current() || "";
+            const models = Models.List();
+            const servedSet = {};
+            for (const m of models) {
+                const served = isServedEntry(m);
+                if (served) {
+                    servedSet[m.providerId] = true;
+                }
+                if (!m.free) {
+                    const left = limits.modelLeft(info, m.providerId, m.modelId, served);
+                    if (left != null) {
+                        const reached = left <= 0;
+                        const label = reached
+                            ? I18n.T("usage.budget.reached")
+                            : I18n.T("usage.budget.left", { amount: limits.money(I18n, left, false) });
+                        badges.push({
+                            providerId: m.providerId,
+                            modelId: m.modelId,
+                            label,
+                            critical: reached,
+                            left,
+                        });
+                    }
                 }
             }
+            servedProviders = { server, epoch: catalogEpoch, set: servedSet };
         }
         if (badges.length > 0 || badgesPublished) {
             badgesPublished = badges.length > 0;
@@ -82,6 +152,7 @@ module.exports = plugin.defineWindow((ctx) => {
             goPublished = go != null;
             Models.SetGoUsage(go);
         }
+        lastPublished = { key, info, epoch: catalogEpoch, locale };
     }
 
     function refreshForPicker() {
@@ -99,6 +170,7 @@ module.exports = plugin.defineWindow((ctx) => {
             if (!res.ok) {
                 return;
             }
+            resolvedAny = true;
             const parsed = limits.parseInfo(res.json);
             if (parsed != null) {
                 cache[key] = parsed;
@@ -124,16 +196,8 @@ module.exports = plugin.defineWindow((ctx) => {
         if (cm == null) {
             return;
         }
-        for (const m of Models.List()) {
-            if (m.providerId === cm.providerId && m.modelId === cm.modelId) {
-                const served =
-                    m.providerId !== "opencode-go" &&
-                    (m.providerId === "opencode" || m.integration === "opencode");
-                if (served) {
-                    refreshForPicker();
-                }
-                return;
-            }
+        if (isServedProvider(cm.providerId)) {
+            refreshForPicker();
         }
     }
 
@@ -195,9 +259,11 @@ module.exports = plugin.defineWindow((ctx) => {
             const res = await Server.RequestAsync("GET", path, null, { timeout: machine.TIMEOUT_S });
             const parsed = res.ok ? limits.parseInfo(res.json) : null;
             if (parsed != null) {
+                resolvedAny = true;
                 cache[key] = parsed;
                 publishBadges();
             } else if (res.ok && limits.isSignedOutResponse(res)) {
+                resolvedAny = true;
                 delete cache[key];
                 publishBadges();
             }
@@ -342,7 +408,8 @@ module.exports = plugin.defineWindow((ctx) => {
             title: I18n.T("command.usage.view"),
             description: I18n.T("command.usage.view.description"),
             order: PALETTE_ORDER,
-            enabled: () => Composer.Active(),
+            slash: { name: "usage" },
+            enabled: () => Composer.Active() || Server.IsLive(),
             run: () => {
                 openDialog();
             },
@@ -392,7 +459,7 @@ module.exports = plugin.defineWindow((ctx) => {
                         : "";
 
                 return v.Memo("usage-dialog-body", memoVersion, () => {
-                    return view.render(I18n, load, model, credits, nowMs, {
+                    return getView().render(I18n, load, model, credits, nowMs, {
                         onRetry: retry,
                         onSwitch: () => {
                             closeState();
@@ -426,6 +493,8 @@ module.exports = plugin.defineWindow((ctx) => {
         }
     });
     Models.Changed.Connect(() => {
+        catalogEpoch++;
+        servedProviders = null;
         publishBadges();
         if (modelPickerOpen) {
             refreshForPicker();
@@ -438,6 +507,9 @@ module.exports = plugin.defineWindow((ctx) => {
         ensureLimitsForActiveModel();
     });
     Server.Connected.Connect(() => {
+        catalogEpoch++;
+        servedProviders = null;
+        lastPublished = null;
         for (const k of Object.keys(syncedKeys)) {
             delete syncedKeys[k];
         }
@@ -456,7 +528,7 @@ module.exports = plugin.defineWindow((ctx) => {
             return;
         }
         const key = cacheKey(Composer.Directory());
-        if (cache[key] != null) {
+        if (cache[key] != null || (!resolvedAny && !syncedKeys[key])) {
             refreshForPicker();
         }
     });

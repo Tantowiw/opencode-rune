@@ -1,10 +1,17 @@
 //! Kernel feature registration and overlay/key handlers for `PluginHost`.
 
+mod caches;
+mod images;
+
+pub(crate) use caches::surface_key_session;
+
 use rune::{KeyEvent, Tx};
 
 use crate::App;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::plugin_host::Overlay;
 use crate::plugin_host::{
-    Overlay, app_half, bump, dialog_view_in, dormant, memory, native, popover_view, requests, runtime,
+    app_half, bump, dialog_view_in, dormant, memory, native, popover_view, requests, runtime,
     services, trust_dialog, ui, window_overlay_slots,
 };
 
@@ -34,6 +41,7 @@ pub fn popover_key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// `site`: chosen already when `choose` (a tab of the person's), and `tab` loads again once cookies
 /// came in (official `panel.tsx:603-618`).
 pub fn browser_import_site(app: &mut App, site: Option<String>, choose: bool, tab: u64, tx: &mut Tx) {
+    let _ = runtime::boot::ensure_plugin_running(app, crate::surfaces::browser::PLUGIN);
     let payload = rune_psychoscript::Data::Map(std::collections::BTreeMap::from([
         ("site".to_owned(), site.map_or(rune_psychoscript::Data::Nil, rune_psychoscript::Data::String)),
         ("choose".to_owned(), rune_psychoscript::Data::Bool(choose)),
@@ -46,6 +54,55 @@ pub fn browser_import_site(app: &mut App, site: Option<String>, choose: bool, ta
         }
     }
     tx.instant();
+    if fired {
+        requests::carry_out(app, tx);
+    }
+}
+
+/// Wakes any deferred or dormant plugin listening to `Updater.StateChanged` (e.g. `updater`
+/// when the native updater transitions to `Ready`, `DownloadRequired`, `Installing`, or
+/// `Installed`) and delivers the current state immediately to newly-started listeners while
+/// stamping `seen` so `watch::poll` does not duplicate-fire on the same tick.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn notify_updater_state_changed(app: &mut App, tx: &mut Tx) {
+    const SIGNAL: &str = "Updater.StateChanged";
+    let has_waiting = app
+        .plugins
+        .dormant
+        .asleep
+        .values()
+        .any(|a| a.record.signals.iter().any(|s| s == SIGNAL))
+        || app.plugins.boot.later().iter().any(|f| {
+            f.tier != crate::plugin_host::Tier::Bundled
+                || runtime::sources::signals(&f.manifest.id).contains(&SIGNAL)
+        });
+    if !has_waiting {
+        return;
+    }
+    let already_running: rustc_hash::FxHashSet<String> = app
+        .plugins
+        .running()
+        .map(|(_, p)| p.manifest.id.clone())
+        .collect();
+    runtime::boot::doze_owed(app);
+    runtime::boot::adopt_later_signal(app, SIGNAL);
+    dormant::wake_signal(app, SIGNAL);
+    let rev = crate::updater::revision_untracked(app);
+    let payload = crate::updater::state_data(app);
+    let mut fired = false;
+    for i in 0..app.plugins.list.len() {
+        let Some(vm) = app.plugins.list[i].script().and_then(rune_psychoscript::Script::vm_id) else {
+            continue;
+        };
+        if already_running.contains(&app.plugins.list[i].manifest.id) {
+            continue;
+        }
+        if !app.plugins.list[i].half.signals.borrow().contains_key(&(vm, SIGNAL.to_owned())) {
+            continue;
+        }
+        app.plugins.list[i].half.seen.borrow_mut().insert(SIGNAL.to_owned(), rev);
+        fired |= runtime::lifecycle::fire_named(app, i, SIGNAL, payload.clone());
+    }
     if fired {
         requests::carry_out(app, tx);
     }
@@ -74,6 +131,15 @@ pub fn workspace_removed(server: &str, directory: &str) {
 /// Kernel feature registration for the PsychoScript (JS) plugin host's overlays and idle memory/dormancy rest hook.
 pub struct PluginHostFeature;
 
+impl PluginHostFeature {
+    /// Runs the staggered, time-budgeted active 30-second PsychoScript GC sweep across running
+    /// window and app halves (skipped when `input_waiting` is true), shrinking warmed/settled VMs
+    /// via `Script::collect_garbage()` and advancing remaining dirty VMs with `Session::gc_step()`.
+    pub(crate) fn step_active_gc(s: &mut App, input_waiting: bool) -> bool {
+        memory::collect_garbage_active(s, input_waiting)
+    }
+}
+
 impl opencode_kernel::Feature<App> for PluginHostFeature {
     fn id(&self) -> &'static str {
         "feature.plugin-host"
@@ -82,6 +148,10 @@ impl opencode_kernel::Feature<App> for PluginHostFeature {
     fn register(&self, builder: &mut opencode_kernel::KernelBuilder<App>) {
         builder.register_slot(&services::notifications::PLUGIN_NOTIFICATIONS);
         builder.register_slot(&ui::tooltip::TOOLTIP);
+        builder.register_slot(&ui::titlebar_pill::PILL_ATTENTION);
+        builder.schedule(crate::tick::stage::REACT_SHELL, "plugin_host.pill_attention", |s, _, tx| {
+            ui::titlebar_pill::poll(s, tx)
+        });
         builder.register_slot(&ui::dnd::DRAG);
         builder.register_slot(&ui::split_pane::SPLIT_PANE);
         builder.register_slot(&services::ui::LAYOUT_SCROLL);
@@ -94,8 +164,10 @@ impl opencode_kernel::Feature<App> for PluginHostFeature {
             .after("panels.poll");
         builder.register_slot(&services::app_meta::WINDOW_VISIBILITY);
         builder.register_slot(&runtime::lifecycle::WINDOW_DISPOSE);
+        builder.register_slot(&runtime::lifecycle::BADGE_SCOPE_STAMP);
+        builder.register_slot(&runtime::poll_state::PLUGIN_POLL_STATE);
+        builder.register_slot(&memory::GC_CURSOR);
         builder.register_slot(&services::timeline::TIMELINE_NAV);
-        builder.register_slot(&ui::virtual_list::VIRTUAL_LIST_SCROLL);
         builder.register_slot(&services::composer_state::COMPOSER_GHOST);
         builder.register_slot(&services::composer_state::COMPOSER_ATTACHMENTS);
         builder.register_slot(&services::comments::COMMENTS_BRIDGE);
@@ -111,14 +183,14 @@ impl opencode_kernel::Feature<App> for PluginHostFeature {
         builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new("plugin.window_overlay")
                 .with_render(crate::overlays::layer::PLUGIN_TOP, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     window_overlay_slots(s, p)
                 }),
         );
         builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new("plugin.popover")
                 .with_render(crate::overlays::layer::PLUGIN_TOP, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     popover_view(s, p)
                 })
                 .above("plugin.window_overlay")
@@ -127,7 +199,7 @@ impl opencode_kernel::Feature<App> for PluginHostFeature {
         builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new("plugin.tooltip")
                 .with_render(crate::overlays::layer::PLUGIN_TOP, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     ui::tooltip::overlay(s, p)
                 })
                 .above("plugin.popover")
@@ -136,7 +208,7 @@ impl opencode_kernel::Feature<App> for PluginHostFeature {
         builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new("plugin.dnd")
                 .with_render(crate::overlays::layer::PLUGIN_TOP, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     ui::dnd::overlay(s, p)
                 })
                 .above("plugin.tooltip")
@@ -145,7 +217,7 @@ impl opencode_kernel::Feature<App> for PluginHostFeature {
         builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new("plugin.dialog.standard")
                 .with_render(crate::overlays::layer::DIALOG, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     dialog_view_in(s, p, cx, opencode_plugin_spec::DialogLayer::Standard)
                 })
                 .above(crate::mcp::SIGN_IN_OVERLAY_ID),
@@ -153,7 +225,7 @@ impl opencode_kernel::Feature<App> for PluginHostFeature {
         builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new(ui::inspector::OVERLAY_ID)
                 .with_render(crate::overlays::layer::ELEVATED_DIALOG, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     ui::inspector::view(s, p, cx)
                 })
                 .above("dialog.move_recovery")
@@ -163,7 +235,7 @@ impl opencode_kernel::Feature<App> for PluginHostFeature {
         builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new("plugin.dialog")
                 .with_render(crate::overlays::layer::ELEVATED_DIALOG, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     dialog_view_in(s, p, cx, opencode_plugin_spec::DialogLayer::Elevated)
                 })
                 .above(ui::inspector::OVERLAY_ID)
@@ -174,7 +246,7 @@ impl opencode_kernel::Feature<App> for PluginHostFeature {
         builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new(ui::prompt_dialog::OVERLAY_ID)
                 .with_render(crate::overlays::layer::ELEVATED_DIALOG, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     ui::prompt_dialog::view(s, p, cx)
                 })
                 .above("plugin.dialog")
@@ -184,61 +256,19 @@ impl opencode_kernel::Feature<App> for PluginHostFeature {
         builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new("plugin.trust")
                 .with_render(crate::overlays::layer::PLUGIN_TOP, |s, cx| {
-                    let p = crate::palette::pal(s.dark(cx));
+                    let p = &crate::palette::pal(s.dark(cx));
                     trust_dialog(s, p, cx)
                 })
                 .above("plugin.tooltip"),
         );
         builder.add_rest("plugin_host.rest", |s, keep| {
-            if !s.popup.is_open() {
-                crate::popup::context::clear_message_menu_snapshot(s);
-            }
-            s.plugins.shared.images.borrow_mut().rest();
-            s.plugins.last_usage.borrow_mut().retain(|id, _| keep(id));
-            s.plugins.panel_listed.borrow_mut().retain(|(_, _, sid), _| sid.is_empty() || keep(sid));
-            for p in s.plugins.list.iter() {
-                p.half.resources.borrow_mut().retain(|key, _| {
-                    let path = key.split_once('\n').map_or(key.as_str(), |(_, p)| p);
-                    match path.strip_prefix("/api/session/").and_then(|r| r.split(['/', '?']).next()) {
-                        Some(sid) if !sid.is_empty() && !matches!(sid, "active" | "status") => keep(sid),
-                        _ => true,
-                    }
-                });
-                let keep_surface = |key: &str| {
-                    if key.starts_with("slot:session.")
-                        && let Some(sid) = key.split(':').nth(3)
-                        && !sid.is_empty()
-                    {
-                        return keep(sid);
-                    }
-                    true
-                };
-                let mut reads = p.half.reads.borrow_mut();
-                reads.retain(|key, _| keep_surface(key));
-                if reads.len() > 256 {
-                    reads.retain(|key, _| !key.starts_with("slot:session.message."));
-                }
-                drop(reads);
-                let mut failed = p.half.failed.borrow_mut();
-                failed.retain(|key| keep_surface(key));
-                if failed.len() > 256 {
-                    failed.retain(|key| !key.starts_with("slot:session.message."));
-                }
-                drop(failed);
-                let mut empty = p.half.empty.borrow_mut();
-                let before = empty.len();
-                empty.retain(|key| keep_surface(key));
-                if empty.len() > 256 {
-                    empty.retain(|key| !key.starts_with("slot:session.message."));
-                }
-                if empty.len() != before {
-                    p.half.epoch.set(p.half.epoch.get() + 1);
-                }
-            }
+            let _ = Self::prune_caches(s, keep, true);
+            rune::Tracked::untracked(&s.plugins).session_sweep.borrow_mut().clear();
             if s.tabs.is_empty() && matches!(&*s.route, crate::Route::Home) {
                 dormant::sleep_unused(s);
             }
             memory::collect_garbage(s);
+            memory::reset_gc_cursor(s);
             #[cfg(feature = "alloc-sites")]
             memory::publish_vms(s);
         });

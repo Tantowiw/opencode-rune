@@ -16,7 +16,7 @@ pub fn is_hidden_until_reply(session: &NavSession, hidden_at: Option<i64>) -> bo
 
 /// Clears `hiddenUntilReply` for sessions that have replied and marks them unread unless selected.
 pub fn prune_replied(s: &mut App) -> bool {
-    if !s.settings.new_navigation_enabled() {
+    if !s.settings.new_navigation_enabled() || !crate::session_menu::preferences::has_hidden_until_reply() {
         return false;
     }
     let input = collect_input(s);
@@ -37,7 +37,8 @@ pub fn prune_replied(s: &mut App) -> bool {
     };
     for (srv, id) in resurfaced {
         crate::session_menu::preferences::show_again(s, &srv, &id);
-        if selected.as_ref() != Some(&(srv.clone(), id.clone())) {
+        // Compare by reference: no per-session `String` clones just to test equality.
+        if selected.as_ref().is_none_or(|(sel_srv, sel_id)| *sel_srv != srv || *sel_id != id) {
             crate::session_menu::unread::set(s, &srv, &id, true);
         }
     }

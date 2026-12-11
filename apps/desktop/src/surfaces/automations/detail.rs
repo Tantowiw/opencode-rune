@@ -28,13 +28,14 @@ pub(super) fn inspector(s: &App, p: &Pal, entry: &Entry, context: &[String]) -> 
     let info = &entry.row;
     let failed = info.last_outcome == Some(AutomationOutcome::Failed) && info.status != AutomationStatus::Done;
     let busy = !matches!(s.kernel.slots.get(&AUTOMATIONS).mutate, MutatePhase::Idle);
+    let running = source::is_running(s, entry);
 
     let mut article = col()
         .key("auto-detail-article")
         .role("article")
         .w_full()
         .gap(28.0)
-        .child(header(p, entry, context, failed, busy));
+        .child(header(p, entry, context, failed, busy, running));
 
     if failed {
         article = article.child(failure_card(s, p, entry, busy));
@@ -62,7 +63,7 @@ pub(super) fn inspector(s: &App, p: &Pal, entry: &Entry, context: &[String]) -> 
                 .flex_wrap()
                 .gap(8.0)
                 .center_y()
-                .child(text(relative_time(at, *s.now_ms)).font(BODY).color(p.muted))
+                .child(text(relative_time(at, s.now_minute_ms())).font(BODY).color(p.muted))
                 .child(text("·").font(BODY).color(p.faint))
                 .child(instant_with_zone(p, format_date(at), at, &info.tz, BODY))
         });
@@ -78,13 +79,19 @@ pub(super) fn inspector(s: &App, p: &Pal, entry: &Entry, context: &[String]) -> 
     article.child(footer_meta(s, p, entry))
 }
 
-fn header(p: &Pal, entry: &Entry, context: &[String], failed: bool, busy: bool) -> El {
+fn header(p: &Pal, entry: &Entry, context: &[String], failed: bool, busy: bool, running: bool) -> El {
     let info = &entry.row;
     let is_event = matches!(info.trigger, AutomationTrigger::Event { .. });
     let live = info.status == AutomationStatus::Active && is_event;
     let expired = info.status == AutomationStatus::Done && info.last_outcome == Some(AutomationOutcome::Expired);
 
-    let status_el = if failed {
+    let status_el = if running {
+        row()
+            .gap(6.0)
+            .center_y()
+            .child(rune_kit::Loader::new().size(12.0).build(&kit(p)))
+            .child(text(t!("automations.status.running")).font(BODY).color(p.text))
+    } else if failed {
         status_pill(p.danger, true, text(t!("automations.note.failed")).font(BODY).color(p.danger))
     } else if expired && let Some(at) = info.expires {
         let template = t!("automations.endedOn", date = SLOT);
@@ -146,15 +153,25 @@ fn header(p: &Pal, entry: &Entry, context: &[String], failed: bool, busy: bool) 
     let mut actions = row().key("auto-detail-actions").gap(8.0).center_y();
     // Event watches run only when their event arrives (`packages/app/src/automations/view.tsx`).
     if info.status == AutomationStatus::Active && !matches!(info.trigger, AutomationTrigger::Event { .. }) {
-        let target = entry.clone();
-        actions = actions.child(
-            button(t!("automations.action.runNow"), ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
-                .disabled(busy)
-                .on_press_tx(move |s: &mut App, tx: &mut Tx| source::mutate(s, &target, Operation::Run, tx))
-                .build(kit(p))
-                .key("auto-run-now"),
-        );
+        if running {
+            actions = actions.child(
+                button(t!("automations.action.running"), ButtonVariant::Loading)
+                    .control_size(ControlSize::Small)
+                    .leading(rune_kit::Loader::new().size(14.0).build(&kit(p)))
+                    .build(&kit(p))
+                    .key("auto-run-now"),
+            );
+        } else {
+            let target = entry.clone();
+            actions = actions.child(
+                button(t!("automations.action.runNow"), ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .disabled(busy)
+                    .on_press(move |s: &mut App, tx: &mut Tx| source::mutate(s, &target, Operation::Run, tx))
+                    .build(&kit(p))
+                    .key("auto-run-now"),
+            );
+        }
     }
     if info.status != AutomationStatus::Done {
         let paused = info.status == AutomationStatus::Paused;
@@ -165,8 +182,8 @@ fn header(p: &Pal, entry: &Entry, context: &[String], failed: bool, busy: bool) 
             button(label, ButtonVariant::Neutral)
                 .control_size(ControlSize::Small)
                 .disabled(busy)
-                .on_press_tx(move |s: &mut App, tx: &mut Tx| source::mutate(s, &target, op, tx))
-                .build(kit(p))
+                .on_press(move |s: &mut App, tx: &mut Tx| source::mutate(s, &target, op, tx))
+                .build(&kit(p))
                 .key("auto-pause-resume"),
         );
     }
@@ -175,11 +192,11 @@ fn header(p: &Pal, entry: &Entry, context: &[String], failed: bool, busy: bool) 
         button(t!("automations.delete.button"), ButtonVariant::Danger)
             .control_size(ControlSize::Small)
             .disabled(busy)
-            .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            .on_press(move |s: &mut App, tx: &mut Tx| {
                 tx.instant();
                 super::ask_delete(s, key.clone(), server.clone(), id.clone(), name.clone());
             })
-            .build(kit(p))
+            .build(&kit(p))
             .key("auto-delete"),
     );
 
@@ -219,7 +236,7 @@ fn failure_card(s: &App, p: &Pal, entry: &Entry, busy: bool) -> El {
         .center_y()
         .child(text(heading).font(BODY_MED).color(p.danger));
     if let Some(at) = info.last_run_at {
-        title_line = title_line.child(text(format!("· {}", relative_time(at, *s.now_ms))).font(BODY).color(p.muted));
+        title_line = title_line.child(text(format!("· {}", relative_time(at, s.now_minute_ms()))).font(BODY).color(p.muted));
     }
     let mut left = col().grow(1.0).shrink().min_w(0.0).gap(6.0).child(title_line);
     if let Some(out) = info.last_output.as_deref().map(str::trim_end).filter(|o| !o.is_empty()) {
@@ -232,8 +249,8 @@ fn failure_card(s: &App, p: &Pal, entry: &Entry, busy: bool) -> El {
     let mut btns = row().gap(8.0).center_y().child(
         button(t!("automations.action.fixInSession"), ButtonVariant::Neutral)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut App, tx: &mut Tx| super::fix_in_session(s, &fix_entry, tx))
-            .build(kit(p))
+            .on_press(move |s: &mut App, tx: &mut Tx| super::fix_in_session(s, &fix_entry, tx))
+            .build(&kit(p))
             .key("auto-fix-in-session"),
     );
     if info.status == AutomationStatus::Paused {
@@ -242,8 +259,8 @@ fn failure_card(s: &App, p: &Pal, entry: &Entry, busy: bool) -> El {
             button(t!("automations.action.resume"), ButtonVariant::Neutral)
                 .control_size(ControlSize::Small)
                 .disabled(busy)
-                .on_press_tx(move |s: &mut App, tx: &mut Tx| source::mutate(s, &resume_entry, Operation::Resume, tx))
-                .build(kit(p))
+                .on_press(move |s: &mut App, tx: &mut Tx| source::mutate(s, &resume_entry, Operation::Resume, tx))
+                .build(&kit(p))
                 .key("auto-failure-resume"),
         );
     }
@@ -297,7 +314,7 @@ fn footer_meta(s: &App, p: &Pal, entry: &Entry) -> El {
             .flex_wrap()
             .gap(4.0)
             .center_y()
-            .child(text(relative_time(at, *s.now_ms)).font(META).color(p.muted))
+            .child(text(relative_time(at, s.now_minute_ms())).font(META).color(p.muted))
             .child(text("·").font(META).color(p.faint))
             .child(instant_with_zone(p, format_date(at), at, &info.tz, META));
         rows = rows.child(field(p, t!("automations.nextRunLabel"), META, next_val));

@@ -9,6 +9,69 @@ use crate::plugin_host::icons::intern;
 use crate::plugin_host::{Life, Plugin, dormant, reload, toggle};
 use crate::view::UI_MED;
 
+/// Scoped plugin surface version for the inline Settings `rune::region_with` boundary.
+/// Tracks plugin lifecycle, settings pages/rows/tooltips, server auth actions on `Page::Servers`,
+/// and rounded VM memory / console counts only while `Page::Extensions` is open.
+pub(crate) fn settings_surfaces_version(app: &App) -> u64 {
+    use std::hash::{Hash, Hasher};
+    use crate::settings::pages::Page;
+
+    let plugins = rune::Tracked::untracked(&app.plugins);
+    let page = &app.kernel.slots.untracked(&crate::settings::SETTINGS_PAGES).page;
+    let on_extensions = matches!(page, Page::Extensions);
+    let on_servers = matches!(page, Page::Servers);
+    let mut h = std::hash::DefaultHasher::new();
+    (
+        crate::plugin_host::epoch(),
+        *app.appearance_state.reduced_motion,
+        rune::Tracked::version(&app.plugins),
+        super::tooltip::slot_version_any(app, &["page:", "page-actions:", "setting:", "server:"]),
+        crate::plugin_host::server_sources::version(),
+        on_extensions.then(crate::plugin_host::console::version),
+    )
+        .hash(&mut h);
+    for pl in &plugins.list {
+        let c = pl.half.contribs.borrow();
+        let has_settings = !c.settings_pages.is_empty() || !c.settings.is_empty() || !c.menu_items.is_empty();
+        drop(c);
+        (pl.half.id.as_ref(), pl.life.listed(), pl.running(), pl.life.label(), pl.life.why()).hash(&mut h);
+        if on_extensions {
+            pl.memory_bytes_split().hash(&mut h);
+        }
+        if has_settings || on_extensions || on_servers {
+            pl.half.surface_version(pl.script()).hash(&mut h);
+            for (key, deps) in pl.half.reads.borrow().iter() {
+                if key.starts_with("page:")
+                    || key.starts_with("page-actions:")
+                    || key.starts_with("setting:")
+                    || key.starts_with("server:")
+                {
+                    key.hash(&mut h);
+                    for dep in deps {
+                        super::surfaces::hash_dep_scoped(app, plugins, dep, &mut h);
+                        // Settings › Updates says how far a check someone waits on is.
+                        if matches!(dep, crate::plugin_host::cx::Dep::Updater) {
+                            crate::updater::progress_revision_untracked(app).hash(&mut h);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if on_servers {
+        for c in crate::plugin_host::contributed_servers(app) {
+            (
+                c.key.as_str(),
+                c.rec.state.as_str(),
+                crate::plugin_host::servers::authenticating(c.key.as_str()),
+                crate::plugin_host::servers::can_authenticate(c.key.as_str()),
+            )
+                .hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
 /// Settings › Plugins. Nothing when no plugin is installed.
 pub fn settings_section(s: &App, p: &Pal) -> Option<El> {
     let plugins = &s.plugins.list;
@@ -50,7 +113,7 @@ fn controls(p: &Pal, lp: &Plugin) -> El {
     let switchable = matches!(lp.life, Life::Running(_) | Life::Reloading(_) | Life::Disabled | Life::Errored { .. } | Life::AwaitingTrust | Life::Dormant);
     let toggle = switchable.then(|| {
         let id = id.clone();
-        crate::settings::switch(p, &format!("plugin-switch-{id}"), lp.life.listed()).on_press_tx(move |app: &mut App, tx: &mut Tx| toggle(app, &id, tx))
+        crate::settings::switch(p, &format!("plugin-switch-{id}"), lp.life.listed()).on_press(move |app: &mut App, tx: &mut Tx| toggle(app, &id, tx))
     });
     let inspect = {
         let id = id.clone();
@@ -66,7 +129,7 @@ fn controls(p: &Pal, lp: &Plugin) -> El {
             .border(0.5, p.border)
             .hover(p.hover)
             .press(p.pressed)
-            .on_press_tx(move |app: &mut App, tx: &mut Tx| {
+            .on_press(move |app: &mut App, tx: &mut Tx| {
                 super::inspector::open(app, id.clone(), tx);
             })
             .child(text(label).font(UI_MED).color(p.text))
@@ -84,9 +147,12 @@ fn controls(p: &Pal, lp: &Plugin) -> El {
             .border(0.5, p.border)
             .hover(p.hover)
             .press(p.pressed)
-            .on_press_tx(move |app: &mut App, tx: &mut Tx| {
+            .on_press(move |app: &mut App, tx: &mut Tx| {
                 tx.instant();
                 // A dormant one starts: what Reload gives a running one, its files' current setup.
+                if app.plugins.find(&id).is_some_and(|i| matches!(app.plugins.list[i].life, Life::Dormant)) {
+                    app.plugins.clear_model_badges(&id, None);
+                }
                 if dormant::wake(app, &id, dormant::Why::Use) {
                     return;
                 }
@@ -103,6 +169,9 @@ fn controls(p: &Pal, lp: &Plugin) -> El {
 fn plugin_rows(s: &App, p: &Pal, i: usize) -> Option<El> {
     let lp = &s.plugins.list[i];
     if !lp.running() {
+        if !lp.half.contribs.borrow().settings.is_empty() {
+            dormant::want_now(s, &lp.manifest.id);
+        }
         return None;
     }
     let rows = super::surfaces::setting_rows(s, p, i);

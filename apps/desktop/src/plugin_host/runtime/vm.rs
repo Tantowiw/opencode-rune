@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use rune::{TextStyle, Tx};
 use rune_psychoscript::bridge::{HostCtx, Val};
-use rune_psychoscript::{Data, Host, JsError, JsFn, JsObj, JsResult, LogLevel, ScriptOptions};
+use rune_psychoscript::{CompletionLimits, Data, Host, JsError, JsFn, JsObj, JsResult, LogLevel, ScriptOptions};
 
 pub use opencode_plugin_runtime::theme::palette;
 use opencode_plugin_runtime::theme::shadows;
@@ -84,6 +84,7 @@ pub fn options(half: Rc<Half>) -> ScriptOptions {
     let around_half = half.clone();
     let mut options = ScriptOptions::new()
         .with_ui(kind == Kind::Window)
+        .completion_limits(CompletionLimits::DEFAULT)
         .strict_props(strict_props)
         .palette(Rc::new(palette))
         .shadows(Rc::new(shadows))
@@ -136,6 +137,9 @@ fn start(ctx: &mut HostCtx<'_>, module: Val, vm: u64, kind: Kind) -> JsResult<()
     let fire = JsFn::pin(ctx, fire_val)
         .ok_or_else(|| JsError::runtime("failed to pin signal fire helper"))?;
     vmx.half.fire.borrow_mut().insert(vm, fire);
+    let async_count = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    vmx.half.in_flight_async.borrow_mut().insert(vm, async_count.clone());
+    opencode_plugin_runtime::js::install_async_tracker(ctx, async_count)?;
     *vmx.half.made.borrow_mut() = Some((vm, Contribs::default()));
     vmx.half.editors_made.set(0);
     let plugin_ctx = bridge::ctx::build(ctx, &vmx, &vmx.hot)?;
