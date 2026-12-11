@@ -50,7 +50,10 @@ pub fn run(dir: &str, now_ms: i64) -> Result<Usage, Failure> {
         return Err(Failure::Expired);
     }
     if status == 429 {
-        return Err(Failure::Other("Anthropic is limiting how often usage is read; it shows again in a few minutes".to_owned()));
+        // `Retry-After` in seconds when Anthropic names one, else a few minutes; never under a minute or over an hour.
+        let secs = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<i64>().ok());
+        let wait_ms = secs.map_or(super::LIMITED_MS, |s| s.saturating_mul(1000)).clamp(60_000, 3_600_000);
+        return Err(Failure::Limited { wait_ms });
     }
     if !(200..300).contains(&status) {
         return Err(Failure::Other(format!("Anthropic answered {status}")));

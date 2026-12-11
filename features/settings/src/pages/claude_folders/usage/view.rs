@@ -76,10 +76,15 @@ fn status(p: &Pal, now: i64, state: &State) -> El {
         State::Idle | State::Fetching { prev: None } => status_row(p, "status", "Loading usage…"),
         State::Fetching { prev: Some(_) } => faint("Updating…".to_owned()),
         State::Shown(Shown { at, .. }) => faint(updated(now, *at)),
-        State::Failed { why, prev, .. } => {
+        State::Failed { why, prev, at } => {
+            let at = *at;
             let words = match why {
                 Failure::NotSignedIn => "Not signed in".to_owned(),
                 Failure::Expired => EXPIRED.to_owned(),
+                Failure::Limited { wait_ms } => {
+                    let left = (at + wait_ms - now).max(0);
+                    format!("Anthropic is limiting how often usage is read; it reads again in {}", wait_words(left))
+                }
                 Failure::Other(message) => message.clone(),
             };
             let words = match prev {
@@ -89,6 +94,14 @@ fn status(p: &Pal, now: i64, state: &State) -> El {
             let color = if *why == Failure::NotSignedIn { p.muted } else { p.warning };
             text(words).key("status").role("status").font(SMALL).color(color).wrap()
         }
+    }
+}
+
+/// How long is left of a wait: `4 min`, or `under a minute`.
+fn wait_words(ms: i64) -> String {
+    match (ms + 59_999) / 60_000 {
+        0 | 1 => "under a minute".to_owned(),
+        n => format!("{n} min"),
     }
 }
 
