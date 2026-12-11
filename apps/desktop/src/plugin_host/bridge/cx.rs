@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use crate::App;
 
-pub use opencode_plugin_runtime::ui_nodes::{rendering, rendering_as};
+pub use opencode_plugin_runtime::ui_nodes::{rendering, rendering_surface};
 
 thread_local! {
     static APP: Cell<*const App> = const { Cell::new(std::ptr::null()) };
@@ -57,11 +57,20 @@ pub enum Request {
         panel: String,
         session: Option<String>,
         instance: Option<String>,
+        pane: Option<opencode_plugin_spec::ResolvedPanelPane>,
         background: bool,
         mode: Option<opencode_plugin_spec::OpenPanelMode>,
         instant: bool,
     },
-    TogglePanel { panel: String, session: Option<String>, instance: Option<String>, instant: bool },
+    TogglePanel {
+        panel: String,
+        session: Option<String>,
+        instance: Option<String>,
+        pane: Option<opencode_plugin_spec::ResolvedPanelPane>,
+        instant: bool,
+    },
+    SetPanelCompact { panel: String, compact: bool },
+    PerfControl(rune_perf_monitor::Control),
     ClosePanel { panel: String, instance: Option<String> },
     HidePanel { panel: String, session: Option<String>, instance: Option<String>, instant: bool },
     ResizeSide(f32),
@@ -181,20 +190,30 @@ pub fn take_asked(app: &mut App) -> Vec<(Rc<str>, Request)> {
 /// Drops queued requests for `plugin` when its VM stops or reloads, resolving any pending
 /// `PromptDialog` completers so coroutines do not hang or open modals after stop/reload.
 pub fn cancel_plugin_requests(app: &mut App, plugin: &str, only_prompts: bool) {
-    let mut queue = app.plugins.pending_requests.borrow_mut();
-    let drained = std::mem::take(&mut *queue);
-    for (owner, req) in drained {
-        let drop_it = owner.as_ref() == plugin
-            && (!only_prompts || matches!(req, Request::PromptDialog(_)));
-        if drop_it {
-            match req {
-                Request::PromptDialog(dialog_req) => dialog_req.cancel(),
-                Request::SaveFileAs { done, .. } => done.complete(rune_psychoscript::Data::Bool(false)),
-                _ => {}
-            }
-        } else {
-            queue.push((owner, req));
+    let emptied = {
+        let mut queue = app.plugins.pending_requests.borrow_mut();
+        if queue.is_empty() {
+            return;
         }
+        let drained = std::mem::take(&mut *queue);
+        for (owner, req) in drained {
+            let drop_it = owner.as_ref() == plugin
+                && (!only_prompts || matches!(req, Request::PromptDialog(_)));
+            if drop_it {
+                match req {
+                    Request::PromptDialog(dialog_req) => dialog_req.cancel(),
+                    Request::SaveFileAs { done, .. } => done.complete(rune_psychoscript::Data::Bool(false)),
+                    _ => {}
+                }
+            } else {
+                queue.push((owner, req));
+            }
+        }
+        queue.is_empty()
+    };
+    if emptied && !super::requests::is_draining() {
+        crate::plugin_host::services::composer_state::clear_in_flight(app);
+        crate::plugin_host::services::comments::clear_in_flight(app);
     }
 }
 
@@ -235,8 +254,13 @@ pub enum Dep {
     Dev(String),
     /// The console's lines.
     Console,
+    /// Per-window live performance monitor snapshot revision (`Diagnostics:Perf`).
+    Perf,
     /// A session's changes (`Diff`).
     Diff(String),
+    /// A rendered `ui.diffView` over session `sid` (kept separate from read-only `Diff.Files`
+    /// so `plugins/file` never pins `ReviewPane`'s `ClosedRelease` lifetime).
+    DiffView(String),
     /// Whether `Diff` draws split or unified (`Diff:Mode`).
     DiffMode,
     /// A session's changed file count and line totals (`DiffDocument:Totals`).
@@ -349,6 +373,7 @@ pub(crate) struct Answer {
 /// built every frame enters no VM.
 pub fn answer(app: &App, asked: (Option<u64>, u64, u64), key: String, ask: impl FnOnce() -> rune_psychoscript::Data) -> rune_psychoscript::Data {
     let hit = app.plugins.command_answers.borrow().get(&key).filter(|a| a.asked == asked && stamp(app, &a.reads) == a.read).map(|a| a.value.clone());
+    crate::plugin_host::ui::dep_stamps::lookup(hit.is_some());
     if let Some(value) = hit {
         return value;
     }
@@ -358,10 +383,13 @@ pub fn answer(app: &App, asked: (Option<u64>, u64, u64), key: String, ask: impl 
     value
 }
 
-/// A hash of what `deps` read now: equal while none of them changed.
+/// A hash of what `deps` read now: equal while none of them changed. Opt-in
+/// `ui::dep_stamps` measures each dep per caller (`#[track_caller]`).
+#[track_caller]
 pub fn stamp(app: &App, deps: &[Dep]) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     for dep in deps {
+        let _probe = crate::plugin_host::ui::dep_stamps::probe(dep);
         crate::plugin_host::services::dep_version(app, dep).hash(&mut h);
     }
     h.finish()

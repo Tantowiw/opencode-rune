@@ -17,15 +17,15 @@ const TITLE: TextStyle = TextStyle::new(13.0, 500.0).lh(16.0);
 
 /// Localized OS window title for the popped-out Settings window (`shell.tsx:99`).
 pub(crate) fn window_title() -> String {
-    format!("{} \u{00b7} OpenCode", t!("sidebar.settings"))
+    [t!("sidebar.settings"), " \u{00b7} OpenCode"].concat()
 }
 
 /// Dedicated Settings window layout (`SettingsWindowShell`).
 pub(super) fn shell(s: &App, cx: &mut Cx<App>) -> El {
-    let p = pal(s.dark(cx));
+    let p = &pal(s.dark(cx));
     cx.time_scale(crate::knobs::time_scale(s));
     cx.reduced_motion(*s.appearance_state.reduced_motion);
-    let zoom = (*s.zoom).clamp(0.25, 4.0);
+    let zoom = s.effective_zoom_for(cx.system_text_scale()).clamp(0.25, 4.0);
     let mac = cfg!(target_os = "macos");
     let custom_titlebar = mac || chrome().caption_row;
     let titlebar = custom_titlebar.then(|| {
@@ -56,8 +56,16 @@ pub(super) fn shell(s: &App, cx: &mut Cx<App>) -> El {
                 .child(label)
         }
     });
-    let settings_sz = cx.layout_size("panel").map_or((0.0, 0.0), |[w, h]| (w, h));
+    let bar_h = if !custom_titlebar {
+        0.0
+    } else if mac {
+        MAC_TITLEBAR_H / zoom
+    } else {
+        titlebar_height(zoom) / zoom
+    };
     let top_inset = if custom_titlebar { 0.0 } else { 8.0 };
+    let (bottom, right) = super::resolve_window_slots(s, p, cx, false, top_inset, 0.0, bar_h);
+    let settings_sz = cx.layout_size("panel").map_or((0.0, 0.0), |[w, h]| (w, h));
     let panel = col()
         .key("panel")
         .role("main")
@@ -69,24 +77,36 @@ pub(super) fn shell(s: &App, cx: &mut Cx<App>) -> El {
         .fill(p.bg_base)
         .elevate(p.raised)
         .clip_soft(0.0)
-        .child(crate::settings::page(s, p, settings_sz));
-    col()
-        .key("window-column")
+        .child(super::settings_region(s, p, settings_sz));
+    // Same unconditional tree shape as `shell()`: toggling `window.right` or `window.bottom`
+    // never moves `window-main` under a new element path or resets scroll positions.
+    // `window-main` MUST omit `.w_full()` inside the flex row so `plugin-window-right` fits.
+    let body = row()
+        .key("window-body")
         .w_full()
-        .h_full()
-        .fill(p.bg_deep)
-        .children(titlebar)
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
         .child(
             col()
                 .key("window-main")
-                .w_full()
                 .grow(1.0)
                 .shrink()
-                .min_h(0.0)
+                .min_w(0.0)
+                .h_full()
                 .pl(8.0)
                 .pt(top_inset)
                 .pr(8.0)
                 .pb(8.0)
                 .child(panel),
         )
+        .children(right.elements);
+    col()
+        .key("window-column")
+        .w_full()
+        .h_full()
+        .fill(p.bg_deep)
+        .children(titlebar)
+        .child(body)
+        .children(bottom.elements)
 }

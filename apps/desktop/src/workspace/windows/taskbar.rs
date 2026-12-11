@@ -17,7 +17,11 @@
 //!   that ends, never during Focus Assist (Rune), and it stops when the request is answered
 //!   anywhere.
 
-use rune::{TaskbarProgress, WindowHandle};
+use std::cell::Cell;
+
+use opencode_kit::model::{Pending, SessionInfo};
+use rune::{TaskbarProgress, Tracked, WindowHandle};
+use rustc_hash::FxHashSet;
 
 use crate::{App, TabStatus};
 
@@ -120,16 +124,85 @@ impl Taskbar {
     }
 }
 
+/// Monotonic input stamp covering every value read by `App::taskbar_summary`.
+/// When identical to the last polled stamp, `summary` is unchanged so `Taskbar::step` is a no-op
+/// (`focused`/`announced` only matter when `summary.waiting` increases; focus clearing is handled
+/// by `App::taskbar_focused`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TaskbarStamp {
+    tabs: u64,
+    checkout: u64,
+    sessions: (u64, u64),
+    requests: u64,
+    pending: u64,
+    running: u64,
+    inboxes: u64,
+    permission_sent: u64,
+    settings: u64,
+    projects: u64,
+    menus: u64,
+    unread_gen: u64,
+    prefs_gen: u64,
+    plugin_badge: u32,
+}
+
+static TASKBAR_STAMP: opencode_kernel::Slot<Cell<Option<TaskbarStamp>>> = opencode_kernel::Slot::new();
+
 impl App {
     /// Every session tab in the window, on any server, as their avatars mark them: Desktop's
     /// `useWindowTabActivity` (opencode#65317) reads each tab on its own server. A tab on a server
     /// the window isn't checked out on counts as its mark was when the window last read it there.
     fn taskbar_summary(&self) -> Summary {
         let server = crate::servers::runtime::active(self);
-        let mut sum = self.tabs.iter().filter(|t| !t.is_draft()).fold(Summary::default(), |mut sum, t| {
+        let tabs = Tracked::untracked(&self.tabs);
+        let has_active_tabs = tabs.iter().any(|t| !t.is_draft() && t.server == *server);
+        let mut attention_roots: FxHashSet<&str> = FxHashSet::default();
+        let mut busy_roots: FxHashSet<&str> = FxHashSet::default();
+        if has_active_tabs {
+            let requests = Tracked::untracked(&self.requests);
+            let pending = Tracked::untracked(&self.pending);
+            if !requests.is_empty() {
+                let permission_sent = self.kernel.slots.untracked(&crate::permission::PERMISSION_SENT);
+                for (session, id) in requests {
+                    let (form, required) = match pending.iter().find(|p| p.id() == id) {
+                        Some(Pending::Form { .. }) => (true, false),
+                        Some(Pending::Permission { required, .. }) => (false, *required),
+                        None => (!id.starts_with("per"), false),
+                    };
+                    if !form && (permission_sent.busy(id) || (self.auto_accepts(session) && !required)) {
+                        continue;
+                    }
+                    attention_roots.insert(self.root_of(session));
+                }
+            }
+            for id in Tracked::untracked(&self.running) {
+                busy_roots.insert(self.root_of(id));
+            }
+            for (id, inbox) in Tracked::untracked(&self.inboxes) {
+                if !inbox.items.is_empty() || inbox.compaction.is_some() {
+                    busy_roots.insert(self.root_of(id));
+                }
+            }
+            for p in pending {
+                if matches!(p, Pending::Permission { .. }) {
+                    busy_roots.insert(self.root_of(p.session()));
+                }
+            }
+        }
+        let mut sum = tabs.iter().filter(|t| !t.is_draft()).fold(Summary::default(), |mut sum, t| {
             let (mut attention, mut unread, busy, failed) = if t.server == *server {
-                let marks = self.marks(&t.id);
-                (marks.attention, marks.unread, marks.busy, self.session(&t.id).is_some_and(|s| s.outcome.as_deref() == Some("failed")))
+                let attention = attention_roots.contains(t.id.as_str());
+                let busy = !attention && busy_roots.contains(t.id.as_str());
+                let (unread, failed) = if attention || busy {
+                    (attention, false)
+                } else {
+                    let info = self.session_untracked(&t.id);
+                    let unread = info.is_some_and(SessionInfo::unread)
+                        || crate::session_menu::unread::manual(self, server, &t.id);
+                    let failed = info.is_some_and(|s| s.outcome_str() == Some("failed"));
+                    (unread, failed)
+                };
+                (attention, unread, busy, failed)
             } else {
                 match self.checkout.snap(&t.server, &t.id) {
                     Some(TabStatus::Busy) => (false, false, true, false),
@@ -154,18 +227,55 @@ impl App {
         sum
     }
 
+    fn taskbar_stamp(&self) -> TaskbarStamp {
+        TaskbarStamp {
+            tabs: Tracked::version(&self.tabs),
+            checkout: self.checkout.version(),
+            // `taskbar_summary` never reads `SessionInfo.cost`, so pure cost ticks keep the stamp warm.
+            sessions: crate::session_cost::sessions_structural_version(self),
+            requests: Tracked::version(&self.requests),
+            pending: Tracked::version(&self.pending),
+            running: Tracked::version(&self.running),
+            inboxes: Tracked::version(&self.inboxes),
+            permission_sent: self.kernel.slots.version(&crate::permission::PERMISSION_SENT),
+            settings: Tracked::version(&self.settings),
+            projects: Tracked::version(&self.projects),
+            menus: self.kernel.slots.version(&crate::session_menu::MENUS),
+            unread_gen: crate::session_menu::unread::current_generation(),
+            prefs_gen: crate::session_menu::preferences::current_generation(),
+            plugin_badge: crate::plugin_host::services::app_meta::plugin_badge_count(),
+        }
+    }
+
     /// `poll`: steps the window's taskbar machine and shows what it says.
     pub(crate) fn poll_taskbar(&mut self) {
         // Nothing before the first frame: a launch costs the taskbar nothing.
         if !matches!(self.checkout.boot, crate::servers::runtime::Boot::Ready) {
             return;
         }
+        let stamp = self.taskbar_stamp();
+        if self.kernel.slots.try_untracked(&TASKBAR_STAMP).and_then(Cell::get) == Some(stamp) {
+            return;
+        }
         let Some(handle) = super::handle(&self.window.id) else { return };
-        let k = self.settings.notify;
-        let announced = k.permissions && k.questions && crate::notifications::shows(self);
-        let focused = super::app_focused(self);
-        let event = Event::Polled { summary: self.taskbar_summary(), focused, announced };
+        let summary = self.taskbar_summary();
+        let before_waiting = match self.window.taskbar {
+            Taskbar::Blank => 0,
+            Taskbar::Showing { summary, .. } => summary.waiting,
+        };
+        let (focused, announced) = if summary.waiting > before_waiting {
+            let k = self.settings.notify;
+            (super::app_focused(self), k.permissions && k.questions && crate::notifications::shows(self))
+        } else {
+            (false, false)
+        };
+        let event = Event::Polled { summary, focused, announced };
         self.step_taskbar(&handle, event);
+        if let Some(cell) = self.kernel.slots.try_untracked(&TASKBAR_STAMP) {
+            cell.set(Some(stamp));
+        } else {
+            self.kernel.slots.get_or_default(&TASKBAR_STAMP).set(Some(stamp));
+        }
     }
 
     /// The window came to the front.

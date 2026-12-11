@@ -1,6 +1,6 @@
 // Desktop's built-in Updater plugin (`packages/gui-plugins/src/updater`, `renderer.tsx`): the
 // Update pill in the titlebar or the sidebar's footer while an update is ready or installing,
-// Preferences > Updates (Release notes, Check for updates), the hidden Check for Updates…
+// Preferences > Updates (Release notes, Check for updates), the palette's Check for Updates…
 // command, and the checking, up-to-date, Update Ready, Update Available and Request failed
 // toasts of a check the user asked for (`actions.tsx`), Settings > What's new in builds that
 // carry their notes, and What's New after an update. The host's updater does the work
@@ -8,9 +8,18 @@
 
 const plugin = require("@opencode/plugin");
 const machine = require("./machine");
-const action = require("./action");
-const whatsnew = require("./whatsnew");
-const view = require("./view");
+let _action = null;
+function getAction() {
+    return _action || (_action = require("./action.js"));
+}
+let _whatsnew = null;
+function getWhatsNew() {
+    return _whatsnew || (_whatsnew = require("./whatsnew.js"));
+}
+let _view = null;
+function getView() {
+    return _view || (_view = require("./view.js"));
+}
 
 module.exports = plugin.defineWindow((ctx) => {
     const I18n = ctx.GetService("I18n");
@@ -23,7 +32,9 @@ module.exports = plugin.defineWindow((ctx) => {
     const Http = ctx.GetService("Http");
     const Images = ctx.GetService("Images");
     const Theme = ctx.GetService("Theme");
+    const Commands = ctx.GetService("Commands");
     const releaseNotes = Store.Value("releaseNotes", { enabled: true });
+    const autoCheck = Store.Value("autoCheck", { enabled: true });
     const installOnQuit = Store.Value("installOnQuit", { enabled: false });
     const seen = Store.Value("seen", {});
     const changed = ctx.CreateSignal();
@@ -32,6 +43,14 @@ module.exports = plugin.defineWindow((ctx) => {
     // Settings › Updates never throw on null dereference.
     function asObject(value) {
         return value !== null && typeof value === "object" && !Array.isArray(value) ? value : {};
+    }
+
+    function boolPref(value, fallback) {
+        if (typeof value === "boolean") {
+            return value;
+        }
+        const obj = asObject(value);
+        return typeof obj.enabled === "boolean" ? obj.enabled : fallback;
     }
 
     let windowState = machine.initial;
@@ -166,7 +185,7 @@ module.exports = plugin.defineWindow((ctx) => {
             }
             return {
                 label: I18n.T("status.label"),
-                title: I18n.T(action(state, windowState).label),
+                title: I18n.T(getAction()(state, windowState).label),
                 busy: phase === "installing",
             };
         },
@@ -176,11 +195,51 @@ module.exports = plugin.defineWindow((ctx) => {
     });
 
     const isDesktop = App.Platform !== "web";
+    // Linux builds open external package download links via xdg-open and never stage in-app updates.
+    const supportsInstallOnQuit = App.Platform === "macos" || App.Platform === "windows";
     const settingsEntries = [{ id: "settings-release-notes", title: I18n.T("releaseNotes.title") }];
     if (isDesktop) {
+        settingsEntries.push({ id: "settings-auto-check", title: I18n.T("autoCheck.title") });
+    }
+    if (supportsInstallOnQuit) {
         settingsEntries.push({ id: "settings-install-on-quit", title: I18n.T("installOnQuit.title") });
     }
     settingsEntries.push({ id: "settings-check-updates", title: I18n.T("check.title") });
+
+    // A check or download under way, in words for the Check for updates row: the step, the bytes
+    // and the percent, as the host's progress toast says them. `null` when nothing runs.
+    function progressLine(state) {
+        if (!state) {
+            return null;
+        }
+        if (state.phase === "checking") {
+            return I18n.T("toast.checking");
+        }
+        // Behind a ready update, a newer release stages: name that one.
+        const staging = state.stagingVersion || state.version || "";
+        const stage = state.stage;
+        if (!stage) {
+            return state.phase === "downloading"
+                ? I18n.T("toast.downloading.title", { version: staging })
+                : null;
+        }
+        const percent = state.progress != null ? Math.floor(state.progress * 100) : null;
+        if (stage === "downloading" && state.totalBytes) {
+            const mb = (bytes) => (bytes / 1000000).toFixed(1);
+            const line = I18n.T("toast.downloading.description", {
+                done: mb(state.bytesDownloaded || 0),
+                total: mb(state.totalBytes),
+                percent: percent || 0,
+            });
+            return `${I18n.T("toast.downloading.title", { version: staging })} ${line}`;
+        }
+        if (stage === "patching" || stage === "unpacking") {
+            return percent != null
+                ? `${I18n.T("toast.applying.title")} ${percent}%`
+                : I18n.T("toast.applying.title");
+        }
+        return stage === "verifying" ? I18n.T("toast.verifying.title") : null;
+    }
 
     ctx.AddSettingsPage({
         id: "updates",
@@ -189,31 +248,49 @@ module.exports = plugin.defineWindow((ctx) => {
         entries: settingsEntries,
         render(v) {
             const state = Updater.State();
-            const current = action(state, windowState);
+            const current = getAction()(state, windowState);
+            const line = progressLine(state);
+            const busy = state != null && (state.phase === "checking" || state.phase === "downloading" || state.phase === "installing");
+            const bar = state != null && state.stage != null && state.progress != null ? state.progress : null;
             const enabled = asObject(releaseNotes.Get()).enabled !== false;
             const updaterDisabled = state == null || state.phase === "disabled";
+            const installOnQuitDisabled = updaterDisabled || state.phase === "download-required";
+            const autoCheckOn = boolPref(autoCheck.Get(), true);
             const quitOn = asObject(installOnQuit.Get()).enabled === true;
             return v.Memo(
                 "updates",
-                `${current.label}:${current.description || ""}:${current.run || ""}:${enabled}:${updaterDisabled}:${quitOn}:${changed.Version()}:${I18n.Locale().id}`,
+                `${current.label}:${current.description || ""}:${current.run || ""}:${enabled}:${updaterDisabled}:${installOnQuitDisabled}:${autoCheckOn}:${quitOn}:${changed.Version()}:${I18n.Locale().id}:${line || ""}:${busy}:${bar}`,
                 () =>
-                    view.section(I18n, v, {
+                    getView().section(I18n, v, {
                         releaseNotes: enabled,
-                        showInstallOnQuit: isDesktop,
+                        showAutoCheck: isDesktop,
+                        showInstallOnQuit: supportsInstallOnQuit,
+                        autoCheck: autoCheckOn,
+                        autoCheckDisabled: updaterDisabled,
                         installOnQuit: quitOn,
-                        installOnQuitDisabled: updaterDisabled,
+                        installOnQuitDisabled,
                         label: current.label,
                         description: current.description,
+                        progressLine: line,
+                        busy,
+                        progress: bar,
                         // Disabled while the action runs, or with no updater in this build.
                         enabled: current.run != null && state != null,
                         toggle(on) {
                             releaseNotes.Set({ enabled: on });
                         },
+                        toggleAutoCheck(on) {
+                            autoCheck.Set({ enabled: on });
+                        },
                         toggleInstallOnQuit(on) {
                             installOnQuit.Set({ enabled: on });
                         },
                         run() {
-                            const run = action(Updater.State(), windowState).run;
+                            const run = getAction()(Updater.State(), windowState).run;
+                            // The host runs a check with its own progress toast, as the app menu's.
+                            if (run === "check" && Commands.Run("updater.check")) {
+                                return;
+                            }
                             if (run) {
                                 act(run);
                             }
@@ -223,10 +300,10 @@ module.exports = plugin.defineWindow((ctx) => {
         },
     });
 
+    // In the palette too: the host runs it, with its progress toast (`Commands.Run`).
     ctx.AddCommand({
         id: "check",
         title: I18n.T("menu.check"),
-        hidden: true,
         run() {
             act("check");
         },
@@ -275,7 +352,7 @@ module.exports = plugin.defineWindow((ctx) => {
                       : "";
             const dark = Theme.IsDark();
             return v.Memo("release-dialog", `${highlightIndex}:${picture}:${dark}:${I18n.Locale().id}`, () =>
-                view.highlights(I18n, v, {
+                getView().highlights(I18n, v, {
                     highlights,
                     index: highlightIndex,
                     dark,
@@ -295,13 +372,26 @@ module.exports = plugin.defineWindow((ctx) => {
         },
     });
 
-    // What's New after an update (`whats-new-machine.ts`).
+    // What's New after an update (`whats-new-machine.ts`). Skip loading `whatsnew.js` on
+    // unchanged versions, first runs, and disabled release notes (same transition as `whatsnew.init`).
     const previous = asObject(seen.Get());
-    let [whatsState, startEffects] = whatsnew.init({
-        version: App.Version,
-        previousVersion: typeof previous.version === "string" ? previous.version : null,
-        enabled: asObject(releaseNotes.Get()).enabled !== false,
-    });
+    const previousVersion = typeof previous.version === "string" ? previous.version : null;
+    const notesEnabled = asObject(releaseNotes.Get()).enabled !== false;
+    let whatsState;
+    let startEffects;
+    if (!App.Version || previousVersion === App.Version) {
+        whatsState = { status: "done" };
+        startEffects = [];
+    } else if (!previousVersion || !notesEnabled) {
+        whatsState = { status: "done" };
+        startEffects = [{ type: "mark-seen", version: App.Version }];
+    } else {
+        [whatsState, startEffects] = getWhatsNew().init({
+            version: App.Version,
+            previousVersion,
+            enabled: notesEnabled,
+        });
+    }
     let timer = null;
 
     function runWhatsNew(effect) {
@@ -322,8 +412,9 @@ module.exports = plugin.defineWindow((ctx) => {
             });
             task.spawn(async () => {
                 try {
+                    const wn = getWhatsNew();
                     const res = await Http.FetchAsync({
-                        url: whatsnew.CHANGELOG_URL,
+                        url: wn.CHANGELOG_URL,
                         headers: { Accept: "application/json" },
                         timeout: effect.timeout,
                     });
@@ -334,7 +425,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     dispatchWhatsNew({
                         type: "loaded",
                         content: {
-                            highlights: whatsnew.highlights(res.json, effect.version, effect.previousVersion),
+                            highlights: wn.highlights(res.json, effect.version, effect.previousVersion),
                         },
                     });
                 } catch (_err) {
@@ -345,7 +436,10 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     function dispatchWhatsNew(event) {
-        const [next, effects] = whatsnew.transition(whatsState, event);
+        if (whatsState.status === "done") {
+            return;
+        }
+        const [next, effects] = getWhatsNew().transition(whatsState, event);
         whatsState = next;
         for (const effect of effects) {
             runWhatsNew(effect);

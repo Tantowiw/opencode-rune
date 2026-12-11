@@ -55,6 +55,7 @@ impl Compaction {
         if ty == "session.compaction.failed" {
             self.status = CompactionStatus::Failed;
             self.error = Some((s(&d["error"]["type"]), s(&d["error"]["message"])));
+            super::shrink_string_slack(&mut self.summary);
         } else {
             self.status = CompactionStatus::Completed;
             self.summary = s(&d["text"]);
@@ -113,15 +114,4 @@ fn settled_already(messages: &[Message], ty: &str, d: &Value) -> bool {
 /// client stamps on) with `msg_` for `evt_`.
 fn event_message_id(d: &Value, now: i64) -> String {
     d["eventID"].as_str().map_or_else(|| format!("msg_compaction_{now}"), |e| format!("msg_{}", e.strip_prefix("evt_").unwrap_or(e)))
-}
-
-/// Whether `/api/config`'s documents enable `compaction.background`: the last document with an
-/// explicit boolean wins, defaulting to `true` (`packages/schema/src/config/compaction.ts:16-21`).
-pub fn background_compaction(v: &Value) -> bool {
-    let Some(list) = v.as_array().or_else(|| v["data"].as_array()) else { return true };
-    list.iter()
-        .rev()
-        .filter(|e| e["type"] == "document")
-        .find_map(|e| e["info"]["compaction"]["background"].as_bool())
-        .unwrap_or(true)
 }

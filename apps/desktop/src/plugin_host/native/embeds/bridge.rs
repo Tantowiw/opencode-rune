@@ -11,9 +11,7 @@ use std::time::Duration;
 use base64::Engine as _;
 #[cfg(not(target_arch = "wasm32"))]
 use opencode_plugin_runtime::js::json_to_data;
-use opencode_plugin_runtime::js::{
-    Completer, Data, DirectArgs, HostCtx, JsResult, Val, arg_i64, arg_str,
-};
+use opencode_plugin_runtime::js::{Completer, Data, HostCtx, JsResult, Val, arg_i64};
 use opencode_plugin_spec::ColorSpec;
 #[cfg(not(target_arch = "wasm32"))]
 use rune::time::Instant;
@@ -61,25 +59,14 @@ const MAX_CAPTURE_PIXEL_BYTES: usize = 64 * 1024 * 1024;
 #[cfg(not(target_arch = "wasm32"))]
 const MSG_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Resolves an embed's optional `ColorSpec` into a `rune::Color` for the active color scheme.
+/// Resolves an embed's optional `ColorSpec` into a linear `rune::Color` for the active color scheme.
 pub fn resolve_bg_color(spec: ColorSpec, dark: bool) -> rune::Color {
     match spec {
         ColorSpec::Token(tok) => {
             crate::plugin_host::vm::palette(tok.as_str(), dark).unwrap_or_else(|| crate::palette::pal(dark).bg_base)
         }
-        ColorSpec::Rgba([r, g, b, a]) => rune::Color {
-            r: f32::from(r) / 255.0,
-            g: f32::from(g) / 255.0,
-            b: f32::from(b) / 255.0,
-            a: f32::from(a) / 255.0,
-        },
+        ColorSpec::Rgba(rgba) => opencode_plugin_runtime::theme::srgb_rgba8(rgba),
     }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn color_to_css(c: rune::Color) -> String {
-    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    format!("#{:02x}{:02x}{:02x}{:02x}", byte(c.r), byte(c.g), byte(c.b), byte(c.a))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -94,34 +81,54 @@ fn eval_fire_and_forget(app: &mut App, tab_id: u64, expr: String) {
 /// Injects or updates a scoped `<style data-opencode-embed-css="...">` tag inside embed tab `tab_id`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn dispatch_insert_css(app: &mut App, tab_id: u64, css_key: &str, css: &str) {
-    let (Ok(key_js), Ok(css_js)) = (serde_json::to_string(css_key), serde_json::to_string(css)) else {
-        return;
-    };
-    let expr = format!(
-        "(() => {{            const k = {key_js};            const css = {css_js};            let el = null;            for (const n of document.querySelectorAll('style[data-opencode-embed-css]')) {{                if (n.getAttribute('data-opencode-embed-css') === k) {{ el = n; break; }}            }}            if (!el) {{                el = document.createElement('style');                el.setAttribute('data-opencode-embed-css', k);                (document.head || document.documentElement).appendChild(el);            }}            el.textContent = css;            return true;        }})()"
+    const PREFIX: &[u8] = b"(() => {            const k = ";
+    const MID: &[u8] = b";            const css = ";
+    const SUFFIX: &[u8] = b";            let el = null;            for (const n of document.querySelectorAll('style[data-opencode-embed-css]')) {                if (n.getAttribute('data-opencode-embed-css') === k) { el = n; break; }            }            if (!el) {                el = document.createElement('style');                el.setAttribute('data-opencode-embed-css', k);                (document.head || document.documentElement).appendChild(el);            }            el.textContent = css;            return true;        })()";
+    let mut buf = Vec::with_capacity(
+        PREFIX.len() + MID.len() + SUFFIX.len() + css_key.len() + css.len() + 16,
     );
+    buf.extend_from_slice(PREFIX);
+    if serde_json::to_writer(&mut buf, css_key).is_err() {
+        return;
+    }
+    buf.extend_from_slice(MID);
+    if serde_json::to_writer(&mut buf, css).is_err() {
+        return;
+    }
+    buf.extend_from_slice(SUFFIX);
+    let Ok(expr) = String::from_utf8(buf) else { return };
     eval_fire_and_forget(app, tab_id, expr);
 }
 
 /// Removes a previously injected `<style data-opencode-embed-css="...">` tag from embed tab `tab_id`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn dispatch_remove_css(app: &mut App, tab_id: u64, css_key: &str) {
-    let Ok(key_js) = serde_json::to_string(css_key) else { return };
-    let expr = format!(
-        "(() => {{            const k = {key_js};            for (const n of document.querySelectorAll('style[data-opencode-embed-css]')) {{                if (n.getAttribute('data-opencode-embed-css') === k) n.remove();            }}            return true;        }})()"
-    );
+    const PREFIX: &[u8] = b"(() => {            const k = ";
+    const SUFFIX: &[u8] = b";            for (const n of document.querySelectorAll('style[data-opencode-embed-css]')) {                if (n.getAttribute('data-opencode-embed-css') === k) n.remove();            }            return true;        })()";
+    let mut buf = Vec::with_capacity(PREFIX.len() + SUFFIX.len() + css_key.len() + 8);
+    buf.extend_from_slice(PREFIX);
+    if serde_json::to_writer(&mut buf, css_key).is_err() {
+        return;
+    }
+    buf.extend_from_slice(SUFFIX);
+    let Ok(expr) = String::from_utf8(buf) else { return };
     eval_fire_and_forget(app, tab_id, expr);
 }
 
 /// Applies `opts.backgroundColor` to the embed document root to prevent Chromium's default white canvas.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn dispatch_background_color(app: &mut App, tab_id: u64, color: ColorSpec) {
+    const PREFIX: &[u8] = b"(() => {            const bg = ";
+    const SUFFIX: &[u8] = b";            if (document.documentElement && !document.documentElement.style.backgroundColor) {                document.documentElement.style.backgroundColor = bg;            }            return true;        })()";
     let dark = app.plugins.dark.get();
-    let css = color_to_css(resolve_bg_color(color, dark));
-    let Ok(css_js) = serde_json::to_string(&css) else { return };
-    let expr = format!(
-        "(() => {{            const bg = {css_js};            if (document.documentElement && !document.documentElement.style.backgroundColor) {{                document.documentElement.style.backgroundColor = bg;            }}            return true;        }})()"
-    );
+    let css = resolve_bg_color(color, dark).hex();
+    let mut buf = Vec::with_capacity(PREFIX.len() + SUFFIX.len() + css.len() + 4);
+    buf.extend_from_slice(PREFIX);
+    if serde_json::to_writer(&mut buf, &css).is_err() {
+        return;
+    }
+    buf.extend_from_slice(SUFFIX);
+    let Ok(expr) = String::from_utf8(buf) else { return };
     eval_fire_and_forget(app, tab_id, expr);
 }
 
@@ -376,15 +383,17 @@ pub fn build_message_signal(
 
 /// Drains all inbound `Embeds.Message` payloads queued for delivery to plugin VMs.
 pub fn take_messages(app: &mut App) -> Vec<(std::rc::Rc<str>, Option<u64>, String, Data)> {
+    if app.kernel.slots.untracked(&super::machine::EMBEDS).inbound_messages.is_empty() {
+        return Vec::new();
+    }
     std::mem::take(&mut app.kernel.slots.get_mut(&super::machine::EMBEDS).inbound_messages)
 }
 
 /// Async handler for `Embeds.CaptureAsync(id) -> ImageId?`.
-pub fn capture_async(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>, done: Completer) -> JsResult<()> {
-    let embed_id = arg_str(ctx, args, 0)?;
+pub fn capture_async(ctx: &mut HostCtx<'_>, embed_id: String, done: Completer) -> JsResult<()> {
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = embed_id;
+        let _ = (ctx, embed_id);
         done.complete(Data::Nil);
         Ok(())
     }
@@ -437,6 +446,28 @@ pub fn capture_async(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>, done: Complete
     }
 }
 
+/// Ensures a `CaptureAsync` completer resolves to `Nil` if the worker or callback drops early.
+#[cfg(not(target_arch = "wasm32"))]
+struct CaptureCompleter(Option<Completer>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CaptureCompleter {
+    fn complete(mut self, value: Data) {
+        if let Some(done) = self.0.take() {
+            done.complete(value);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for CaptureCompleter {
+    fn drop(&mut self) {
+        if let Some(done) = self.0.take() {
+            done.complete(Data::Nil);
+        }
+    }
+}
+
 /// Finishes an in-flight `Embeds:CaptureAsync` CDP screenshot reply, validating liveness and
 /// decoded pixel bounds before storing in the plugin's `Images` store.
 #[cfg(not(target_arch = "wasm32"))]
@@ -456,11 +487,11 @@ pub fn finish_capture(
         done.complete(Data::Nil);
         return;
     }
-    let Ok(val) = reply else {
+    let Ok(mut val) = reply else {
         done.complete(Data::Nil);
         return;
     };
-    let Some(b64) = val.get("data").and_then(serde_json::Value::as_str) else {
+    let Some(serde_json::Value::String(b64)) = val.as_object_mut().and_then(|m| m.remove("data")) else {
         done.complete(Data::Nil);
         return;
     };
@@ -468,20 +499,30 @@ pub fn finish_capture(
         done.complete(Data::Nil);
         return;
     }
-    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) else {
-        done.complete(Data::Nil);
-        return;
-    };
-    if bytes.is_empty() || bytes.len() > MAX_CAPTURE_DECODED_BYTES || !has_valid_png_dimensions(&bytes) {
-        done.complete(Data::Nil);
-        return;
-    }
-    let img_id = app.plugins.shared.images.borrow_mut().add_with_vm(plugin_id, vm_id, &bytes, 0, 0);
-    if img_id != 0 {
-        done.complete(Data::Integer(i64::from(img_id)));
-    } else {
-        done.complete(Data::Nil);
-    }
+    let plugin_id = plugin_id.to_string();
+    let deliver = app.deliverer();
+    let mut done = CaptureCompleter(Some(done));
+    crate::plugin_host::tasks::run(move || {
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) else {
+            return;
+        };
+        if bytes.is_empty() || bytes.len() > MAX_CAPTURE_DECODED_BYTES || !has_valid_png_dimensions(&bytes) {
+            return;
+        }
+        let handoff = CaptureCompleter(done.0.take());
+        deliver(Box::new(move |app: &mut App, _tx: &mut Tx| {
+            let live = app.plugins.list.iter().any(|pl| {
+                &*pl.half.id == plugin_id.as_str()
+                    && pl.running()
+                    && pl.script().and_then(|sc| sc.vm_id()) == vm_id
+            });
+            if !live {
+                return;
+            }
+            let img_id = app.plugins.shared.images.borrow_mut().add_with_vm(&plugin_id, vm_id, &bytes, 0, 0);
+            handoff.complete(if img_id != 0 { Data::Integer(i64::from(img_id)) } else { Data::Nil });
+        }));
+    });
 }
 
 /// Inspects a PNG IHDR header to ensure dimensions stay within atlas and pixel-byte caps.

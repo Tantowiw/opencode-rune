@@ -80,7 +80,7 @@ impl Endpoint {
     pub fn new(p: Published) -> Endpoint {
         // net-trust's agent for a plain `http://` base (no certificate store is read). No proxy (this is
         // loopback, and `ALL_PROXY` must not take it elsewhere) and no redirect (a bridge sends none).
-        let http = net_trust::agent_config_for(&format!("http://127.0.0.1:{}", p.port)).timeout_connect(Some(Duration::from_secs(3))).http_status_as_error(false).proxy(None).max_redirects(0).build().into();
+        let http = net_trust::build_agent(net_trust::agent_config_for(&format!("http://127.0.0.1:{}", p.port)).timeout_connect(Some(Duration::from_secs(3))).http_status_as_error(false).proxy(None).max_redirects(0).build());
         Endpoint { port: p.port, token: p.token, name: p.name, title: p.title, bridge_version: p.bridge_version, delegate_api: p.delegate_api, one_session: p.one_session, http }
     }
 

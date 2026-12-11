@@ -120,9 +120,21 @@ pub(super) fn clear_auth_fields(s: &mut App) {
 /// Ticks prompt arming/timeout timers, syncs modal `TextEdit` fields, and interrupts DevTools
 /// calls blocked behind an open page dialog (`dialog-machine.ts`). Returns `(changed, next_wake)`
 /// so the caller arms at most one deduplicated wake across all browser timers.
-pub fn poll(s: &mut App, tx: &mut Tx, now: rune::time::Instant) -> (bool, Option<rune::time::Instant>) {
-    let (mut changed, wake) = s.workspace_panes.browser.host.tick_prompts(now);
-    changed |= super::extensions::poll(s);
+pub fn poll(
+    s: &mut App,
+    tx: &mut Tx,
+    now: rune::time::Instant,
+    engine_ready: bool,
+) -> (bool, Option<rune::time::Instant>) {
+    let (needs_tick, fast_wake) = rune::Tracked::untracked(&s.workspace_panes.browser)
+        .host
+        .prompt_tick_or_wake(now);
+    let (mut changed, wake) = if needs_tick {
+        s.workspace_panes.browser.host.tick_prompts(now)
+    } else {
+        (false, fast_wake)
+    };
+    changed |= super::extensions::poll(s, engine_ready);
     sync_ui(s, tx);
     if !s.workspace_panes.browser.devtools.is_empty() {
         let blocked: Vec<u64> = s
@@ -170,21 +182,37 @@ pub fn sync_ui(s: &mut App, tx: &mut Tx) {
             s.workspace_panes.browser.host.rearm_tab_prompts(tid);
         }
     }
-    let dialog_now = tab_id.and_then(|id| {
-        let t = s.workspace_panes.browser.host.tab(id)?;
+    let (dialog_key, auth_key, perm_key) = {
+        let host = &rune::Tracked::untracked(&s.workspace_panes.browser).host;
+        match tab_id.and_then(|id| host.tab(id).map(|t| (id, t))) {
+            Some((id, t)) => (
+                t.prompts.dialog.open().map(|d| (id, d.id)),
+                t.prompts.auth.active().map(|c| (id, c.challenge.id)),
+                t.prompts.permission.active().map(|q| (id, q.request.id)),
+            ),
+            None => (None, None, None),
+        }
+    };
+    {
+        let ui = s.kernel.slots.untracked(&BROWSER_PROMPTS);
+        if ui.dialog_target == dialog_key && ui.auth_target == auth_key && ui.perm_target == perm_key {
+            return;
+        }
+    }
+    let host = &rune::Tracked::untracked(&s.workspace_panes.browser).host;
+    let tab = tab_id.and_then(|id| host.tab(id).map(|t| (id, t)));
+    let dialog_now = tab.and_then(|(id, t)| {
         let d = t.prompts.dialog.open()?;
         Some((id, d.id, d.kind, d.default_text.clone(), t.prompts.agent_driven))
     });
-    let auth_now = tab_id.and_then(|id| {
-        let t = s.workspace_panes.browser.host.tab(id)?;
+    let auth_now = tab.and_then(|(id, t)| {
         let c = t.prompts.auth.active()?;
         Some((id, c.challenge.id, t.prompts.agent_driven))
     });
-    let perm_now = tab_id.and_then(|id| {
-        let t = s.workspace_panes.browser.host.tab(id)?;
+    let perm_now = tab.and_then(|(id, t)| {
         let q = t.prompts.permission.active()?;
         let trustworthy = browser_pane::prompts::trustworthy_origin(&q.request.origin)
-            && !q.request.origin.to_ascii_lowercase().starts_with("oc-preview:");
+            && !q.request.origin.get(..11).is_some_and(|p| p.eq_ignore_ascii_case("oc-preview:"));
         let keep_profile = !q.agent_driven && t.preview.is_none() && t.context.is_default() && trustworthy;
         Some((id, q.request.id, q.agent_driven, keep_profile))
     });

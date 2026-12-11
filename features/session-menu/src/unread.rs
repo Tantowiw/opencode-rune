@@ -124,6 +124,16 @@ fn read_marks(host: &dyn SessionMenuHost) -> Marks {
 /// Hydrates manual unread marks from the boot packet immediately and reconciles once full storage
 /// is ready; returns `true` when this window's observed generation changed.
 pub fn poll(host: &mut dyn SessionMenuHost) -> bool {
+    if let Some(generation) = MANUAL.with_borrow(|state| match state {
+        State::Ready { generation, .. } => Some(*generation),
+        _ => None,
+    }) {
+        if host.menus().unread_generation == generation {
+            return false;
+        }
+        host.menus_mut().unread_generation = generation;
+        return true;
+    }
     let storage_ready = host.storage_ready();
     let boot_readable = storage_ready || host.storage_boot_readable();
     let next = MANUAL.with_borrow_mut(|state| {
@@ -147,6 +157,11 @@ pub fn poll(host: &mut dyn SessionMenuHost) -> bool {
     }
     host.menus_mut().unread_generation = generation;
     true
+}
+
+/// Monotonic manual-unread generation for in-process view caches.
+pub fn current_generation() -> u64 {
+    MANUAL.with_borrow(|state| state.generation().unwrap_or(0))
 }
 
 /// Whether the manual unread marks have loaded (`manualReady`).

@@ -28,6 +28,13 @@ pub enum Tear {
     Out(Out),
 }
 
+impl Tear {
+    /// Whether `(server, id)` (`draft = true` for a draft tab) is currently torn out in flight.
+    pub fn dragging(&self, server: &opencode_kit::servers::ServerKey, id: &str, draft: bool) -> bool {
+        matches!(self, Self::Out(out) if out.tab.is_draft() == draft && out.tab.is(server, id))
+    }
+}
+
 pub struct Out {
     tab: Tab,
     /// The new window's id and handle.
@@ -111,6 +118,7 @@ impl App {
                     return;
                 }
                 let Some((frame, _)) = self.torn_frame(point, [0.0, 0.0]) else { return };
+                self.leave_session_queue_edit(&tab.id);
                 let seed = Seed::from(self, vec![tab.clone()], tab.route());
                 if open(self, seeded(seed), Some(frame), false).is_some() {
                     self.tab_moved_out(&tab.uid(), tx);
@@ -170,6 +178,7 @@ impl App {
         let lone = self.tabs.len() == 1;
         let Some(tab) = self.tab(&m.id).cloned() else { return };
         let Some((frame, offset)) = self.torn_frame(point, m.grab) else { return };
+        self.leave_session_queue_edit(&tab.id);
         let seed = Seed::from(self, vec![tab.clone()], tab.route());
         let mut w = seeded(seed);
         w.life = super::life::Life::Torn;
@@ -187,8 +196,9 @@ impl App {
         let strip = self.window.strip.unwrap_or([0.0; 4]);
         let scale = p.scale as f32;
         let inset = (p.content_position.0 - p.position.0, p.content_position.1 - p.position.1);
-        let x = ((strip[0] + grab[0] * *self.zoom) * scale).round() as i32 + inset.0;
-        let y = ((strip[1] + grab[1] * *self.zoom) * scale).round() as i32 + inset.1;
+        let zoom = self.effective_zoom();
+        let x = ((strip[0] + grab[0] * zoom) * scale).round() as i32 + inset.0;
+        let y = ((strip[1] + grab[1] * zoom) * scale).round() as i32 + inset.1;
         let frame = Frame { x: Some(point.0 - x), y: Some(point.1 - y), width: p.content_size.0, height: p.content_size.1, ..Frame::default() };
         Some((frame, (x, y)))
     }
@@ -201,6 +211,7 @@ impl App {
 
     /// Sends `tab` to the window under the pointer, where it joins the strip, and drops it here.
     fn move_tab_to(&mut self, tab: Tab, target: Target, tx: &mut Tx) {
+        self.leave_session_queue_edit(&tab.id);
         let draft = (self.draft_text(&tab.id), self.draft_parked(&tab.id));
         let id = tab.uid();
         let at = target.at;
@@ -222,7 +233,8 @@ impl App {
     pub(crate) fn tab_incoming(&mut self, at: Option<[f32; 2]>, tx: &mut Tx) -> bool {
         let open = self.gestures.tab_drag.incoming_slot().is_some();
         // The strip lays out in the view's points, the window's over its zoom.
-        self.gestures.tab_drag.set_incoming(at.map(|a| a.map(|v| v / *self.zoom)));
+        let zoom = self.effective_zoom();
+        self.gestures.tab_drag.set_incoming(at.map(|a| a.map(|v| v / zoom)));
         if !open && at.is_none() {
             tx.live_only();
             return false;
@@ -236,7 +248,7 @@ impl App {
     pub(crate) fn receive_tab(&mut self, tab: Tab, draft: (Option<String>, Option<crate::restore::Parked>), at: Option<[f32; 2]>, tx: &mut Tx) {
         let (text, parked) = draft;
         if let Some(text) = text {
-            self.kernel.slots.get_mut(&crate::restore::RESTORE).drafts.insert(tab.id.clone(), text);
+            self.kernel.slots.get_mut(&crate::restore::RESTORE).set_draft_text(tab.id.clone(), text);
         }
         if let Some(parked) = parked {
             self.kernel.slots.get_mut(&crate::restore::RESTORE).parked.insert(tab.id.clone(), parked);
@@ -258,7 +270,7 @@ impl App {
         let Some(r) = self.window.strip.filter(|_| n > 0) else { return n };
         let vertical = self.tab_layout().has_sidebar();
         let (from, span, most) = if vertical { (r[1], r[3], 31.0) } else { (r[0], r[2], 230.0) };
-        let pitch = (span / n as f32).min(most * *self.zoom).max(1.0);
+        let pitch = (span / n as f32).min(most * self.effective_zoom()).max(1.0);
         let along = if vertical { at[1] } else { at[0] };
         (((along - from) / pitch).round().max(0.0) as usize).min(n)
     }
@@ -291,9 +303,8 @@ impl App {
             }
         }
         let id = self.tabs.remove(i).id;
-        let r = self.kernel.slots.get_mut(&crate::restore::RESTORE);
-        r.drafts.remove(&id);
-        r.parked.remove(&id);
+        self.leave_session_queue_edit(&id);
+        self.kernel.slots.get_mut(&crate::restore::RESTORE).clear_draft_memory(&id);
         self.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).park(id, session_view::composer::mode::Mode::Normal);
         if shown {
             self.drop_shown_draft();

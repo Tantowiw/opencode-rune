@@ -5,13 +5,17 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
-use rune_psychoscript::{JsFn, JsVal};
+use opencode_plugin_spec::Manifest;
+use rune_psychoscript::{JsFn, JsVal, Script};
 
 pub use opencode_plugin_runtime::contribs::{Contrib, Contribs, Kind};
 pub use opencode_plugin_runtime::js::Resource;
 
 use crate::plugin_host::cx::Dep;
+use crate::plugin_host::{Hot, Life, Origin, Tier, Trust};
 
 pub struct Half {
     pub id: Rc<str>,
@@ -29,10 +33,14 @@ pub struct Half {
     pub contribs: RefCell<Contribs>,
     /// Host signals by VM and name (`Sessions.Changed`), made as a field is first read.
     pub signals: RefCell<BTreeMap<(u64, String), JsVal>>,
+    /// Bitmask of hot watched signal categories present in `signals` (avoids per-frame lookups).
+    pub signal_mask: Cell<u8>,
     /// `Server.OnEvent(prefix, options?)` signals, by VM: `(vm_id, prefix, server_filter, signal)`.
     pub events: RefCell<Vec<(u64, String, Option<String>, JsVal)>>,
     /// Fires a script signal, by VM: `(signal, ...args) => signal.Fire(...args)`.
     pub fire: RefCell<HashMap<u64, JsFn>>,
+    /// Per-VM count of unsettled host async Promises (`async_method` / `tracked_async_fn`).
+    pub in_flight_async: RefCell<HashMap<u64, Arc<AtomicU32>>>,
     /// Optional `ctx.BindHotState` save hook for the active VM.
     pub hot_save: RefCell<Option<JsFn>>,
     /// Optional `ctx.BindHotState` load hook for the active VM.
@@ -54,8 +62,6 @@ pub struct Half {
     pub sockets: Rc<opencode_plugin_runtime::websocket::WebSockets>,
     /// Workspace-confined filesystem watchers (`Workspace.WatchPath`) owned by this half.
     pub watchers: Rc<opencode_plugin_runtime::watcher::Watchers>,
-    /// Pending binary payloads for async JS `Uint8Array` returns (`Http.FetchAsync`, `Workspace.ReadBytesAsync`).
-    pub bytes_stash: opencode_plugin_runtime::bytes::ByteStash,
     /// Last seen process-wide `App.HostWindowClosed` sequence watermark.
     pub host_window_closed_seq: Cell<u64>,
     /// Last seen process-wide `Workspace.Removed` sequence watermark.
@@ -76,6 +82,65 @@ pub struct Half {
 }
 
 impl Half {
+    pub const SIG_COMPOSER_TEXT: u8 = 1 << 0;
+    pub const SIG_COMPOSER_FOCUS: u8 = 1 << 1;
+    pub const SIG_TIMELINE_ACTIVE: u8 = 1 << 2;
+    pub const SIG_COMMENTS: u8 = 1 << 3;
+    pub const SIG_CUSTOM_DIFF: u8 = 1 << 4;
+    pub const SIG_SESSIONS_CHANGED: u8 = 1 << 5;
+    pub const SIG_TIMELINE_CHANGED: u8 = 1 << 6;
+    pub const SIG_BROWSER_CHANGED: u8 = 1 << 7;
+
+    pub fn signal_bit(name: &str) -> u8 {
+        match name {
+            "Composer.TextChanged" => Self::SIG_COMPOSER_TEXT,
+            "Composer.FocusChanged" => Self::SIG_COMPOSER_FOCUS,
+            "Timeline.ActiveMessageChanged" => Self::SIG_TIMELINE_ACTIVE,
+            "Comments.Changed" => Self::SIG_COMMENTS,
+            "Sessions.Changed" => Self::SIG_SESSIONS_CHANGED,
+            "Timeline.Changed" => Self::SIG_TIMELINE_CHANGED,
+            "Browser.Changed" => Self::SIG_BROWSER_CHANGED,
+            n if n.starts_with("Diff.custom.") => Self::SIG_CUSTOM_DIFF,
+            _ => 0,
+        }
+    }
+
+    pub fn note_signal(&self, name: &str) {
+        let bit = Self::signal_bit(name);
+        if bit != 0 {
+            self.signal_mask.set(self.signal_mask.get() | bit);
+        }
+    }
+
+    pub fn recompute_signal_mask(&self, vm: Option<u64>) {
+        let mut mask = 0u8;
+        for (v, n) in self.signals.borrow().keys() {
+            if vm.is_none_or(|want| *v == want) {
+                mask |= Self::signal_bit(n);
+            }
+        }
+        self.signal_mask.set(mask);
+    }
+
+    /// True when this half subscribes to timeline signals that observe raw per-token transcript
+    /// deltas (`Timeline.Changed` or `Timeline.ActiveMessageChanged`).
+    #[inline]
+    pub fn watches_raw_transcript(&self) -> bool {
+        (self.signal_mask.get() & (Self::SIG_TIMELINE_CHANGED | Self::SIG_TIMELINE_ACTIVE)) != 0
+    }
+
+    /// True when this half subscribes to `Sessions.Changed`, which observes only session-level
+    /// transcript changes (`session_signal_version`) and ignores intra-step streaming deltas.
+    #[inline]
+    pub fn watches_session_transcript(&self) -> bool {
+        (self.signal_mask.get() & Self::SIG_SESSIONS_CHANGED) != 0
+    }
+
+    #[inline]
+    pub fn watches_transcript(&self) -> bool {
+        self.watches_raw_transcript() || self.watches_session_transcript()
+    }
+
     pub fn new(id: &str, kind: Kind, tier: crate::plugin_host::Tier) -> Rc<Half> {
         Rc::new(Half {
             id: id.into(),
@@ -87,8 +152,10 @@ impl Half {
             adopted_vm: Cell::new(None),
             contribs: RefCell::default(),
             signals: RefCell::default(),
+            signal_mask: Cell::new(0),
             events: RefCell::default(),
             fire: RefCell::default(),
+            in_flight_async: RefCell::default(),
             hot_save: RefCell::default(),
             hot_load: RefCell::default(),
             editors_made: Cell::new(0),
@@ -100,7 +167,6 @@ impl Half {
             procs: Rc::default(),
             sockets: Rc::default(),
             watchers: Rc::default(),
-            bytes_stash: opencode_plugin_runtime::bytes::ByteStash::default(),
             host_window_closed_seq: Cell::new(crate::plugin_host::services::app_meta::host_window_closed_seq()),
             workspace_removed_seq: Cell::new(crate::plugin_host::services::app_meta::workspace_removed_seq()),
             held: RefCell::default(),
@@ -110,6 +176,12 @@ impl Half {
             failed: RefCell::default(),
             empty: RefCell::default(),
         })
+    }
+
+    /// Whether the currently adopted VM has any unsettled host async Promises in flight.
+    pub fn has_in_flight_async(&self) -> bool {
+        let Some(vm) = self.adopted_vm.get() else { return false };
+        self.in_flight_async.borrow().get(&vm).is_some_and(|c| c.load(Ordering::Relaxed) > 0)
     }
 
     /// Whether this half belongs to the genuinely bundled built-in plugin `id` (`Tier::Bundled`,
@@ -127,18 +199,73 @@ impl Half {
                 self.adopted_vm.set(Some(vm));
                 *self.contribs.borrow_mut() = contribs;
                 self.signals.borrow_mut().retain(|(v, _), _| *v == vm);
+                self.recompute_signal_mask(Some(vm));
                 self.events.borrow_mut().retain(|(v, _, _, _)| *v == vm);
                 self.fire.borrow_mut().retain(|v, _| *v == vm);
+                self.in_flight_async.borrow_mut().retain(|v, _| *v == vm);
                 self.hot_save.borrow_mut().take_if(|f| f.vm_id() != vm);
                 self.hot_load.borrow_mut().take_if(|f| f.vm_id() != vm);
-                self.resources.borrow_mut().values_mut().for_each(|r| r.value = None);
+                self.resources.borrow_mut().retain(|_, r| r.reset_for_adopt());
                 self.reads.borrow_mut().clear();
+                crate::plugin_host::services::timeline::invalidate_reader_cache();
                 self.failed.borrow_mut().clear();
                 self.empty.borrow_mut().clear();
                 self.epoch.set(self.epoch.get() + 1);
+                crate::plugin_host::bump_signal_epoch();
+                crate::plugin_host::contrib::bump();
                 true
             }
             _ => false,
         }
+    }
+}
+
+/// One plugin in this window.
+pub struct Plugin {
+    pub manifest: Manifest,
+    pub origin: Origin,
+    pub tier: Tier,
+    pub life: Life,
+    pub trust: Trust,
+    pub hot: Hot,
+    pub half: Rc<Half>,
+    /// Optional precompiled module bundle prepared by batch cold boot (`boot::adopt`), consumed
+    /// once on start and cleared on reload so disk reloads always recompile fresh.
+    pub precompiled: Option<rune_psychoscript::Compiled>,
+}
+
+impl Plugin {
+    pub fn running(&self) -> bool {
+        self.life.running()
+    }
+
+    /// The window half's script, while it has one.
+    pub fn script(&self) -> Option<&Script> {
+        self.life.script()
+    }
+
+    /// Live VM heap usage in bytes split as `(window_half, app_half)`.
+    pub fn memory_bytes_split(&self) -> (usize, usize) {
+        let window = self.script().map_or(0, Script::memory);
+        let app: usize = super::app_half::each(|a| {
+            (&*a.half.id == self.manifest.id.as_str()).then(|| a.script.memory())
+        })
+        .into_iter()
+        .sum();
+        (window, app)
+    }
+
+    /// Live VM heap usage in bytes across this plugin's window half and app half (`0` when neither
+    /// half has a running script).
+    pub fn memory_bytes(&self) -> usize {
+        let (window, app) = self.memory_bytes_split();
+        window + app
+    }
+
+    /// The window half's script when `half.contribs` belongs to its current VM, preventing
+    /// cross-VM `JsFn` calls if a VM swap has not been adopted yet.
+    pub fn adopted_script(&self) -> Option<&Script> {
+        let script = self.script()?;
+        (self.half.adopted_vm.get() == script.vm_id()).then_some(script)
     }
 }

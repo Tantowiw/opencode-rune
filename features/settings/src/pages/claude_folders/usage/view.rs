@@ -35,11 +35,11 @@ pub fn section<H: SettingsHost + 'static>(s: &H, p: &Pal, rows: &[Row]) -> El {
         .control_size(ControlSize::Small)
         .label("Refresh usage")
         .help("Refresh usage")
-        .on_press_tx(|s: &mut H, tx: &mut Tx| {
+        .on_press(|s: &mut H, tx: &mut Tx| {
             tx.instant();
             super::refresh_shown(s);
         })
-        .build(kit(p))
+        .build(&kit(p))
         .key("settings-claude-usage-refresh");
     let title = row().key("settings-claude-usage-title").w_full().gap(8.0).center_y().child(text("Claude Agent usage").font(NAME).color(p.text)).child(spacer()).child(refresh);
     col().key("claude-usage-section").w_full().gap(8.0).child(title).child(catalog(p, "claude-usage", cards))

@@ -25,9 +25,77 @@ lists.all = function () {
 const PATHS = { mcp: "/api/mcp", plugins: "/api/plugin", skills: "/api/skill" };
 const ICONS = { mcp: "mcp", plugins: "cube", skills: "graduation-cap" };
 
-// Each directory's query, and each list's path for it, made once.
+// Bounded LRU caches for directory query strings and parsed Extensions lists across workspaces.
+const MAX_CACHED_DIRS = 8;
+const MAX_LOCATION_CACHE = 32;
 const LOCATIONS = {};
+const LOCATION_ORDER = [];
 const READ_PATHS = { mcp: {}, plugins: {}, skills: {} };
+
+function moveToBack(order, key) {
+    const idx = order.indexOf(key);
+    if (idx !== -1) {
+        order.splice(idx, 1);
+    }
+    order.push(key);
+}
+
+function touchLocation(directory) {
+    moveToBack(LOCATION_ORDER, directory);
+    while (LOCATION_ORDER.length > MAX_LOCATION_CACHE) {
+        const evicted = LOCATION_ORDER.shift();
+        if (evicted === directory) {
+            LOCATION_ORDER.push(evicted);
+            break;
+        }
+        delete LOCATIONS[evicted];
+        for (const s of ALL) {
+            delete READ_PATHS[s][evicted];
+        }
+    }
+}
+
+function currentServer(env) {
+    return env.Servers && typeof env.Servers.Current === "function" ? env.Servers.Current() || "" : "";
+}
+
+function parsedKey(server, path) {
+    return `${server}\n${path}`;
+}
+
+function dirKey(server, directory) {
+    return `${server}\n${directory}`;
+}
+
+function touchParsedDir(env, server, directory) {
+    const order = env.state.dirOrder || (env.state.dirOrder = []);
+    const activeKey = dirKey(server, directory);
+    moveToBack(order, activeKey);
+    while (order.length > MAX_CACHED_DIRS) {
+        const evicted = order.shift();
+        if (evicted === activeKey) {
+            order.push(evicted);
+            break;
+        }
+        const nl = evicted.indexOf("\n");
+        const evServer = nl !== -1 ? evicted.slice(0, nl) : "";
+        const evDir = nl !== -1 ? evicted.slice(nl + 1) : evicted;
+        const loc = evDir === "" ? "" : (LOCATIONS[evDir] ?? `?location%5Bdirectory%5D=${env.Server.EncodeUri(evDir)}`);
+        // Drop only JS parsed state here; `Server.Invalidate` matches by prefix (so `""` would
+        // wipe every directory mid-render), and host LRU manages `half.resources`.
+        for (const s of ALL) {
+            delete env.state.parsed[parsedKey(evServer, PATHS[s] + loc)];
+        }
+        const stillUsed = order.some((k) => {
+            const sep = k.indexOf("\n");
+            return (sep !== -1 ? k.slice(sep + 1) : k) === evDir;
+        });
+        const ms = !stillUsed && env.mcp && env.mcp.states ? env.mcp.states[evDir] : null;
+        if (ms && ms.issued === 0 && ms.dialog.status === "closed" && Object.keys(ms.toggles).length === 0) {
+            delete env.mcp.states[evDir];
+        }
+    }
+}
 
 // `?location[directory]=…`, or nothing for the server's default location.
 lists.location = function (env, directory) {
@@ -39,6 +107,7 @@ lists.location = function (env, directory) {
         found = `?location%5Bdirectory%5D=${env.Server.EncodeUri(directory)}`;
         LOCATIONS[directory] = found;
     }
+    touchLocation(directory);
     return found;
 };
 
@@ -127,7 +196,17 @@ function synced(env, directory, items) {
 // Drops cached reads for `service` at `directory` (or every directory when `directory` is null/empty)
 // so open popovers, drawers, and dialogs refresh on live SSE updates
 // (`packages/gui-plugins/src/details/server-panel.tsx:787-795`, `packages/client/src/solid/data.ts:1539, 1602-1606`).
-// Their parsed items stay on show, marked refreshing, until the new answer lands.
+// Their parsed items stay on show until the new answer lands.
+function isOpen(env) {
+    return (
+        env.Popover.IsOpen("main") ||
+        env.Popover.IsOpen("list") ||
+        env.mcp.Dialog.IsOpen("mcp-error") ||
+        env.Layout.PanelState("main") === "visible" ||
+        env.Layout.Narrow()
+    );
+}
+
 lists.invalidate = function (env, service, directory) {
     const prefix = PATHS[service];
     if (prefix == null) {
@@ -135,10 +214,17 @@ lists.invalidate = function (env, service, directory) {
     }
     const target = directory != null && directory !== "" ? prefix + lists.location(env, directory) : prefix;
     env.Server.Invalidate(target);
-    for (const [key, cached] of Object.entries(env.state.parsed)) {
-        if (target === prefix ? key.startsWith(prefix) : key === target) {
-            cached.refreshing = true;
+    let touched = false;
+    for (const key of Object.keys(env.state.parsed)) {
+        const nl = key.indexOf("\n");
+        const path = nl !== -1 ? key.slice(nl + 1) : key;
+        if (target === prefix ? path.startsWith(prefix) : path === target) {
+            touched = true;
+            break;
         }
+    }
+    if (touched && isOpen(env)) {
+        env.redraw();
     }
 };
 
@@ -149,26 +235,33 @@ lists.read = function (env, service, directory) {
     if (path == null) {
         path = PATHS[service] + lists.location(env, directory);
         paths[directory] = path;
+    } else if (directory !== "") {
+        touchLocation(directory);
     }
+    const server = currentServer(env);
+    const key = parsedKey(server, path);
     const res = env.Server.Resource(path, env.state.opens);
-    const cached = env.state.parsed[path];
+    const cached = env.state.parsed[key];
     if (res.status === "error") {
-        delete env.state.parsed[path];
+        delete env.state.parsed[key];
         return [{ kind: "failed" }, res.generation];
     }
     if (res.status === "loading" && res.generation === 0) {
-        // `Server.Invalidate` dropped the read, so it loads again from nothing: the rows it showed
-        // stay until the new answer lands rather than blinking to "Loading".
-        if (cached && cached.refreshing) {
+        // `Server.Invalidate` or host LRU eviction dropped the read: keep showing cached rows
+        // for this server until the fresh answer lands rather than blinking to "Loading".
+        if (cached) {
+            touchParsedDir(env, server, directory);
             return [{ kind: "ready", items: cached.items }, cached.generation];
         }
         return [{ kind: "loading" }, 0];
     }
     if (cached && cached.generation === res.generation) {
+        touchParsedDir(env, server, directory);
         return [{ kind: "ready", items: cached.items }, res.generation];
     }
     const items = parse(service, res.json);
-    env.state.parsed[path] = { generation: res.generation, items };
+    env.state.parsed[key] = { generation: res.generation, items };
+    touchParsedDir(env, server, directory);
     if (service === "mcp") {
         synced(env, directory, items);
     }
@@ -501,6 +594,7 @@ function mcpDot(env, view, item, directory) {
     if (failure == null) {
         return dot(item.status, null);
     }
+    const stale = env.isRouteSettled != null && !env.isRouteSettled();
     return ui.box(
         {
             key: `details-dot-${item.name}`,
@@ -512,9 +606,11 @@ function mcpDot(env, view, item, directory) {
             h: 16,
             m: -5,
             center: true,
-            onPress: () => {
-                mcp.dispatch(env.mcp, directory, { type: "error.opened", name: item.name, error: failure });
-            },
+            onPress: stale
+                ? null
+                : () => {
+                      mcp.dispatch(env.mcp, directory, { type: "error.opened", name: item.name, error: failure });
+                  },
         },
         [dot(item.status, null)]
     );
@@ -558,9 +654,14 @@ function signInButton(env, item, busy, pending, onPress) {
 function mcpRow(env, view, item, directory, key, mt, compact) {
     const state = mcp.state(env.mcp, directory);
     const [busy, pending] = machine.mcpRow(state, item.name, item.status);
+    const stale = env.isRouteSettled != null && !env.isRouteSettled();
+    const blocked = pending || stale;
     const disabled = item.status === "disabled";
     const failure = item.status === "failed" ? item.error : null;
     function change(enabled) {
+        if (env.isRouteSettled != null && !env.isRouteSettled()) {
+            return;
+        }
         mcp.dispatch(env.mcp, directory, {
             type: "toggle.requested",
             name: item.name,
@@ -569,6 +670,9 @@ function mcpRow(env, view, item, directory, key, mt, compact) {
         });
     }
     const follow = () => {
+        if (env.isRouteSettled != null && !env.isRouteSettled()) {
+            return;
+        }
         if (failure) {
             mcp.dispatch(env.mcp, directory, { type: "error.opened", name: item.name, error: failure });
             return;
@@ -576,17 +680,17 @@ function mcpRow(env, view, item, directory, key, mt, compact) {
         change(item.status === "needs_auth" || disabled);
     };
     // Below 640 points every MCP row stands 44 tall, 8 in above and below.
-    const props = { key, mt, hover: pending ? null : "surface-hover", onPress: follow };
+    const props = { key, mt, hover: blocked ? null : "surface-hover", onPress: blocked ? null : follow };
     const trailing =
         item.status === "needs_auth" && item.integrationID
-            ? signInButton(env, item, busy, pending, follow)
+            ? signInButton(env, item, busy, blocked, follow)
             : // `ui.switch` keeps a settings row's 4 around it; here the 16 switch sits 6 from the
               // row's top, bottom and end (`.session-mcp-row`).
-              ui.box({ m: -4, opacity: pending ? 0.5 : null }, [
+              ui.box({ m: -4, opacity: blocked ? 0.5 : null }, [
                   ui.switch({
                       key: `details-switch-${item.name}`,
                       checked: !disabled,
-                      disabled: pending,
+                      disabled: blocked,
                       onChange: (event) => {
                           change(event.checked === true);
                       },
@@ -623,6 +727,9 @@ function itemRow(env, view, service, item, directory, placement, first) {
             mt,
             // A skill opens its SKILL.md in a side tab; the popover closes as it does.
             onPress: () => {
+                if (env.isRouteSettled != null && !env.isRouteSettled()) {
+                    return;
+                }
                 if (item.path) {
                     env.Links.Open({ href: item.path });
                 }
@@ -640,6 +747,7 @@ function itemRow(env, view, service, item, directory, placement, first) {
 // the flyout's edges as the list is (the drawer's card already insets it).
 function footer(env, view, service, empty, directory, placement) {
     const minH = 28;
+    const stale = env.isRouteSettled != null && !env.isRouteSettled();
     const rows = [ui.col(RULE, [ui.box(RULE_LINE)])];
     if (empty || service === "skills") {
         const key = `${service}:setup`;
@@ -653,7 +761,7 @@ function footer(env, view, service, empty, directory, placement) {
                 () => {
                     configAction(env, service, directory, true);
                 },
-                state != null && state.status === "opening"
+                stale || (state != null && state.status === "opening")
             )
         );
     }
@@ -670,7 +778,7 @@ function footer(env, view, service, empty, directory, placement) {
         () => {
             configAction(env, service, directory, false);
         },
-        config != null && config.status === "opening"
+        stale || (config != null && config.status === "opening")
     );
     rows.push(
         isLocal
@@ -733,6 +841,7 @@ function body(env, view, service, load, directory, placement) {
                         hoverTransition: "instant",
                         onPress: () => {
                             env.Server.Invalidate("/api/");
+                            env.redraw();
                         },
                     },
                     [label(env.I18n.T("retry"))]

@@ -5,7 +5,14 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 pub use opencode_plugin_runtime::js::encode_uri;
-use opencode_plugin_runtime::js::{resource_value, split_items, version_hash};
+use opencode_plugin_runtime::js::{
+    Resource, approx_fetched_bytes, evict_resources_lru, next_resource_tick, resource_value,
+    split_items, version_hash,
+};
+use opencode_plugin_runtime::bindings::{
+    Encoded, HostHandle, TypedCompleter, TypedVal, TypedVec,
+    services::{server as server_binding, sessions as sessions_binding},
+};
 use opencode_plugin_spec as spec;
 use rune::Tx;
 
@@ -14,8 +21,8 @@ pub use super::session_peer::{model_version, models_version};
 pub(super) use super::session_peer::session_status_for;
 use super::session_peer::{build_models, build_servers, build_theme, peer_session_value, push_peer_sessions};
 use super::{
-    Data, HostCtx, JsError, JsResult, JsVal, Val, arg_opt_decode, arg_opt_str, arg_str, arg_val,
-    call_fn_val, lazy_signals, method, record, snapshot, with_app,
+    Data, HostCtx, JsError, JsResult, JsVal, Val, arg_str, arg_val, call_fn_val,
+    lazy_signals, method, spec_half, with_app,
 };
 use crate::App;
 use crate::plugin_host::cx::{self, Dep};
@@ -32,115 +39,106 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, name: &str, obj: Val) -> JsRe
     }
 }
 
-fn sessions(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
-    method(ctx, obj, "Get", |ctx, args| {
-        let id = arg_str(ctx, args, 0)?;
-        let server = arg_opt_str(ctx, args, 1)?;
-        with_app("Sessions.Get", |app| match server.as_deref().filter(|s| !s.is_empty()) {
-            Some(srv) => {
-                let key = resolve_server_key(srv);
-                if key == *crate::servers::runtime::active(app) {
-                    cx::read(Dep::Session(id.clone()));
-                    session_value(ctx, app, &id)
-                } else {
-                    cx::read(Dep::Servers);
-                    cx::read(Dep::PeerSessions(key.clone()));
-                    peer_session_value(ctx, app, &key, &id)
-                }
-            }
-            None => {
+struct SessionsHost {
+    window: bool,
+}
+
+impl sessions_binding::Service for SessionsHost {
+    fn get(&self, ctx: &mut HostCtx<'_>, id: String, server: Option<String>) -> JsResult<Encoded<Option<spec::Session>>> {
+        with_app("Sessions.Get", |app| {
+            let active = crate::servers::runtime::active(app);
+            if let Some(key) = server.as_deref().filter(|s| !s.is_empty()).map(resolve_server_key).filter(|k| k != active) {
+                cx::read(Dep::Servers);
+                cx::read(Dep::PeerSessions(key.clone()));
+                peer_session_value(ctx, app, &key, &id).map(Encoded::Ready)
+            } else {
                 cx::read(Dep::Session(id.clone()));
-                session_value(ctx, app, &id)
+                session_value(ctx, app, &id).map(Encoded::Ready)
             }
         })
-    });
-    method(ctx, obj, "List", |ctx, args| {
-        let opts: spec::SessionListOptions =
-            arg_opt_decode(ctx, args, 0, "SessionListOptions")?;
+    }
+
+    fn list(&self, ctx: &mut HostCtx<'_>, options: Option<spec::SessionListOptions>) -> JsResult<Encoded<Vec<spec::Session>>> {
+        let opts = options.unwrap_or_default();
         with_app("Sessions.List", |app| {
-            let mut items = Vec::with_capacity(app.sessions.len());
+            let mut items = TypedVec::with_capacity(app.sessions.len());
             let dir_filter = opts.directory.as_deref().filter(|d| !d.is_empty());
             let active = crate::servers::runtime::active(app).clone();
-            let push_active = |ctx: &mut HostCtx<'_>, items: &mut Vec<Val>| -> JsResult<()> {
+            let push_active = |ctx: &mut HostCtx<'_>, items: &mut TypedVec<spec::Session>| -> JsResult<()> {
                 for s in app.sessions.iter() {
                     if dir_filter.is_some_and(|d| s.directory != d) {
                         continue;
                     }
-                    let v = session_value(ctx, app, &s.id)?;
-                    if !v.is_nullish() {
+                    if let Some(v) = session_value(ctx, app, &s.id)?.as_some() {
                         items.push(v);
                     }
                 }
                 Ok(())
             };
-            match opts.server.as_deref().filter(|s| !s.is_empty()) {
-                None => {
-                    cx::read(Dep::Sessions);
-                    push_active(ctx, &mut items)?;
-                }
-                Some("*") => {
-                    cx::read(Dep::Sessions);
-                    cx::read(Dep::Servers);
-                    cx::read(Dep::AllSessions);
-                    push_active(ctx, &mut items)?;
-                    for listed in crate::servers::runtime::listed() {
-                        if !listed.signed_out && listed.key != active {
-                            push_peer_sessions(ctx, &mut items, &listed.key, dir_filter)?;
-                        }
+            let srv_opt = opts.server.as_deref().filter(|s| !s.is_empty());
+            if srv_opt == Some("*") {
+                cx::read(Dep::Sessions);
+                cx::read(Dep::Servers);
+                cx::read(Dep::AllSessions);
+                push_active(ctx, &mut items)?;
+                for listed in crate::servers::runtime::listed() {
+                    if !listed.signed_out && listed.key != active {
+                        push_peer_sessions(ctx, &mut items, &listed.key, dir_filter)?;
                     }
                 }
-                Some(srv) => {
-                    let key = resolve_server_key(srv);
-                    if key == active {
-                        cx::read(Dep::Sessions);
-                        push_active(ctx, &mut items)?;
-                    } else {
-                        cx::read(Dep::Servers);
-                        cx::read(Dep::PeerSessions(key.clone()));
-                        push_peer_sessions(ctx, &mut items, &key, dir_filter)?;
-                    }
-                }
+            } else if let Some(key) = srv_opt.map(resolve_server_key).filter(|k| *k != active) {
+                cx::read(Dep::Servers);
+                cx::read(Dep::PeerSessions(key.clone()));
+                push_peer_sessions(ctx, &mut items, &key, dir_filter)?;
+            } else {
+                cx::read(Dep::Sessions);
+                push_active(ctx, &mut items)?;
             }
-            Ok(ctx.new_array_from(&items))
+            Ok(Encoded::Ready(items.finish(ctx)))
         })
-    });
-    let window = vmx.half.kind == crate::plugin_host::plugin::Kind::Window;
-    method(ctx, obj, "Routed", move |ctx, _| {
+    }
+
+    fn routed(&self, ctx: &mut HostCtx<'_>) -> JsResult<Encoded<Option<spec::Session>>> {
         cx::read(Dep::Routed);
-        with_app("Sessions.Routed", |app| match app.active_session_id().filter(|_| window) {
+        with_app("Sessions.Routed", |app| match app.active_session_id().filter(|_| self.window) {
             Some(id) => {
                 cx::read(Dep::Session(id.to_owned()));
-                session_value(ctx, app, id)
+                session_value(ctx, app, id).map(Encoded::Ready)
             }
-            None => Ok(Val::NULL),
+            None => Ok(Encoded::Ready(TypedVal::null())),
         })
-    });
-    method(ctx, obj, "Open", |ctx, _| {
+    }
+
+    fn open(&self, ctx: &mut HostCtx<'_>) -> JsResult<Encoded<Vec<spec::Session>>> {
         cx::read(Dep::Sessions);
         with_app("Sessions.Open", |app| {
-            let mut items = Vec::with_capacity(app.tabs.len());
+            let mut items = TypedVec::with_capacity(app.tabs.len());
             let active = crate::servers::runtime::active(app).clone();
             for tab in app.tabs.iter().filter(|t| t.kind == crate::tabs::TabKind::Session) {
                 // A tab of another server is what the window last read of it (its title and folder,
                 // its mark): the window works with one server at a time.
-                let value = if tab.server == active {
-                    session_value(ctx, app, &tab.id)?
+                if tab.server == active {
+                    if let Some(v) = session_value(ctx, app, &tab.id)?.as_some() {
+                        items.push(v);
+                    }
                 } else {
-                    other_server_session(ctx, app, tab)?
-                };
-                if !value.is_nullish() {
-                    items.push(value);
+                    items.push(other_server_session(ctx, app, tab)?);
                 }
             }
-            Ok(ctx.new_array_from(&items))
+            Ok(Encoded::Ready(items.finish(ctx)))
         })
-    });
-    lazy_signals(ctx, vmx, obj, "Sessions", &["Changed", "RoutedChanged"])
+    }
+}
+
+fn sessions(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
+    let window = vmx.half.kind == crate::plugin_host::plugin::Kind::Window;
+    sessions_binding::register(ctx, obj, spec_half(vmx.half.kind), Rc::new(SessionsHost { window }))?;
+    lazy_signals(ctx, vmx, obj, sessions_binding::SERVICE, sessions_binding::SIGNALS)
 }
 
 /// A tracked version belongs to one cell, not to all servers or windows at that version.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Stamp(pub u32, pub u64);
+pub(super) struct Stamp(pub u64, pub u64);
 
 impl Stamp {
     pub(super) fn of<T>(cell: &rune::Tracked<T>) -> Self {
@@ -156,69 +154,123 @@ pub(crate) struct UsageInputs {
     revert: Option<String>,
 }
 
+/// Cached outcome of scanning `t.messages` for the latest held usage step.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CachedAt { Found(usize), Empty, Compacted(usize) }
+
+impl CachedAt {
+    fn found(self) -> Option<usize> {
+        match self { Self::Found(at) => Some(at), Self::Empty | Self::Compacted(_) => None }
+    }
+}
+
 /// Each session's last step with token usage, and the inputs it was read from.
-pub(crate) type CachedUsage = (UsageInputs, Option<usize>);
+pub(crate) type CachedUsage = (UsageInputs, CachedAt);
+
+fn scan_usage_range(t: &opencode_kit::model::Transcript, start: usize, end: usize, held: impl Fn(&str) -> bool) -> CachedAt {
+    use opencode_kit::model::{CompactionStatus, Message};
+    for (offset, m) in t.messages[start..end].iter().enumerate().rev() {
+        let i = start + offset;
+        match m {
+            Message::Compaction(c) if c.status == CompactionStatus::Completed && held(&c.id) => return CachedAt::Compacted(i),
+            Message::Assistant(a) if a.has_tokens() && held(&a.id) => return CachedAt::Found(i),
+            _ => {}
+        }
+    }
+    CachedAt::Empty
+}
+
+fn scan_usage(t: &opencode_kit::model::Transcript, boundary: Option<&str>, held: impl Fn(&str) -> bool) -> CachedAt {
+    let Some(end) = boundary.map_or(Some(t.messages.len()), |b| t.messages.iter().position(|m| m.id() == b && held(b))) else {
+        return CachedAt::Empty;
+    };
+    scan_usage_range(t, 0, end, held)
+}
 
 /// Session `info`'s step whose tokens fill the context window (`session_view::usage`).
-fn last_usage_for<'a>(
+pub(crate) fn last_usage_for<'a>(
     app: &'a App,
     info: &'a opencode_kit::model::SessionInfo,
     t: Option<&'a opencode_kit::model::Transcript>,
-) -> Option<(&'a opencode_kit::model::Assistant, &'a opencode_kit::model::Tokens)> {
+) -> Option<(&'a opencode_kit::model::Assistant, opencode_kit::model::Tokens)> {
     let t = t?;
     let id = info.id.as_str();
-    let key = UsageInputs {
-        server: crate::servers::runtime::active(app).clone(),
-        transcripts: Stamp::of(&app.transcripts),
-        window: Stamp::of(&app.context_windows),
-        revert: info.revert.clone(),
-    };
-    if let Some((_, at)) = app.plugins.last_usage.borrow().get(id).filter(|(k, _)| *k == key) {
-        return session_view::usage::at(t, (*at)?);
+    let server = crate::servers::runtime::active(app);
+    let transcripts = Stamp(rune::Tracked::id(&app.transcripts), app.own_transcript_version(id));
+    let window = Stamp::of(&app.context_windows);
+    let revert = info.revert();
+    let last_usage = &rune::Tracked::untracked(&app.plugins).last_usage;
+    if let Some((_, cached)) = last_usage.borrow().get(id).filter(|(k, _)| {
+        &k.server == server && k.transcripts == transcripts && k.window == window && k.revert.as_deref() == revert
+    }) {
+        return session_view::usage::at(t, cached.found()?);
     }
-    let at = session_view::usage::last_with_usage_at(t, info.revert.as_deref(), |m| {
-        app.holds(id, m)
-    });
-    app.plugins.last_usage.borrow_mut().insert(id.to_owned(), (key, at));
-    session_view::usage::at(t, at?)
-}
-
-/// Session `id`'s step whose tokens fill the context window (`session_view::usage`).
-fn last_usage<'a>(
-    app: &'a App,
-    id: &str,
-) -> Option<(&'a opencode_kit::model::Assistant, &'a opencode_kit::model::Tokens)> {
-    let info = app.session(id)?;
-    let t = rune::Tracked::untracked(&app.transcripts).get(&info.id);
-    last_usage_for(app, info, t)
+    let held = |m: &str| app.holds(id, m);
+    let mut cache = last_usage.borrow_mut();
+    let cached = if let Some((k, prev)) = cache.get_mut(id) {
+        let next = if &k.server == server && k.transcripts.0 == transcripts.0 && k.window == window
+            && k.revert.as_deref() == revert && revert.is_none()
+            && let Some(from) = app.transcript_changed_from(id, k.transcripts.1)
+            && from <= t.messages.len()
+        {
+            match scan_usage_range(t, from, t.messages.len(), held) {
+                CachedAt::Empty => match *prev {
+                    CachedAt::Found(p) if p < from => CachedAt::Found(p),
+                    CachedAt::Compacted(c) if c < from => CachedAt::Compacted(c),
+                    CachedAt::Empty => CachedAt::Empty,
+                    _ if from > 0 => scan_usage_range(t, 0, from, held),
+                    _ => CachedAt::Empty,
+                },
+                hit => hit,
+            }
+        } else {
+            scan_usage(t, revert, held)
+        };
+        if &k.server != server { k.server.clone_from(server); }
+        if k.revert.as_deref() != revert { k.revert = revert.map(str::to_owned); }
+        (k.transcripts, k.window, *prev) = (transcripts, window, next);
+        next
+    } else {
+        let next = scan_usage(t, revert, held);
+        let key = UsageInputs { server: server.clone(), transcripts, window, revert: revert.map(str::to_owned) };
+        cache.insert(id.to_owned(), (key, next));
+        next
+    };
+    drop(cache);
+    session_view::usage::at(t, cached.found()?)
 }
 
 /// Session `info`'s project ID as Desktop's `MountedSession.project` resolves it
 /// (`mounted-session.ts:297-301`, `session/model.ts:129-137`): a listed project matching the
 /// session (`project_for_session`), else a non-`"global"` raw `projectID`.
-fn session_project_id<'a>(app: &'a App, info: &'a opencode_kit::model::SessionInfo) -> Option<&'a str> {
+pub(crate) fn session_project_id<'a>(app: &'a App, info: &'a opencode_kit::model::SessionInfo) -> Option<&'a str> {
     app.project_for_session(info)
         .map(|p| p.id.as_str())
         .or_else(|| (!info.project.is_empty() && info.project != "global").then_some(info.project.as_str()))
 }
 
-/// HTTP status code of `t`'s last assistant reply failure, when it failed with one.
-pub(super) fn last_error_status(t: Option<&opencode_kit::model::Transcript>) -> Option<u16> {
-    last_assistant(t)?.failure.as_ref()?.status
+/// Single reverse-scan summary of `t`'s last assistant reply failure:
+/// `(failed_non_aborted, http_status)`.
+pub(super) fn last_assistant_failure(t: Option<&opencode_kit::model::Transcript>) -> (bool, Option<u16>) {
+    let failure = t.and_then(|t| {
+        t.messages
+            .iter()
+            .rev()
+            .find_map(|m| match m {
+                opencode_kit::model::Message::Assistant(a) => Some(a),
+                _ => None,
+            })
+            .and_then(|a| a.failure())
+    });
+    match failure {
+        Some(f) => (f.kind != "aborted", f.status),
+        None => (false, None),
+    }
 }
 
 /// Whether `t`'s last assistant reply failed (HTTP or non-HTTP error, excluding user aborts).
 pub(super) fn has_assistant_failure(t: Option<&opencode_kit::model::Transcript>) -> bool {
-    last_assistant(t).is_some_and(|a| a.failure.as_ref().is_some_and(|f| f.kind != "aborted"))
-}
-
-fn last_assistant(
-    t: Option<&opencode_kit::model::Transcript>,
-) -> Option<&opencode_kit::model::Assistant> {
-    t?.messages.iter().rev().find_map(|m| match m {
-        opencode_kit::model::Message::Assistant(a) => Some(a),
-        _ => None,
-    })
+    last_assistant_failure(t).0
 }
 
 /// A session's version, as plugins see it: it moves when its title, cost, usage, message count
@@ -231,18 +283,27 @@ pub fn session_version(app: &App, id: &str) -> u64 {
 
 /// Fast path for bulk `Sessions.Changed` sweeps that already hold `info` and a precomputed
 /// `subtree_running` bit, avoiding repeated catalog lookups and ancestor walks per session.
-pub(super) fn session_version_for(
+pub(super) fn session_version_for(app: &App, info: &opencode_kit::model::SessionInfo, busy: bool) -> u64 {
+    let t = rune::Tracked::untracked(&app.transcripts).get(info.id.as_str());
+    let (failed, err_status) = last_assistant_failure(t);
+    let status = session_status_for(app, info, busy, failed);
+    let proj_id = session_project_id(app, info);
+    session_version_with(app, info, t, busy, status, err_status, proj_id)
+}
+
+pub(super) fn session_version_with(
     app: &App,
     info: &opencode_kit::model::SessionInfo,
+    t: Option<&opencode_kit::model::Transcript>,
     busy: bool,
+    status: &'static str,
+    err_status: Option<u16>,
+    proj_id: Option<&str>,
 ) -> u64 {
     let id = info.id.as_str();
-    let t = rune::Tracked::untracked(&app.transcripts).get(id);
     let last = last_usage_for(app, info, t);
     let cost = app.session_cost(id);
-    let messages = t.map(|t| t.messages.len());
-    let err_status = last_error_status(t);
-    let status = session_status_for(app, info, busy, has_assistant_failure(t));
+    let messages = t.map(opencode_kit::model::Transcript::total_message_count);
     let usage = last.map(|(_, k)| (k.input, k.output, k.reasoning, k.cache_read, k.cache_write));
     let mut h = std::hash::DefaultHasher::new();
     (
@@ -256,11 +317,11 @@ pub(super) fn session_version_for(
         usage,
         last.map(|(a, _)| (&a.id, a.completed)),
         (
-            &info.model.provider,
-            &info.model.id,
-            &info.model.variant,
+            info.model.as_deref().map_or("", |m| m.provider.as_str()),
+            info.model.as_deref().map_or("", |m| m.id.as_str()),
+            info.model.as_deref().map_or("", |m| m.variant.as_str()),
             &info.agent,
-            session_project_id(app, info),
+            proj_id,
             app.held(id),
         ),
     )
@@ -270,15 +331,26 @@ pub(super) fn session_version_for(
     h.finish()
 }
 
+pub(super) fn resolve_project_id_fast<'a>(
+    app: &'a App,
+    info: &'a opencode_kit::model::SessionInfo,
+    proj_by_id: &rustc_hash::FxHashMap<&'a str, &'a opencode_kit::model::Project>,
+    dir_cache: &mut rustc_hash::FxHashMap<(&'a str, &'a str), Option<&'a str>>,
+) -> Option<&'a str> {
+    if !info.project.is_empty()
+        && let Some(&p) = proj_by_id.get(info.project.as_str())
+        && opencode_kit::path::same(opencode_kit::path::trim(&p.directory), opencode_kit::path::trim(info.directory.trim()))
+    {
+        return Some(p.id.as_str());
+    }
+    *dir_cache
+        .entry((info.project.as_str(), info.directory.as_str()))
+        .or_insert_with(|| session_project_id(app, info))
+}
+
 /// What moves when session `id`'s newest messages or its inbox do, and not as Rune reads older
 /// pages or the reader scrolls: its newest message and whether it finished, the inbox's waiting
 /// input, and the server's last change.
-fn messages_version(app: &App, id: &str) -> u64 {
-    let updated = app.session(id).map(|i| i.updated);
-    let t = rune::Tracked::untracked(&app.transcripts).get(id);
-    messages_version_for(app, updated, t, id)
-}
-
 fn messages_version_for(
     app: &App,
     updated: Option<i64>,
@@ -301,14 +373,14 @@ fn messages_version_for(
 }
 
 /// Session `id` as a `Session` record, kept per VM while its version and the server hold.
-fn session_value(ctx: &mut HostCtx<'_>, app: &App, id: &str) -> JsResult<Val> {
+fn session_value(ctx: &mut HostCtx<'_>, app: &App, id: &str) -> JsResult<TypedVal<Option<spec::Session>>> {
     let mut h = std::hash::DefaultHasher::new();
     (session_version(app, id), &app.server_key()).hash(&mut h);
-    snapshot(
+    TypedVal::snapshot(
         ctx,
         &format!("session:{}:{id}", server_id(crate::servers::runtime::active(app))),
         h.finish(),
-        |ctx| build_session(ctx, app, id),
+        || Ok(build_session(app, id)),
     )
 }
 
@@ -324,108 +396,98 @@ pub(super) fn other_server_session(
     ctx: &mut HostCtx<'_>,
     app: &App,
     tab: &crate::tabs::Tab,
-) -> JsResult<Val> {
+) -> JsResult<TypedVal<spec::Session>> {
     let snap = app.checkout.snap(&tab.server, &tab.id);
     let busy = snap == Some(crate::TabStatus::Busy);
     let status = match snap {
-        Some(crate::TabStatus::Attention) => "waiting-permission",
-        Some(crate::TabStatus::Busy) => "busy",
-        Some(crate::TabStatus::Failed) => "error",
-        _ => "idle",
+        Some(crate::TabStatus::Attention) => spec::SessionStatus::WaitingPermission,
+        Some(crate::TabStatus::Busy) => spec::SessionStatus::Busy,
+        Some(crate::TabStatus::Failed) => spec::SessionStatus::Error,
+        _ => spec::SessionStatus::Idle,
     };
     let mut h = std::hash::DefaultHasher::new();
-    (&tab.title, &tab.directory, busy, status).hash(&mut h);
+    (&tab.title, &tab.directory, busy, status.as_str()).hash(&mut h);
     let version = h.finish();
-    snapshot(ctx, &format!("session:{}:{}", tab.server, tab.id), version, |ctx| {
-        Ok(record(ctx, 8, |s| {
-            s.str("id", &tab.id);
-            s.str("serverId", &server_id(&tab.server));
-            s.str("directory", &tab.directory);
-            s.str("title", &tab.title);
-            s.bool("busy", busy);
-            s.str("status", status);
-            s.num("version", (version >> 11) as f64);
-            s.num("cost", 0.0);
-        }))
+    TypedVal::snapshot(ctx, &format!("session:{}:{}", tab.server, tab.id), version, || {
+        Ok(spec::Session {
+            id: tab.id.clone(),
+            server_id: server_id(&tab.server),
+            directory: tab.directory.clone(),
+            title: tab.title.clone(),
+            busy,
+            version: (version >> 11) as i64,
+            status: Some(status),
+            ..Default::default()
+        })
     })
 }
 
-fn build_session(ctx: &mut HostCtx<'_>, app: &App, id: &str) -> JsResult<Val> {
-    let Some(info) = app.session(id) else { return Ok(Val::NULL) };
-    let t = rune::Tracked::untracked(&app.transcripts).get(&info.id);
-    let last = last_usage(app, id);
+fn build_session(app: &App, id: &str) -> Option<spec::Session> {
+    let info = app.session(id)?;
+    let t = rune::Tracked::untracked(&app.transcripts).get(info.id.as_str());
+    let last = last_usage_for(app, info, t);
     let busy = app.subtree_running(&info.id);
-    let status = session_status_for(app, info, busy, has_assistant_failure(t));
-    let version = (session_version(app, id) >> 11) as f64;
-    let cost = app.session_cost(id);
-    let held = app.held(id);
-    Ok(record(ctx, 26, |s| {
-        s.str("id", &info.id);
-        s.str("serverId", &server_id(crate::servers::runtime::active(app)));
-        s.str("directory", &info.directory);
-        s.str("title", &info.title);
-        s.opt_str("parentId", info.parent.as_deref());
-        s.opt_str("projectId", session_project_id(app, info));
-        s.opt_str("agent", (!info.agent.is_empty()).then_some(info.agent.as_str()));
-        s.opt_str(
-            "variant",
-            (!info.model.variant.is_empty() && info.model.variant != "default")
-                .then_some(info.model.variant.as_str()),
-        );
-        s.bool("busy", busy);
-        s.str("status", status);
-        s.num("version", version);
-        s.num("messagesVersion", (messages_version(app, &info.id) >> 11) as f64);
-        s.num("cost", cost);
-        if let Some((a, k)) = last {
-            s.record("usage", 5, |u| {
-                u.num("input", k.input as f64);
-                u.num("output", k.output as f64);
-                u.num("reasoning", k.reasoning as f64);
-                u.num("cacheRead", k.cache_read as f64);
-                u.num("cacheWrite", k.cache_write as f64);
-            });
-            s.str("usageMessageId", &a.id);
-            if a.created > 0 {
-                s.num("usageCreated", a.created as f64);
-            }
-            if let Some(m) = a.model.as_ref() {
-                s.str("usageProviderId", &m.provider);
-                s.str("usageModelId", &m.id);
-            }
-        }
-        if !info.model.id.is_empty() {
-            s.str("providerId", &info.model.provider);
-            s.str("modelId", &info.model.id);
-        }
-        match held {
-            Some(crate::context_window::Held::From(start)) => {
-                s.str("windowStart", start);
-            }
-            Some(crate::context_window::Held::Unknown) => {
-                s.str("windowStart", "");
-            }
-            None => {}
-        }
-        s.num("created", info.created as f64);
-        s.num("updated", info.updated as f64);
-        if let Some(t) = t {
-            s.num("messages", t.messages.len() as f64);
-        }
-        if let Some(status) = last_error_status(t) {
-            s.num("lastErrorStatus", f64::from(status));
-        }
-    }))
+    let (failed, err_status) = last_assistant_failure(t);
+    let status = spec::SessionStatus::parse(session_status_for(app, info, busy, failed));
+    let (usage, usage_provider_id, usage_model_id, usage_message_id, usage_created) = match last {
+        Some((a, k)) => (
+            Some(spec::SessionUsage {
+                input: k.input as i64,
+                output: k.output as i64,
+                reasoning: k.reasoning as i64,
+                cache_read: k.cache_read as i64,
+                cache_write: k.cache_write as i64,
+            }),
+            a.model.as_ref().map(|m| m.provider.clone()),
+            a.model.as_ref().map(|m| m.id.clone()),
+            Some(a.id.clone()),
+            (a.created > 0).then_some(a.created as f64),
+        ),
+        None => (None, None, None, None, None),
+    };
+    let window_start = match app.held(id) {
+        Some(crate::context_window::Held::From(start)) => Some(start.to_owned()),
+        Some(crate::context_window::Held::Unknown) => Some(String::new()),
+        None => None,
+    };
+    let model = info.model.as_deref();
+    let has_model = model.is_some_and(|m| !m.id.is_empty());
+    Some(spec::Session {
+        id: info.id.to_string(),
+        server_id: server_id(crate::servers::runtime::active(app)),
+        directory: info.directory.clone(),
+        title: info.title.to_string(),
+        parent_id: info.parent.as_deref().map(str::to_owned),
+        project_id: session_project_id(app, info).map(str::to_owned),
+        agent: (!info.agent.is_empty()).then(|| info.agent.as_str().to_owned()),
+        variant: model.and_then(|m| (!m.variant.is_empty() && m.variant != "default").then(|| m.variant.clone())),
+        busy,
+        version: (session_version(app, id) >> 11) as i64,
+        messages_version: (messages_version_for(app, Some(info.updated), t, &info.id) >> 11) as i64,
+        cost: app.session_cost(id),
+        usage,
+        usage_provider_id,
+        usage_model_id,
+        usage_message_id,
+        window_start,
+        usage_created,
+        provider_id: has_model.then(|| model.map(|m| m.provider.clone()).unwrap_or_default()),
+        model_id: has_model.then(|| model.map(|m| m.id.clone()).unwrap_or_default()),
+        created: Some(info.created as f64),
+        updated: Some(info.updated as f64),
+        messages: t.map(|t| t.total_message_count() as i64),
+        last_error_status: err_status.map(i64::from),
+        status,
+    })
 }
 
 fn server(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
     let plugin = vmx.half.id.clone();
     let half = vmx.half.clone();
-    method(ctx, obj, "Resource", move |ctx, args| {
+    method(ctx, obj, server_binding::KEY_RESOURCE.as_str(), move |ctx, args| {
         let path = arg_str(ctx, args, 0)?;
         let version_val = arg_val(args, 1);
-        let items_arg = arg_val(args, 2);
-        let opts_arg = arg_val(args, 3);
+        let (items_arg, opts_arg) = (arg_val(args, 2), arg_val(args, 3));
         let (items, opts_val) = if let Some(b) = items_arg.as_bool() {
             (b, opts_arg)
         } else if ctx.is_object(items_arg) && opts_arg.is_nullish() {
@@ -455,8 +517,12 @@ fn server(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
             let key = resource_key(&target, &path);
             cx::read(Dep::Resource(plugin.clone(), key.clone()));
             let version = version_hash(ctx, version_val);
+            let adopted = half.adopted_vm.get() == Some(ctx.vm_id());
             let mut map = half.resources.borrow_mut();
             let r = map.entry(key.clone()).or_default();
+            if adopted {
+                r.prepare_adopted_read(ctx.vm_id());
+            }
             let attempt = half.resource_attempt.get().wrapping_add(1);
             let (ticket, effects) =
                 std::mem::take(&mut r.ticket).step(TicketEvent::Ask { version, attempt });
@@ -466,6 +532,9 @@ fn server(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
             }
             for TicketEffect::Fetch(asked) in effects {
                 let (plugin, path, key) = (plugin.to_string(), path.clone(), key.clone());
+                let finish = move |answer: Result<Fetched, String>| -> crate::jobs::Apply {
+                    Box::new(move |s: &mut App, tx: &mut Tx| land(s, &plugin, &key, asked, answer, tx))
+                };
                 let fetch_from = move |srv: &opencode_kit::client::Server| {
                     // A server still loading its plugins answers `/api/skill` with 503 for a while.
                     srv.get_text_ready(&path)
@@ -482,115 +551,175 @@ fn server(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
                     match live_server(app, &target) {
                         Some(srv) => {
                             let deliver = app.deliverer();
-                            crate::plugin_host::tasks::run(move || {
-                                let answer = fetch_from(&srv);
-                                deliver(Box::new(move |s: &mut App, tx: &mut Tx| {
-                                    land(s, &plugin, &key, asked, answer, tx);
-                                }));
-                            });
+                            crate::plugin_host::tasks::run(move || deliver(finish(fetch_from(&srv))));
                         }
-                        None => {
-                            let err = format!("Server {target_label:?} is not connected");
-                            app.later(Box::new(move |s: &mut App, tx: &mut Tx| {
-                                land(s, &plugin, &key, asked, Err(err), tx);
-                            }));
-                        }
+                        None => app.later(finish(Err(format!("Server {target_label:?} is not connected")))),
                     }
                 } else {
-                    app.job(move |srv| {
-                        let answer = fetch_from(srv);
-                        Box::new(move |s: &mut App, tx: &mut Tx| {
-                            land(s, &plugin, &key, asked, answer, tx);
-                        }) as crate::jobs::Apply
-                    });
+                    app.job(move |srv| finish(fetch_from(srv)));
                 }
             }
-            resource_value(ctx, r)
+            let out = resource_value(ctx, r, adopted)?;
+            if adopted {
+                let now = rune::time::Instant::now();
+                r.touch(next_resource_tick(), now);
+                evict_half_resources(app, &half, &mut map, &key, now);
+            }
+            Ok(out)
         })
     });
-    let half = vmx.half.clone();
-    method(ctx, obj, "Invalidate", move |ctx, args| {
-        let prefix = arg_str(ctx, args, 0)?;
-        let mut map = half.resources.borrow_mut();
-        let before = map.len();
-        map.retain(|key, _| {
-            !key.split_once('\n').map_or(key.as_str(), |(_, path)| path).starts_with(&prefix)
-        });
-        if map.len() != before {
-            crate::plugin_host::bump();
-        }
-        Ok(Val::UNDEFINED)
-    });
-    let v = vmx.clone();
-    method(ctx, obj, "OnEvent", move |ctx, args| {
-        let prefix = arg_str(ctx, args, 0)?;
-        let opts: spec::ServerEventOptions =
-            arg_opt_decode(ctx, args, 1, "ServerEventOptions")?;
-        let server_filter = opts.server.filter(|s| !s.is_empty());
-        let sig_fn = v.script_signal.val(ctx);
-        let s = call_fn_val(ctx, sig_fn, Val::UNDEFINED, &[])?;
-        let pin = JsVal::pin(ctx, s)
-            .ok_or_else(|| JsError::runtime("Server.OnEvent: failed to pin signal"))?;
-        v.half.events.borrow_mut().push((v.vm.get(), prefix, server_filter, pin));
-        Ok(s)
-    });
-    method(ctx, obj, "EncodeUri", |ctx, args| {
-        let text = arg_str(ctx, args, 0)?;
-        let encoded = encode_uri(&text);
-        Ok(ctx.new_str(&encoded))
-    });
-    // The window half's server is the one it works with now; the app half's, the app's own.
     let window = vmx.half.kind == crate::plugin_host::plugin::Kind::Window;
-    method(ctx, obj, "Version", move |ctx, _| {
+    server_binding::register(ctx, obj, spec_half(vmx.half.kind), Rc::new(ServerHost { vmx: vmx.clone(), window }))?;
+    super::net::attach_server_asyncs(ctx, vmx, obj)?;
+    lazy_signals(ctx, vmx, obj, server_binding::SERVICE, server_binding::SIGNALS)
+}
+
+struct ServerHost {
+    vmx: Rc<Vmx>,
+    window: bool,
+}
+
+impl ServerHost {
+    fn server_flag(&self, name: &str, f: impl FnOnce(&App, bool) -> bool) -> JsResult<bool> {
+        cx::read(Dep::Server);
+        with_app(name, |app| Ok(f(app, self.window)))
+    }
+}
+
+impl server_binding::Service for ServerHost {
+    fn invalidate(&self, _ctx: &mut HostCtx<'_>, prefix: String) -> JsResult<()> {
+        let mut map = self.vmx.half.resources.borrow_mut();
+        let before = map.len();
+        map.retain(|key, _| !key.split_once('\n').map_or(key.as_str(), |(_, path)| path).starts_with(&prefix));
+        if map.len() != before {
+            self.vmx.half.epoch.set(self.vmx.half.epoch.get().wrapping_add(1));
+        }
+        Ok(())
+    }
+
+    fn on_event(
+        &self,
+        ctx: &mut HostCtx<'_>,
+        prefix: String,
+        options: Option<spec::ServerEventOptions>,
+    ) -> JsResult<HostHandle<spec::Signal>> {
+        let server_filter = options.and_then(|o| o.server).filter(|s| !s.is_empty());
+        let sig_fn = self.vmx.script_signal.val(ctx);
+        let s = call_fn_val(ctx, sig_fn, Val::UNDEFINED, &[])?;
+        let pin = JsVal::pin(ctx, s).ok_or_else(|| JsError::runtime("Server.OnEvent: failed to pin signal"))?;
+        self.vmx.half.events.borrow_mut().push((self.vmx.vm.get(), prefix, server_filter, pin));
+        Ok(HostHandle::new(s))
+    }
+
+    fn encode_uri(&self, _ctx: &mut HostCtx<'_>, text: String) -> JsResult<Encoded<String>> {
+        Ok(encode_uri(&text).into())
+    }
+
+    // The window half's server is the one it works with now; the app half's, the app's own.
+    fn version(&self, _ctx: &mut HostCtx<'_>) -> JsResult<Option<String>> {
         cx::read(Dep::Server);
         cx::read(Dep::Servers);
-        let ver = with_app("Server.Version", |app| {
-            let own = app.plugins.shared.facts.server_version.clone();
+        with_app("Server.Version", |app| {
             let active = crate::servers::runtime::active(app);
-            if !window || active.is_sidecar() {
-                return Ok(own);
+            if !self.window || active.is_sidecar() {
+                return Ok(own_server_version(app));
             }
-            Ok(opencode_servers::health::version(crate::servers::health::get(active).as_ref())
-                .map(str::to_owned))
-        })?;
-        Ok(match ver {
-            Some(s) => ctx.new_str(&s),
-            None => Val::NULL,
+            Ok(opencode_servers::health::version(crate::servers::health::get(active).as_ref()).map(str::to_owned))
         })
-    });
-    method(ctx, obj, "IsLocal", move |_, _| {
-        cx::read(Dep::Server);
-        with_app("Server.IsLocal", |app| {
-            let is_local = if !window {
+    }
+
+    fn is_local(&self, _ctx: &mut HostCtx<'_>) -> JsResult<bool> {
+        self.server_flag("Server.IsLocal", |app, win| {
+            if !win {
                 crate::servers::runtime::own_server().is_some_and(|s| s.is_local())
             } else {
                 matches!(&*app.source, crate::Source::Live { server, .. } if server.is_local())
-            };
-            Ok(Val::bool(is_local))
+            }
         })
-    });
-    method(ctx, obj, "IsLive", move |_, _| {
-        cx::read(Dep::Server);
-        with_app("Server.IsLive", |app| {
-            let is_live = if !window {
-                crate::servers::runtime::own_server().is_some()
-            } else {
-                app.live()
-            };
-            Ok(Val::bool(is_live))
+    }
+
+    fn is_live(&self, _ctx: &mut HostCtx<'_>) -> JsResult<bool> {
+        self.server_flag("Server.IsLive", |app, win| {
+            if !win { crate::servers::runtime::own_server().is_some() } else { app.live() }
         })
-    });
-    method(ctx, obj, "CanWrite", move |_, _| {
-        cx::read(Dep::Server);
-        with_app("Server.CanWrite", |app| Ok(Val::bool(app.can_write())))
-    });
-    super::net::attach_server_asyncs(ctx, vmx, obj)?;
-    lazy_signals(ctx, vmx, obj, "Server", &["Connected"])
+    }
+
+    fn can_write(&self, _ctx: &mut HostCtx<'_>) -> JsResult<bool> {
+        self.server_flag("Server.CanWrite", |app, _| app.can_write())
+    }
+
+    fn pair_async(
+        &self,
+        _ctx: &mut HostCtx<'_>,
+        options: Option<spec::ServerRequestOptions>,
+        done: TypedCompleter<Option<spec::PairingCode>>,
+    ) -> JsResult<()> {
+        super::net::pair_spec(options, done, !self.window)
+    }
+
+    fn rpc_async(
+        &self,
+        ctx: &mut HostCtx<'_>,
+        rpc_id: String,
+        method: String,
+        input: Option<Val>,
+        options: Option<spec::ServerRequestOptions>,
+        done: TypedCompleter<spec::ServerResponse>,
+    ) -> JsResult<()> {
+        super::net::rpc_spec(ctx, rpc_id, method, input, options, done, !self.window)
+    }
+}
+
+/// The app's own server version: live sidecar health probe first (tracks restarts, dynamic ports,
+/// and upgrades), then the initial `/api/info` read (non-deferred or explicit `--server`), then
+/// the bundled/resolved CLI version when this process manages its own local sidecar.
+fn own_server_version(app: &App) -> Option<String> {
+    let non_empty = |s: &str| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    };
+    if let Some(ver) = opencode_servers::health::version(
+        crate::servers::health::get(&opencode_kit::servers::ServerKey::sidecar()).as_ref(),
+    )
+    .and_then(non_empty)
+    {
+        return Some(ver);
+    }
+    if let Some(ver) = app.plugins.shared.facts.server_version.as_deref().and_then(non_empty) {
+        return Some(ver);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::servers::sidecar::managed() {
+        return crate::servers::sidecar::cached_cli_version();
+    }
+    None
 }
 
 /// A cached read's key: its server's, then its path (`(ServerKey, path)`).
 fn resource_key(server: &opencode_kit::servers::ServerKey, path: &str) -> String {
     format!("{server}\n{path}")
+}
+
+fn evict_half_resources(
+    app: &App,
+    half: &crate::plugin_host::plugin::Half,
+    map: &mut std::collections::HashMap<String, Resource>,
+    protect_key: &str,
+    now: rune::time::Instant,
+) {
+    // Fail closed if `reads` is currently borrowed mutably so we never misclassify live entries.
+    let Ok(reads) = half.reads.try_borrow() else { return };
+    let is_referenced = |key: &str| {
+        reads.values().any(|deps| deps.iter().any(|d| matches!(d, Dep::Resource(_, k) if k == key)))
+    };
+    evict_resources_lru(
+        map,
+        protect_key,
+        app.active_session_id(),
+        app.panel_session_id(),
+        is_referenced,
+        now,
+    );
 }
 
 fn land(
@@ -604,12 +733,17 @@ fn land(
     let Some(half) = app.plugins.half(plugin) else { return };
     let mut map = half.resources.borrow_mut();
     let Some(r) = map.get_mut(key) else { return };
+    let landed_bytes = answer.as_ref().ok().map(approx_fetched_bytes);
+    let prev_payload_gen = r.ticket.body().map(|b| b.payload_generation);
     let generation = half.resource_generation.get().saturating_add(1);
     let before = r.ticket.generation();
-    let (ticket, _) =
-        std::mem::take(&mut r.ticket).step(TicketEvent::Land { attempt, generation, answer });
+    let (ticket, _) = std::mem::take(&mut r.ticket).step(TicketEvent::Land { attempt, generation, answer });
     r.ticket = ticket;
     if r.ticket.generation() != before {
+        r.on_land(prev_payload_gen, landed_bytes);
+        let now = rune::time::Instant::now();
+        r.touch(next_resource_tick(), now);
+        evict_half_resources(app, &half, &mut map, key, now);
         half.resource_generation.set(generation);
         tx.instant();
     }

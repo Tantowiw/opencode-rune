@@ -194,10 +194,18 @@ impl Snoozed {
                 let before = self.away.len();
                 // Opened again by hand: no longer snoozed.
                 self.away.retain(|a| !shown.holds(&a.tab));
-                let (mut due, away): (Vec<Away>, Vec<Away>) = std::mem::take(&mut self.away).into_iter().partition(|a| !on || a.until_ms <= now_ms);
+                let mut due: Vec<(usize, Away)> = Vec::new();
+                let mut away: Vec<Away> = Vec::new();
+                for (seq, item) in std::mem::take(&mut self.away).into_iter().enumerate() {
+                    if !on || item.until_ms <= now_ms {
+                        due.push((seq, item));
+                    } else {
+                        away.push(item);
+                    }
+                }
                 self.away = away;
-                due.sort_by_key(|a| a.until_ms);
-                let mut out: Vec<Effect> = due.into_iter().map(|a| Effect::Back(a, How::Due)).collect();
+                due.sort_unstable_by_key(|(seq, a)| (a.until_ms, *seq));
+                let mut out: Vec<Effect> = due.into_iter().map(|(_, a)| Effect::Back(a, How::Due)).collect();
                 if self.away.len() != before {
                     out.push(Effect::Save);
                 }
@@ -246,7 +254,7 @@ impl Snoozed {
     /// The snoozed tabs, soonest back first.
     pub fn list(&self) -> Vec<&Away> {
         let mut list: Vec<&Away> = self.away.iter().collect();
-        list.sort_by_key(|a| a.until_ms);
+        list.sort_unstable_by_key(|&a| (a.until_ms, std::ptr::from_ref(a).addr()));
         list
     }
 
@@ -378,7 +386,7 @@ pub fn snooze(s: &mut App, uid: &str, until_ms: i64, tx: &mut Tx) {
     *s.gestures.tab_closed_ms = closed_ms;
     let effects = s.kernel.slots.get_mut(&SNOOZE).step(Event::Snoozed(Away { tab, index, until_ms }));
     run(s, effects, tx);
-    let title = opencode_i18n::t!("rune.tabs.snooze.until", time = when(until_ms, *s.now_ms));
+    let title = opencode_i18n::t!("rune.tabs.snooze.until", time = when(until_ms, s.now_minute_ms()));
     crate::undo::offer_now(s, &title, crate::undo::Undoable::Snoozed { uid: uid.to_owned(), shown });
 }
 
@@ -433,7 +441,7 @@ fn when(at_ms: i64, now_ms: i64) -> String {
 /// it back now (`wake:<uid>`).
 fn row(s: &App, away: &Away) -> Item {
     let (title, dir) = title(s, away);
-    Item::new(format!("wake:{}", away.tab.uid()), tab_title(&title)).project(dir).note(when(away.until_ms, *s.now_ms))
+    Item::new(format!("wake:{}", away.tab.uid()), tab_title(&title)).project(dir).note(when(away.until_ms, s.now_minute_ms()))
 }
 
 /// The Snoozed group's rows whose title `keep` keeps, soonest back first.
@@ -453,7 +461,7 @@ pub fn rows(s: &App, keep: impl Fn(&str) -> bool) -> Vec<Item> {
 /// A snoozed tab's title and folder, read as its tab would.
 fn title(s: &App, away: &Away) -> (String, String) {
     let info = (away.tab.server == *crate::servers::runtime::active(s)).then(|| s.session(&away.tab.id)).flatten();
-    let title = info.map_or(away.tab.title.as_str(), |i| i.title.as_str());
+    let title = info.map_or(away.tab.title.as_str(), |i| &*i.title);
     let dir = if away.tab.directory.is_empty() { info.map_or("", |i| i.directory.as_str()) } else { away.tab.directory.as_str() };
     (title.to_owned(), dir.to_owned())
 }
@@ -468,7 +476,7 @@ pub fn menu_lines(s: &App, uid: &str) -> Vec<Line> {
 
 /// The Snooze submenu itself.
 pub fn submenu(s: &App) -> Menu {
-    let now = *s.now_ms;
+    let now = s.now_minute_ms();
     let mut menu = Menu::new(opencode_i18n::t!("rune.tabs.snooze"))
         .min_width(272.0)
         .items(For::ALL.map(|f| Item::new(f.id(), f.label()).note(when(f.until(now), now))));

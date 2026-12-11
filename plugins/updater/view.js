@@ -5,8 +5,8 @@ const ui = require("@opencode/ui");
 
 const view = {};
 
-// Preferences > Updates: Release notes, desktop opt-in Install updates on quit (opencode#66501),
-// and Check for updates with the one action the state offers.
+// Preferences > Updates: Release notes, desktop automatic checks (opencode#68277), macOS/Windows
+// opt-in Install updates on quit (opencode#66501), and Check for updates.
 view.section = function (i18n, v, input) {
     const rows = [
         ui.settingsRow(
@@ -25,6 +25,26 @@ view.section = function (i18n, v, input) {
             })
         ),
     ];
+    if (input.showAutoCheck) {
+        rows.push(
+            ui.settingsRow(
+                {
+                    id: "settings-auto-check",
+                    title: i18n.T("autoCheck.title"),
+                    description: i18n.T("autoCheck.description"),
+                },
+                ui.switch({
+                    key: "auto-check-switch",
+                    label: i18n.T("autoCheck.title"),
+                    disabled: input.autoCheckDisabled,
+                    checked: input.autoCheckDisabled ? false : input.autoCheck,
+                    onChange: (event) => {
+                        input.toggleAutoCheck(event.checked === true);
+                    },
+                })
+            )
+        );
+    }
     if (input.showInstallOnQuit) {
         rows.push(
             ui.settingsRow(
@@ -45,19 +65,32 @@ view.section = function (i18n, v, input) {
             )
         );
     }
+    // While a check or download runs: the button's loader, the step and its percent in the
+    // description, and a 3 pt bar under the button.
+    const button = ui.button({
+        key: "check-updates-button",
+        text: i18n.T(input.label),
+        disabled: !input.enabled,
+        loading: input.busy === true,
+        onPress: input.run,
+    });
+    const control =
+        input.progress != null
+            ? ui.col({ key: "check-updates-control", gap: 6, align: "end" }, [
+                  button,
+                  ui.box({ key: "check-updates-progress", w: 120, h: 3, radius: 1.5, fill: "surface-4", clip: true }, [
+                      ui.box({ w: `${Math.round(Math.max(0, Math.min(1, input.progress)) * 100)}%`, h: "full", fill: "icon-base" }),
+                  ]),
+              ])
+            : button;
     rows.push(
         ui.settingsRow(
             {
                 id: "settings-check-updates",
                 title: i18n.T("check.title"),
-                description: i18n.T(input.description || "check.description"),
+                description: input.progressLine || i18n.T(input.description || "check.description"),
             },
-            ui.button({
-                key: "check-updates-button",
-                text: i18n.T(input.label),
-                disabled: !input.enabled,
-                onPress: input.run,
-            })
+            control
         )
     );
     return ui.settingsList({ key: "settings-updates", title: i18n.T("section.title") }, rows);

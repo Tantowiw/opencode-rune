@@ -13,10 +13,25 @@ static FIRST_LAUNCH: AtomicBool = AtomicBool::new(false);
 /// (`lifecycle/onboarding.ts`, `renderer/onboarding`) makes `Documents/Default Project`, adds it as
 /// a project and opens a new session there with its composer ready, rather than an empty Home.
 pub(super) fn first_launch(s: &mut App, tx: &mut Tx) {
-    if !s.window.fresh || !s.persists() || *s.route != Route::Home || !s.tabs.is_empty() || !crate::servers::list().is_empty() {
+    if !s.window.fresh
+        || !s.persists()
+        || *s.route != Route::Home
+        || !s.tabs.is_empty()
+        || !crate::servers::list().is_empty()
+        || crate::servers::local_server_disabled()
+        || !crate::servers::runtime::is_local_sidecar(crate::servers::runtime::active(s))
+        || crate::storage::json("opencode.settings", "firstLaunchOnboardingComplete").and_then(|v| v.as_bool()) == Some(true)
+    {
         return;
     }
-    if FIRST_LAUNCH.swap(true, Ordering::Relaxed) {
+    // The packet can arrive before the import report. Recheck all conditions after adoption
+    // so a returning user never gets a default tab while Desktop's snapshot is unavailable.
+    if !crate::storage::is_ready() {
+        let deliver = s.deliverer();
+        crate::storage::with_storage(move |_| deliver(Box::new(first_launch)));
+        return;
+    }
+    if crate::storage::seed_deferred() || FIRST_LAUNCH.swap(true, Ordering::Relaxed) {
         return;
     }
     let Some(dir) = documents_dir().map(|d| d.join(opencode_i18n::t!("desktop.onboarding.defaultProject"))) else { return };

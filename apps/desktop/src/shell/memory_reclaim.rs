@@ -1,106 +1,200 @@
 //! Memory reclamation across active and parked servers: runs on `App::rest`, immediately on
-//! tab close / tab switch, and on a quiet 30-second periodic sweep while active so animations
-//! (such as the Thinking spinner or blinking caret) never block reclamation indefinitely.
+//! tab close / tab switch, on a quiet 30-second active sweep, and on a 5-minute active maintenance
+//! cadence (`maintenance`) so animations or live overlays never starve safe rest-only cleanups.
+
+mod keep;
+mod maintenance;
+mod sweep;
+mod trim;
 
 use std::collections::HashSet;
 
 use opencode_kit::servers::ServerKey;
+use rune::Tracked;
 
+use self::keep::{
+    ServerKeep, UserRetainEvent, UserRetainState, collect_active_candidates, collect_all_kept,
+    hash_transcript_key, push_surviving_hashes, retain_global_user_messages, run_user_retain,
+    stale_slot_keys, step_user_retain,
+};
+use self::maintenance::{
+    MaintenanceState, SweepMode, commit_phase, drop_transcripts_off_ui as offload_transcripts,
+    reset_on_rest, run_tail_hooks, sweep_media_store, take_periodic_mode, take_rested_due,
+    trim_media_after_tab_close,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use self::sweep::{InputActivity, InputEvent, step_input_activity};
+use self::sweep::{MemorySweep, SweepEffect, SweepEvent, step_sweep};
 use crate::{App, Route, files, windows};
 
-/// Periodic quiet sweep cadence while the window is active and `App::on_rest` cannot fire.
-const SWEEP_INTERVAL_SECS: f64 = 30.0;
+/// Process-wide (UI-thread) mimalloc purge cadence and sharp-drop gate on Linux / other Unix.
+///
+/// `baseline_retained` stores Linux anonymous resident memory (`RssAnon`, falling back to total
+/// resident) sampled right after a forced purge (or first active sweep after start/rest) so static
+/// driver/VRAM mappings do not pin the 60 s high-overhead branch. Windows uses `SegmentHeap`
+/// (off-UI `HeapOptimizeResources + HeapCompact` gated in `maintenance::win_optimize`, plus
+/// all-windows-idle `App::on_rest`; PR #2496, #2685, #2712) and macOS relies on `libmalloc`
+/// auto-scavenging (PR #2814).
+#[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
+mod linux_purge;
 
-/// Explicit state machine for the periodic quiet memory sweep.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) enum MemorySweep {
-    /// Window is idle/rested; no periodic timer is armed until activity resumes.
-    #[default]
-    Rested,
-    Scheduled { due: f64 },
+/// Process-wide (UI-thread) gate for Windows `SegmentHeap` compaction on all-windows idle.
+/// Tracking the two most recent distinct window tags yields exact `max { t : tag != resting }`
+/// across any window count in O(1) space without leaks, and skips back-to-back duplicate compactions.
+#[cfg(target_os = "windows")]
+mod win_compact;
+
+#[derive(Default)]
+pub(crate) struct SweepSlot {
+    phase: MemorySweep,
+    user_retain: UserRetainState,
+    maintenance: MaintenanceState,
+    closed_review: std::cell::Cell<trim::ClosedReviewState>,
+    #[cfg(not(target_arch = "wasm32"))]
+    last_input: std::cell::Cell<InputActivity>,
 }
 
-enum SweepEvent {
-    Poll { now: f64, active: bool },
-    Rested,
-}
+pub(crate) static SWEEP: opencode_kernel::Slot<SweepSlot> = opencode_kernel::Slot::new();
 
-enum SweepEffect {
-    None,
-    Schedule(f64),
-    Run { reschedule: Option<f64> },
-}
-
-fn step_sweep(state: &mut MemorySweep, event: SweepEvent) -> SweepEffect {
-    match (*state, event) {
-        (MemorySweep::Rested, SweepEvent::Poll { now, active: true }) => {
-            let due = now + SWEEP_INTERVAL_SECS;
-            *state = MemorySweep::Scheduled { due };
-            SweepEffect::Schedule(due)
-        }
-        (MemorySweep::Rested, SweepEvent::Poll { active: false, .. }) => SweepEffect::None,
-        (MemorySweep::Scheduled { due }, SweepEvent::Poll { now, active }) if now + 1e-6 >= due => {
-            if active {
-                let next = now + SWEEP_INTERVAL_SECS;
-                *state = MemorySweep::Scheduled { due: next };
-                SweepEffect::Run { reschedule: Some(next) }
-            } else {
-                *state = MemorySweep::Rested;
-                SweepEffect::Run { reschedule: None }
-            }
-        }
-        // Already armed on Rune's clock; do not re-push a new wake deadline on every poll.
-        (MemorySweep::Scheduled { .. }, SweepEvent::Poll { .. }) => SweepEffect::None,
-        (_, SweepEvent::Rested) => {
-            *state = MemorySweep::Rested;
-            SweepEffect::None
-        }
+#[cfg(not(target_arch = "wasm32"))]
+fn record_input_activity(s: &mut App, event: InputEvent) -> InputActivity {
+    if let Some(sl) = s.kernel.slots.try_untracked(&SWEEP) {
+        let prev = sl.last_input.get();
+        let mut next = prev;
+        step_input_activity(&mut next, event);
+        if next != prev { sl.last_input.set(next); }
+        return next;
     }
+    if matches!(event, InputEvent::Poll { input_waiting: true, .. }) {
+        let mut next = InputActivity::Quiet;
+        step_input_activity(&mut next, event);
+        s.kernel.slots.get_or_default(&SWEEP).last_input.set(next);
+        return next;
+    }
+    InputActivity::Quiet
 }
 
-pub(crate) static SWEEP: opencode_kernel::Slot<MemorySweep> = opencode_kernel::Slot::new();
+fn run_periodic_sweep(s: &mut App, now: f64, input_waiting: bool) {
+    let mode = take_periodic_mode(s, now, input_waiting);
+    sweep_all(s, mode, now, input_waiting);
+    #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
+    linux_purge::run_active_purge(linux_purge::SweepKind::Periodic);
+}
 
-/// Quiet periodic sweep called from `tick::poll`: reclaims closed sessions and enforces decoded
-/// image budgets across active and parked servers while active without forcing a redraw or
-/// re-arming periodic wakes once rested.
-pub(crate) fn poll(s: &mut App, tx: &mut rune::Tx, changed: bool) {
-    let now = *s.clock;
-    let active = changed || !s.running.is_empty();
-    let prev = s.kernel.slots.try_untracked(&SWEEP).copied().unwrap_or_default();
+/// `App::on_active_trim`: bounded periodic sweep wired to Rune's 30 s `SUSTAINED_TRIM_AFTER`
+/// schedule (`RestEffect::TrimUnused`, zero idle wakeups). Rune only populates `Tx::input_waiting`
+/// inside `poll`, so recent-input deferral reads `SweepSlot::last_input`; shared plugin
+/// app-halves and Linux periodic purges deduplicate across windows (>= 25 s).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn active_trim(s: &mut App, tx: &mut rune::Tx) -> bool {
+    let now = tx.clock();
+    let (prev, last_input) = s
+        .kernel
+        .slots
+        .try_untracked(&SWEEP)
+        .map_or((MemorySweep::Rested, InputActivity::Quiet), |sl| (sl.phase, sl.last_input.get()));
     let mut next = prev;
-    let effect = step_sweep(&mut next, SweepEvent::Poll { now, active });
-    if next != prev {
-        *s.kernel.slots.get_or_default(&SWEEP) = next;
+    let effect = step_sweep(&mut next, SweepEvent::ActiveTrim { now, last_input });
+    if next != prev { commit_phase(s, prev, next, now); }
+    if matches!(effect, SweepEffect::Run) {
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        if matches!(prev, MemorySweep::DropScheduled { .. }) { linux_purge::cancel_fast_sweep(); }
+        run_periodic_sweep(s, now, false);
     }
-    match effect {
-        SweepEffect::None => {}
-        SweepEffect::Schedule(due) => tx.wake_at(due),
-        SweepEffect::Run { reschedule } => {
-            sweep_all(s, false);
-            if let Some(due) = reschedule {
-                tx.wake_at(due);
-            }
-        }
-    }
-}
-
-/// `App::on_rest`: full rest across the active server and every parked server, plus registered
-/// rest hooks and `mimalloc` purging. Disarms the periodic sweep until activity resumes.
-pub(crate) fn rest_all(s: &mut App, _: &mut rune::Tx) -> bool {
-    let prev = s.kernel.slots.try_untracked(&SWEEP).copied().unwrap_or_default();
-    let mut next = prev;
-    let _ = step_sweep(&mut next, SweepEvent::Rested);
-    if next != prev {
-        *s.kernel.slots.get_or_default(&SWEEP) = next;
-    }
-    sweep_all(s, true);
     false
 }
 
-/// Immediate cleanup when switching to another tab: closes any open full-resolution lightbox and
-/// trims background decoded image pixels down to rest budgets.
-pub(crate) fn on_tab_switched(s: &mut App) {
-    s.composer_ext.attach.store.on_tab_switch();
+/// Quiet sweep hook called from `tick::poll`: tracks input quiescence, drains deferred trims,
+/// handles passive hidden/headless fallback (zero wake timers on native desktop), keeps `wasm32`'s
+/// 30 s wake, 5-minute maintenance checks, Linux's 5 s sharp live-heap drop release, and Windows
+/// all-window idle tracking.
+pub(crate) fn poll(s: &mut App, tx: &mut rune::Tx, changed: bool) {
+    #[cfg(target_os = "windows")]
+    let _ = win_compact::on_event(&Tracked::untracked(&s.window).id, false);
+    let now = *s.clock;
+    let active = changed || !s.running.is_empty();
+    let input_waiting = tx.input_waiting();
+    #[cfg(target_os = "windows")]
+    if input_waiting {
+        maintenance::note_windows_input_activity();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let last_input = record_input_activity(s, InputEvent::Poll { now, input_waiting });
+    let prev = s.kernel.slots.try_untracked(&SWEEP).map_or(MemorySweep::Rested, |sl| sl.phase);
+    let mut next = prev;
+    let effect = step_sweep(&mut next, SweepEvent::Poll {
+        now,
+        active,
+        #[cfg(not(target_arch = "wasm32"))]
+        last_input,
+    });
+    #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
+    let effect = if (active || !matches!(prev, MemorySweep::Rested))
+        && linux_purge::observe_live_heap()
+        && matches!(effect, SweepEffect::None)
+        && matches!(next, MemorySweep::Scheduled { due } if now + linux_purge::FAST_DROP_DELAY_SECS + 1e-6 < due)
+        && let Some(epoch) = linux_purge::try_arm_fast_sweep()
+    {
+        step_sweep(&mut next, SweepEvent::SharpDrop { now, epoch })
+    } else {
+        effect
+    };
+    if next != prev { commit_phase(s, prev, next, now); }
+    match effect {
+        SweepEffect::None if matches!(next, MemorySweep::Rested) && take_rested_due(s, now, tx) => {
+            sweep_all(s, SweepMode::Maintenance, now, false);
+        }
+        SweepEffect::None => {}
+        #[cfg(any(target_arch = "wasm32", not(any(target_os = "windows", target_os = "macos"))))]
+        SweepEffect::Schedule(due) => tx.wake_at(due),
+        SweepEffect::Run => run_periodic_sweep(s, now, input_waiting),
+        #[cfg(target_arch = "wasm32")]
+        SweepEffect::RunAndSchedule(due) => {
+            run_periodic_sweep(s, now, input_waiting);
+            tx.wake_at(due);
+        }
+        #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
+        SweepEffect::RunFastDrop { epoch } if linux_purge::claim_fast_sweep(epoch) => {
+            sweep_all(s, SweepMode::Active, now, input_waiting);
+            linux_purge::run_active_purge(linux_purge::SweepKind::FastDrop);
+        }
+        #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
+        SweepEffect::RunFastDrop { .. } => {}
+    }
+}
+
+/// `App::on_rest`: full rest across active and parked servers, registered rest hooks, and
+/// platform heap purging/compaction. Disarms periodic sweep and resets the 5-minute maintenance clock.
+pub(crate) fn rest_all(s: &mut App, tx: &mut rune::Tx) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = record_input_activity(s, InputEvent::Rested);
+    reset_on_rest(s);
+    sweep_all(s, SweepMode::FullRest, tx.clock(), false);
+    opencode_storage::trim_cold();
+    #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
+    {
+        crate::purge_free_pages();
+        linux_purge::note_full_rest();
+    }
+    #[cfg(target_os = "windows")]
+    if win_compact::on_event(&Tracked::untracked(&s.window).id, true)
+        && maintenance::can_windows_rest_compact()
+        && crate::purge_free_pages()
+    {
+        maintenance::on_windows_full_rest();
+    }
+    crate::shell::perf::on_rest(s, tx);
+    false
+}
+
+/// Immediate cleanup when switching to another tab: closes any open lightbox, drains parked peer
+/// pixels, and dehydrates departing-tab pixels while pinning the incoming tab's warm images.
+pub(crate) fn on_tab_switched(s: &mut App, incoming_session: Option<&str>) {
+    maintenance::on_tab_switched(s, incoming_session);
+}
+
+pub(crate) fn drop_transcripts_off_ui(transcripts: Vec<opencode_kit::model::Transcript>) {
+    offload_transcripts(transcripts);
 }
 
 /// Immediate cleanup when closing a session tab: unloads its transcript, page cache, review diffs,
@@ -110,10 +204,8 @@ pub(crate) fn on_tab_closed(s: &mut App, server: &ServerKey, id: &str, was_shown
     let id = id.to_owned();
     let other_unreported = windows::any_other_window_unreported(&s.window.id);
     let mut dropped_ids = Vec::new();
-    let _ = crate::servers::runtime::with_server(s, server, |s| {
-        if was_shown {
-            s.composer_ext.attach.store.on_tab_switch();
-        }
+    if crate::servers::runtime::with_server(s, server, |s| {
+        let mut dropped_transcripts = Vec::new();
         let active_server = crate::servers::runtime::active(s).clone();
         let other_shown = windows::other_windows_shown(&s.window.id, &active_server);
         let held_opening = s.opening.as_ref().and_then(|o| match &o.from {
@@ -128,28 +220,39 @@ pub(crate) fn on_tab_closed(s: &mut App, server: &ServerKey, id: &str, was_shown
                 || s.queue.starts.has(sid)
                 || other_shown.iter().any(|r| r == sid)
         };
-        if kept_here(&id) {
-            return;
-        }
-        let subagents: Vec<String> = s
-            .transcripts
-            .keys()
-            .filter(|sid| *sid != &id && s.ancestors(sid).any(|a| a == id) && !s.ancestors(sid).any(&kept_here))
-            .cloned()
-            .collect();
-        for sid in std::iter::once(id.clone()).chain(subagents) {
-            if !other_unreported {
-                s.pages.forget(&sid);
-                s.transcripts.remove(&sid);
-                s.context_windows.forget(active_server.as_str(), &sid);
+        if !kept_here(&id) {
+            let subagents: Vec<String> = s.transcripts.keys()
+                .filter(|sid| *sid != &id && s.ancestors(sid).any(|a| a == id) && !s.ancestors(sid).any(&kept_here))
+                .cloned()
+                .collect();
+            for sid in std::iter::once(id.clone()).chain(subagents) {
+                crate::restore::clear_boot_preview(s, &active_server, &sid);
+                if !other_unreported {
+                    s.pages.forget(&sid);
+                    if let Some(t) = s.transcript_edits.remove(&mut s.transcripts, &sid) { dropped_transcripts.push(t); }
+                    s.context_windows.forget(active_server.as_str(), &sid);
+                    if Tracked::untracked(&s.launch).cold_transcripts.contains_key(&sid) { s.launch.cold_transcripts.remove(&sid); }
+                }
+                dropped_ids.push(sid);
             }
-            dropped_ids.push(sid);
         }
-        if !was_shown {
-            s.composer_ext.attach.store.trim_active();
-        }
-    });
+        // Release closed-tab cold chunks and shared tool-part inline `Arc`s before
+        // `trim_media_after_tab_close` so `prune_orphan_inline` reclaims closed inline pixels now.
+        offload_transcripts(dropped_transcripts);
+        trim_media_after_tab_close(s, was_shown, !dropped_ids.is_empty());
+    }).is_none()
+        && !s.tabs.iter().any(|t| !t.is_draft() && t.server == *server && t.id == id)
+        && !matches!(&*s.route, Route::Session { server: srv, id: rid } if srv == server && *rid == id)
+    {
+        crate::restore::clear_boot_preview(s, server, &id);
+    }
     // Drop server-agnostic per-window slots only for sessions not open under another server key.
+    let other_all_shown = if !other_unreported && !dropped_ids.is_empty() {
+        windows::other_windows_all_shown(&s.window.id)
+    } else {
+        Vec::new()
+    };
+    let mut forget_tls = Vec::new();
     for sid in &dropped_ids {
         let open_elsewhere = s.tabs.iter().any(|t| !t.is_draft() && t.id == *sid)
             || matches!(&*s.route, Route::Session { id: rid, .. } if rid == sid)
@@ -157,199 +260,179 @@ pub(crate) fn on_tab_closed(s: &mut App, server: &ServerKey, id: &str, was_shown
         if open_elsewhere {
             continue;
         }
-        s.kernel.slots.get_mut(&crate::review::REVIEW).sessions.remove(sid);
-        {
-            let f = s.kernel.slots.get_mut(&files::FILES);
-            f.sessions.remove(sid);
-            f.reads.forget_session(sid);
-            files::watch::forget_session(s, sid);
-        }
+        s.kernel.slots.get_mut(&crate::review::REVIEW).remove_session(sid);
+        forget_files_session_all(s, sid);
         s.turn_diffs.forget(sid);
+        crate::panels::width::forget_session_compact(s, sid);
+        if !other_unreported && !other_all_shown.iter().any(|r| r == sid) {
+            forget_tls.push(sid.clone());
+        }
+    }
+    if !forget_tls.is_empty() {
+        session_view::forget_sessions(&forget_tls);
     }
     if !other_unreported && !dropped_ids.is_empty() {
         retain_global_user_messages(s);
+        if s.kernel.slots.try_untracked(&SWEEP).is_some() {
+            let dropped = dropped_ids.iter().map(|sid| hash_transcript_key(server, sid)).collect();
+            let _ = step_user_retain(&mut s.kernel.slots.get_or_default(&SWEEP).user_retain, UserRetainEvent::ExternalRetained { dropped });
+        }
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    crate::purge_free_pages();
+    #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
+    {
+        // Windows skips synchronous tab-close compaction (active off-UI `HeapCompact` runs via
+        // `maintenance::win_optimize` and all-windows-idle compaction runs on `on_rest`);
+        // macOS relies on `libmalloc` auto-scavenging. On Linux this runs `mi_collect(true)`.
+        crate::collect_thread_heap();
+        linux_purge::note_external_purge();
+    }
 }
 
-fn sweep_all(s: &mut App, full_rest: bool) {
-    let scheduler = s.kernel.scheduler.clone();
-    let has_rest_hooks = scheduler.rest_names().next().is_some();
-    let other_unreported = windows::any_other_window_unreported(&s.window.id);
+fn forget_files_session_all(s: &mut App, sid: &str) {
+    let f = s.kernel.slots.get_mut(&files::FILES);
+    f.remove_session(sid);
+    f.reads.forget_session(sid);
+    files::watch::forget_session(s, sid);
+}
 
-    // Sweep every server half this window holds (active + parked) using per-server tab visibility.
+#[derive(Default)]
+struct SweepAccum {
+    kept_ids: HashSet<String>,
+    keep_dirs: HashSet<String>,
+    transcript_hashes: Vec<u64>,
+    removed_any: bool,
+    rest_search: bool,
+}
+
+fn sweep_all(s: &mut App, mode: SweepMode, now: f64, input_waiting: bool) {
+    let full_rest = mode == SweepMode::FullRest;
+    let other_unreported = windows::any_other_window_unreported(&Tracked::untracked(&s.window).id);
     let initial_active = crate::servers::runtime::active(s).clone();
     let keys = s.checkout.keys();
-    let mut all_kept_ids: HashSet<String> = HashSet::new();
-    let mut all_keep_dirs: HashSet<String> = HashSet::new();
-    let mut removed_any = false;
+    let candidates = (!full_rest).then(|| collect_active_candidates(s));
+    let mut acc = SweepAccum {
+        rest_search: mode == SweepMode::Maintenance && !crate::switcher::is_search_open(s),
+        ..Default::default()
+    };
     for key in &keys {
         let is_initial = *key == initial_active;
-        let _ = crate::servers::runtime::with_server(s, key, |s| {
-            let (kept_ids, keep_dirs, removed) = sweep_current_server(s, other_unreported, full_rest, is_initial);
-            all_kept_ids.extend(kept_ids);
-            all_keep_dirs.extend(keep_dirs);
-            removed_any |= removed;
+        let _ = crate::servers::runtime::with_server_no_snap(s, key, |s| {
+            sweep_current_server(s, other_unreported, mode, is_initial, candidates.as_ref(), &mut acc);
         });
     }
-
-    // Prune per-window caches only when there are actually stale entries (avoids dirtying Tracked
-    // cells during quiet 30 s sweeps).
-    let review_gone: Vec<String> = s
-        .kernel
-        .slots
-        .get(&crate::review::REVIEW)
-        .sessions
-        .keys()
-        .filter(|id| !all_kept_ids.contains(*id))
-        .cloned()
-        .collect();
-    if full_rest || !review_gone.is_empty() {
-        let shown_refs: HashSet<&str> = all_kept_ids.iter().map(String::as_str).collect();
-        let review = s.kernel.slots.get_mut(&crate::review::REVIEW);
-        for id in &review_gone {
-            review.sessions.remove(id);
-        }
-        review.prune_cache(&shown_refs, &all_keep_dirs);
+    let (review_gone, files_gone) = stale_slot_keys(s, &acc.kept_ids);
+    let review_plan = trim::review_sweep_plan(s, mode);
+    if !full_rest && (acc.removed_any || !review_gone.is_empty() || !files_gone.is_empty() || review_plan.check) {
+        (acc.kept_ids, acc.keep_dirs) = collect_all_kept(s, &keys, !review_gone.is_empty() || review_plan.check);
     }
-    let files_gone: Vec<String> = s
-        .kernel
-        .slots
-        .get(&files::FILES)
-        .sessions
-        .keys()
-        .filter(|id| !all_kept_ids.contains(*id))
-        .cloned()
-        .collect();
+    if full_rest || !review_gone.is_empty() || review_plan.check {
+        trim::prune_review(s, &review_gone, &acc.kept_ids, &acc.keep_dirs, mode, review_plan);
+    }
     if full_rest || !files_gone.is_empty() {
-        s.kernel.slots.get_mut(&files::FILES).retain_reply_links(|id| all_kept_ids.contains(id));
-        for id in &files_gone {
-            let f = s.kernel.slots.get_mut(&files::FILES);
-            f.sessions.remove(id);
-            f.reads.forget_session(id);
-            files::watch::forget_session(s, id);
-        }
+        s.kernel.slots.get_mut(&files::FILES).retain_reply_links(|id| acc.kept_ids.contains(id));
+        for id in &files_gone { forget_files_session_all(s, id); }
     }
-    if full_rest || removed_any {
-        s.turn_diffs.retain(&|id| all_kept_ids.contains(id));
-        s.timeline_fx.ends.retain_bounded(&|id| all_kept_ids.contains(id), 50);
+    trim::prune_files(s, mode);
+    if full_rest || acc.removed_any {
+        s.turn_diffs.retain(&|id| acc.kept_ids.contains(id));
+        s.timeline_fx.ends.retain_bounded(&|id| acc.kept_ids.contains(id), 50);
     }
-
-    if !other_unreported && (full_rest || removed_any) {
-        retain_global_user_messages(s);
-    }
-
+    trim::trim_turn_diffs(s, mode);
+    opencode_code_view::sweep_syntax_pool(full_rest);
+    run_user_retain(s, acc.transcript_hashes, acc.removed_any, full_rest, other_unreported, input_waiting);
+    // Keep `diagram.rest()` / `MATH.rest()` gated on empty tabs until Files markdown preview,
+    // question dock, and plugin `ui.markdown` surfaces participate in `MATH.hold()`.
     if full_rest && s.tabs.is_empty() && !matches!(&*s.route, Route::Session { .. } | Route::Draft(_)) {
-        s.timeline_fx.diagram.rest();
+        if Tracked::untracked(&s.timeline_fx.diagram).has_restable() {
+            s.timeline_fx.diagram.rest();
+        }
         s.kernel.slots.get(&crate::app::MATH).rest();
     }
-
-    if full_rest && has_rest_hooks {
-        scheduler.run_rest(s, &|id| all_kept_ids.contains(id));
+    run_tail_hooks(s, mode, &acc.kept_ids, now, input_waiting);
+    if matches!(mode, SweepMode::FullRest | SweepMode::Maintenance) {
+        opencode_kit::model::release_tls_zstd_contexts();
     }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    crate::purge_free_pages();
 }
 
-fn sweep_current_server(s: &mut App, other_unreported: bool, full_rest: bool, is_initial: bool) -> (HashSet<String>, HashSet<String>, bool) {
+fn sweep_current_server(
+    s: &mut App,
+    other_unreported: bool,
+    mode: SweepMode,
+    is_initial: bool,
+    candidates: Option<&HashSet<String>>,
+    acc: &mut SweepAccum,
+) {
+    let full_rest = mode == SweepMode::FullRest;
     let active_server = crate::servers::runtime::active(s).clone();
-    let other_shown = windows::other_windows_shown(&s.window.id, &active_server);
-    let route_session = match &*s.route {
-        Route::Session { server, id } if *server == active_server => Some(id.as_str()),
-        _ => None,
-    };
-    let held_opening = s.opening.as_ref().and_then(|o| match &o.from {
-        Route::Session { server, id } if *server == active_server => Some(id.as_str()),
-        _ => None,
-    });
-    let any_tab_here = s.tabs.iter().any(|t| t.server == active_server);
-    let draft_route_here = is_initial && matches!(&*s.route, Route::Draft(_));
-    let session_tabs_here: Vec<&str> = s
-        .tabs
-        .iter()
-        .filter(|t| !t.is_draft() && t.server == active_server)
-        .map(|t| t.id.as_str())
-        .collect();
-    let shown: HashSet<&str> = session_tabs_here
-        .iter()
-        .copied()
-        .chain(route_session)
-        .chain(held_opening)
-        .chain(s.running.iter().map(String::as_str))
-        .chain(other_shown.iter().map(String::as_str))
-        .collect();
-    let kept = |id: &str| s.queue.starts.has(id) || s.ancestors(id).any(|a| shown.contains(a));
-    let gone: Vec<String> = if other_unreported {
-        Vec::new()
-    } else {
-        s.transcripts.keys().filter(|id| !kept(id)).cloned().collect()
-    };
-    let kept_ids: HashSet<String> = shown
-        .iter()
-        .map(|id| (*id).to_owned())
-        .chain(s.sessions.iter().filter(|sess| kept(&sess.id)).map(|sess| sess.id.clone()))
-        .collect();
-    let removed = !gone.is_empty();
-    if full_rest || removed {
-        let keep_pages: HashSet<String> = kept_ids
-            .iter()
-            .cloned()
-            .chain(s.transcripts.keys().filter(|id| other_unreported || kept(id)).cloned())
-            .collect();
-        let keep_id = |id: &str| keep_pages.contains(id);
-        s.pages.rest(&keep_id);
-        s.context_windows.retain(active_server.as_str(), &keep_id);
-    }
-    if removed {
-        let transcripts = &mut *s.transcripts;
-        for id in &gone {
-            transcripts.remove(id);
+    let other_shown = windows::other_windows_shown(&Tracked::untracked(&s.window).id, &active_server);
+    let (any_tab_here, route_here, draft_route_here, gone) = {
+        let (tabs, route) = (Tracked::untracked(&s.tabs), Tracked::untracked(&s.route));
+        let any_tab_here = tabs.iter().any(|t| t.server == active_server);
+        let route_here = matches!(route, Route::Session { server, .. } if *server == active_server);
+        let draft_route_here = is_initial && matches!(route, Route::Draft(_));
+        let transcripts = Tracked::untracked(&s.transcripts);
+        let keep = ServerKeep::new(
+            &active_server, tabs, route, Tracked::untracked(&s.opening).as_ref(),
+            Tracked::untracked(&s.running), &other_shown, Tracked::untracked(&s.queue.starts),
+            &s.sessions, s.kernel.slots.try_untracked(&crate::session_catalog::CATALOG),
+            crate::session_cost::sessions_lineage_version(s),
+        );
+        let gone: Vec<String> = if other_unreported {
+            Vec::new()
+        } else {
+            transcripts.keys().filter(|id| !keep.is_kept(id)).cloned().collect()
+        };
+        push_surviving_hashes(&active_server, transcripts, &gone, &mut acc.transcript_hashes);
+        if let Some(cands) = candidates {
+            for id in cands {
+                if !acc.kept_ids.contains(id) && keep.is_kept(id) {
+                    acc.kept_ids.insert(id.clone());
+                }
+            }
+        } else {
+            keep.extend_all(&mut acc.kept_ids, Some(&mut acc.keep_dirs));
         }
+        let keep_id = |id: &str| (other_unreported && transcripts.contains_key(id)) || keep.is_kept(id);
+        if full_rest || mode == SweepMode::Maintenance || !gone.is_empty() {
+            s.pages.rest_with(&keep_id, !is_initial);
+            s.context_windows.retain(active_server.as_str(), &keep_id);
+        } else { Tracked::untracked(&s.pages).trim_active(&keep_id, !is_initial); }
+        if !is_initial || matches!(mode, SweepMode::Maintenance | SweepMode::FullRest) {
+            let mut keep_dirs: Vec<&str> = Vec::new();
+            for t in tabs {
+                if t.server == active_server && !t.directory.is_empty() && !keep_dirs.contains(&t.directory.as_str()) {
+                    keep_dirs.push(t.directory.as_str());
+                }
+            }
+            keep.push_kept_dirs(&mut keep_dirs);
+            let default_dir = Tracked::untracked(&s.default_dir).as_str();
+            if !default_dir.is_empty() && !keep_dirs.contains(&default_dir) {
+                keep_dirs.push(default_dir);
+            }
+            if is_initial
+                && let Route::Session { server, id } = route
+                && *server == active_server
+                && let Some(dir) = Tracked::untracked(&s.sessions)
+                    .iter()
+                    .find(|sess| sess.id.as_str() == id.as_str())
+                    .map(|sess| sess.directory.as_str())
+                    .filter(|d| !d.is_empty())
+                && !keep_dirs.contains(&dir)
+            {
+                keep_dirs.push(dir);
+            }
+            let _ = s.jobs.server.picker_reads.trim_parked(&keep_dirs);
+        }
+        (any_tab_here, route_here, draft_route_here, gone)
+    };
+    if !is_initial && Tracked::untracked(&s.composer_ext.pickers.catalog).has_inactive_lru() {
+        s.composer_ext.pickers.catalog.clear_inactive_lru();
     }
-    let keep_dirs: HashSet<String> = s
-        .sessions
-        .iter()
-        .filter(|sess| kept_ids.contains(&sess.id))
-        .map(|sess| crate::review::dir_key(&sess.directory))
-        .filter(|d| !d.is_empty())
-        .collect();
-
-    // Servers with no open tabs or route drop all decoded pixels; active servers trim to rest
-    // budgets on idle full rest or keep active viewport budgets during quiet periodic sweeps.
-    if !any_tab_here && route_session.is_none() && !draft_route_here {
-        s.composer_ext.attach.store.rest_pixels();
-    } else if full_rest {
-        s.composer_ext.attach.store.rest();
-    } else {
-        s.composer_ext.attach.store.trim_active();
-    }
-    (kept_ids, keep_dirs, removed)
-}
-
-fn retain_global_user_messages(s: &App) {
-    let active_server = crate::servers::runtime::active(s).clone();
-    let cached = s.pages.user_message_ids();
-    let parked = crate::servers::runtime::parked_user_message_ids(s);
-    let other_cached = windows::other_windows_cached_user_messages(&s.window.id);
-    let other_peer_msgs = crate::servers::runtime::other_peer_user_message_ids(&active_server);
-    let inbox_ids: Vec<&str> = s.inboxes.values().flat_map(|i| i.items.iter().map(|it| it.id.as_str())).collect();
-    let messages: HashSet<&str> = s
-        .transcripts
-        .values()
-        .flat_map(|t| t.messages.iter())
-        .filter_map(|m| match m {
-            opencode_kit::model::Message::User { id, .. } => Some(id.as_str()),
-            _ => None,
-        })
-        .chain(cached.iter().map(String::as_str))
-        .chain(parked.iter().map(String::as_str))
-        .chain(other_cached.iter().map(String::as_str))
-        .chain(other_peer_msgs.iter().map(String::as_str))
-        .chain(inbox_ids)
-        .collect();
-    opencode_kit::model::retain_user_messages(&|id| messages.contains(id));
+    acc.removed_any |= !gone.is_empty();
+    let dropped_transcripts: Vec<_> = gone.iter().filter_map(|id| s.transcript_edits.remove(&mut s.transcripts, id)).collect();
+    offload_transcripts(dropped_transcripts);
+    if acc.rest_search { s.rest_session_search(); }
+    sweep_media_store(s, mode, is_initial, any_tab_here || route_here || draft_route_here, &other_shown);
 }
 
 /// Bounds glibc's per-thread C-library arenas at startup on Linux/glibc before worker threads
@@ -360,17 +443,13 @@ fn retain_global_user_messages(s: &App) {
 #[allow(unsafe_code)]
 pub(crate) fn bound_glibc_arenas() {
     const MAX_ARENAS: libc::c_int = 4;
-    if std::env::var_os("MALLOC_ARENA_MAX").is_some() {
-        return;
-    }
-    if std::env::var_os("GLIBC_TUNABLES")
-        .is_some_and(|v| v.to_string_lossy().contains("glibc.malloc.arena_max"))
+    if std::env::var_os("MALLOC_ARENA_MAX").is_some()
+        || std::env::var_os("GLIBC_TUNABLES")
+            .is_some_and(|v| v.to_string_lossy().contains("glibc.malloc.arena_max"))
     {
         return;
     }
     // SAFETY: `mallopt(M_ARENA_MAX, 4)` is a standard glibc tuning call invoked once at startup
     // before worker threads spawn; failure is harmless and ignored.
-    unsafe {
-        let _ = libc::mallopt(libc::M_ARENA_MAX, MAX_ARENAS);
-    }
+    unsafe { let _ = libc::mallopt(libc::M_ARENA_MAX, MAX_ARENAS); }
 }

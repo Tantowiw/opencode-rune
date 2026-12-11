@@ -146,8 +146,10 @@ string_enum! {
 string_enum! {
     /// A fixed place in the app's shell that a slot fills.
     pub enum SlotName {
-        /// A full-width strip under the window content, above toasts.
+        /// A full-width strip under the window content, above toasts. Receives `{ server?, directory?, sessionId?, width?, height? }`.
         WindowBottom = "window.bottom",
+        /// A full-height column at the logical trailing edge of the window content (left edge in RTL), clear of native titlebar/caption chrome and above window.bottom. Receives `{ server?, directory?, sessionId?, width?, height? }`.
+        WindowRight = "window.right",
         /// The end of the session header, before the usage numbers.
         SessionHeader = "session.header",
         /// Rows in the session's project and location menu.
@@ -624,6 +626,34 @@ string_enum! {
 }
 
 string_enum! {
+    /// Where an image stands (`Images.State`): an explicit machine, loading then loaded or failed.
+    pub enum ImageStatus {
+        /// Its bytes are on their way or decoding, off the UI thread.
+        Loading = "loading",
+        /// Decoded, with a size.
+        Loaded = "loaded",
+        /// It could not be read or decoded, or it has no pixels. It stays failed for the window's life, so later loads of the same source fail at once, as a browser remembers a broken image.
+        Failed = "failed",
+    }
+}
+
+string_enum! {
+    /// Where a video handle stands (`Video.State`): an explicit machine.
+    pub enum VideoStatus {
+        /// Opening the source or decoding its first frame.
+        Loading = "loading",
+        /// Loaded and paused.
+        Ready = "ready",
+        /// Actively playing frames.
+        Playing = "playing",
+        /// Reached the end without looping.
+        Ended = "ended",
+        /// The source could not be opened or decoded.
+        Failed = "failed",
+    }
+}
+
+string_enum! {
     /// An Office document's format.
     pub enum OfficeKind {
         /// Word.
@@ -682,6 +712,20 @@ string_enum! {
         Installing = "installing",
         /// Failed. `error` says why.
         Error = "error",
+    }
+}
+
+string_enum! {
+    /// The step a staging release is at, while `UpdaterState.progress` says how far it is.
+    pub enum UpdaterStage {
+        /// Downloading it: a delta patch or the full archive. `bytesDownloaded` and `totalBytes` say how much.
+        Downloading = "downloading",
+        /// Rebuilding it from the running version and a delta patch.
+        Patching = "patching",
+        /// Unpacking the downloaded archive.
+        Unpacking = "unpacking",
+        /// Checking its signature before it can install.
+        Verifying = "verifying",
     }
 }
 
@@ -1084,5 +1128,37 @@ string_enum! {
         Text = "text",
         /// Return the raw body as a `Uint8Array` in `bytes` (up to 64 MiB).
         Bytes = "bytes",
+    }
+}
+
+string_enum! {
+    /// The resolved physical pane. `dock` is an opening preference, never a resolved pane.
+    pub enum ResolvedPanelPane {
+        /// The upper/primary right-hand side pane.
+        Side = "side",
+        /// The lower right-hand split pane.
+        Split = "split",
+        /// The bottom dock pane across the session.
+        Bottom = "bottom",
+    }
+}
+
+string_enum! {
+    /// Which native GPU vector chart `ui.perfChart` renders from the window's live performance snapshot.
+    pub enum PerfChartKind {
+        /// 180-frame oscilloscope bar histogram with over-budget band, hairline, over-ceiling cap ticks and rolling p99.5 polyline.
+        Histogram = "histogram",
+        /// 180-frame monochrome UI-thread allocation bar lane.
+        Alloc = "alloc",
+        /// Compact horizontal 180-frame seismograph tape.
+        TapeH = "tapeH",
+        /// Compact vertical 180-frame seismograph wall tape (newest at bottom).
+        TapeV = "tapeV",
+        /// Hollow stage attribution donut ring with 1.5° radial kerf cuts.
+        StageRing = "stageRing",
+        /// Process memory area sparkline with dashed peak line, rest-reclaim tick, dashed heap live line and endpoint dot.
+        MemorySpark = "memorySpark",
+        /// Compact process memory area sparkline for the vertical tape strip.
+        MemorySparkMini = "memorySparkMini",
     }
 }

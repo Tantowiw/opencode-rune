@@ -10,7 +10,7 @@ pub use opencode_feature_notifications::{
     Ask, CAP, Choice, Coordinator, Kind, Kinds, Note, NotificationReply, NotificationsHost,
     Notifier, Outcome, PLUGIN_CAP, PluginNotice, Sink, actions, answered, claim_plugin_notice,
     clear_all_extensions, clear_extension, clear_plugin_notifications, extension_notifications_allowed,
-    host, notify_event, on_action, poll, post_extension, post_plugin_os, quitting,
+    has_extension_notifications, host, notify_event, on_action, poll, post_extension, post_plugin_os, quitting,
     seen, take_extension_evicted,
 };
 
@@ -94,7 +94,7 @@ impl NotificationsHost for App {
     fn session_title(&self, session_id: &str) -> Option<String> {
         self.session(session_id)
             .or_else(|| self.inbox_archived().iter().find(|a| a.id == session_id))
-            .map(|s| s.title.clone())
+            .map(|s| s.title.to_string())
     }
 
     fn root_session_id<'a>(&'a self, session_id: &'a str) -> &'a str {
@@ -246,7 +246,7 @@ impl App {
         let server = crate::servers::runtime::active(self);
         if self.tab_layout() != crate::layout_state::TabLayout::Inbox {
             let tab = self.tabs.iter().find(|t| !t.is_draft() && t.id == session_id && t.server == *server)?;
-            let title = self.session(session_id).map_or(tab.title.as_str(), |s| s.title.as_str());
+            let title = self.session(session_id).map_or(tab.title.as_str(), |s| &*s.title);
             return Some(title.to_owned());
         }
         let info = self
@@ -257,7 +257,7 @@ impl App {
             crate::Route::Session { id, server: on } if on == server && (id == session_id || self.root_of(id) == session_id)
         );
         if is_routed {
-            return Some(info.map_or_else(String::new, |s| s.title.clone()));
+            return Some(info.map_or_else(String::new, |s| s.title.to_string()));
         }
         let info = info?;
         if info.parent.is_some() {
@@ -267,18 +267,18 @@ impl App {
             .doc
             .is_pinned(&crate::tabs::pins::PinRef::new(server.clone(), info.id.clone()));
         if is_pinned {
-            return Some(info.title.clone());
+            return Some(info.title.to_string());
         }
         if crate::view::is_automation(&info.title) {
             return None;
         }
-        if info.archived.is_some() {
+        if info.is_archived() {
             let (permission, form) = self.family_requests(&info.id);
             if permission.is_none() && form.is_none() {
                 return None;
             }
         }
-        Some(info.title.clone())
+        Some(info.title.to_string())
     }
 
     /// Whether this window tracks `root_session_id` in Inbox layout across listed servers (used

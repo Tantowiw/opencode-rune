@@ -8,11 +8,10 @@
 //! search, where the path itself or a unique or several files ending with it count; a click
 //! searches again and opens the file, or the Open file picker on the path when several match.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use opencode_kit::client::Server;
 use rune::Tx;
 
 use super::links::{Link, classify, link_directory, open_link};
@@ -48,222 +47,37 @@ impl CodePaths {
 const FOUND_FOR: Duration = Duration::from_secs(60);
 const MISSING_FOR: Duration = Duration::from_secs(5);
 
+/// What a finished reply's inline-code path resolved to on the server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ReplyMatch {
+    /// Matched the path directly without workspace suffix fallback (absolute, `~`, machine,
+    /// existing `../` outside path, or exact workspace-relative path `file == path`).
+    Exact { outside: bool },
+    /// Relative/bare code resolved via workspace suffix search to a different nested path
+    /// (e.g. `opencode.json` -> `tmp/oc-config-backup/opencode.json`).
+    Substituted(String),
+    /// Relative/bare code matched several workspace files; clicking opens the Open file picker.
+    Picker,
+}
+
 mod replies;
+mod resolve;
+mod shadow;
+mod syntax;
 pub(crate) use replies::Replies;
-
-/// Inline code that reads as a path (`inlineCodeKind` `path`): no spaces, URL scheme, code or
-/// glob characters, nor a network share; a folder separator or a dot beside a letter, or a common
-/// file name that has none (`Makefile`).
-pub fn reads_as_path(text: &str) -> bool {
-    const NAMES: &[&str] = &[
-        "CHANGELOG",
-        "CODEOWNERS",
-        "Containerfile",
-        "Dockerfile",
-        "Gemfile",
-        "Justfile",
-        "LICENSE",
-        "Makefile",
-        "Procfile",
-        "README",
-        "Rakefile",
-        "Vagrantfile",
-    ];
-    if text.is_empty() || text.contains(char::is_whitespace) || has_scheme(text) {
-        return false;
-    }
-    if text.contains(['{', '}', '<', '>', '"', '\'', '`', ';', '=', '|', '&', '*', ',']) {
-        return false;
-    }
-    // A network share (`\\host\share`), device path, or remote `file:` URI is never probed.
-    if browser_policy::is_raw_unc_href(text) {
-        return false;
-    }
-    let path = path_line_suffix(text).0;
-    NAMES.contains(&path) || (path.contains(['.', '/', '\\']) && path.contains(|c: char| c.is_ascii_alphabetic()))
-}
-
-/// `scheme://` at the start (`/^[a-z][a-z0-9+.-]*:\/\//i`).
-fn has_scheme(text: &str) -> bool {
-    let Some((head, _)) = text.split_once("://") else { return false };
-    let mut chars = head.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-        && chars.all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
-}
-
-/// `parsePathLineSuffix`: `path#L12`, `path#L12-L20` (columns `C5` dropped), `path:12`,
-/// `path:12:5`, `path:12-20`: the path, and the lines when both are 1 to 1,000,000. A drive's
-/// colon (`C:`) is no line.
-pub fn path_line_suffix(input: &str) -> (&str, Option<(u32, u32)>) {
-    for (i, _) in input.match_indices('#') {
-        if let Some(lines) = hash_lines(&input[i + 1..]) {
-            return (&input[..i], lines);
-        }
-    }
-    for (i, _) in input.match_indices(':') {
-        let path = &input[..i];
-        let drive = path.len() <= 2
-            && path.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-            && path[1..].chars().all(|c| c == ':');
-        if !drive && let Some(lines) = colon_lines(&input[i + 1..]) {
-            return (path, lines);
-        }
-    }
-    (input, None)
-}
-
-/// `L12`, `L12C5`, `L12-L20`, `L12-20C3` (`lineHashSuffixPattern`'s tail).
-fn hash_lines(s: &str) -> Option<Option<(u32, u32)>> {
-    let s = s.strip_prefix(['L', 'l'])?;
-    let (a, rest) = digits(s)?;
-    let rest = column(rest, ['C', 'c']);
-    if rest.is_empty() {
-        return Some(range(a, a));
-    }
-    let rest = rest.strip_prefix('-')?;
-    let rest = rest.strip_prefix(['L', 'l']).unwrap_or(rest);
-    let (b, rest) = digits(rest)?;
-    column(rest, ['C', 'c']).is_empty().then(|| range(a, b))
-}
-
-/// `12`, `12:5`, `12-20`, `12:5-20:3`, each with a trailing `:` allowed (`lineColonSuffixPattern`'s tail).
-fn colon_lines(s: &str) -> Option<Option<(u32, u32)>> {
-    let (a, rest) = digits(s)?;
-    let rest = column(rest, [':', ':']);
-    let (b, rest) = match rest.strip_prefix('-') {
-        Some(r) => {
-            let (b, r) = digits(r)?;
-            (b, column(r, [':', ':']))
-        }
-        None => (a, rest),
-    };
-    matches!(rest, "" | ":").then(|| range(a, b))
-}
-
-fn digits(s: &str) -> Option<(u64, &str)> {
-    let n = s.bytes().take_while(u8::is_ascii_digit).count();
-    (n > 0).then(|| (s[..n].parse::<u64>().unwrap_or(u64::MAX), &s[n..]))
-}
-
-/// `s` past a column (`C5` or `:5`) when one leads it.
-fn column(s: &str, mark: [char; 2]) -> &str {
-    match s.strip_prefix(mark).and_then(digits) {
-        Some((_, rest)) => rest,
-        None => s,
-    }
-}
-
-fn range(a: u64, b: u64) -> Option<(u32, u32)> {
-    let ok = |n: u64| (1..=1_000_000).contains(&n);
-    (ok(a) && ok(b)).then(|| (a.min(b) as u32, a.max(b) as u32))
-}
-
-/// `parseFileLink` for inline code: the path with `/` separators, `./` and `..` collapsed
-/// (a relative path keeps its leading `..`), and its lines.
-fn file_link(code: &str) -> (String, Option<(u32, u32)>) {
-    let raw = code.trim().replace('\\', "/");
-    let (path, lines) = path_line_suffix(&raw);
-    let path = path.strip_prefix("./").unwrap_or(path).trim_end_matches('/');
-    let drive = path.len() >= 3
-        && path.as_bytes()[1] == b':'
-        && path.as_bytes()[2] == b'/'
-        && path.as_bytes()[0].is_ascii_alphabetic();
-    let (prefix, rest) = match () {
-        _ if drive => (&path[..3], &path[3..]),
-        _ if path.starts_with("//") => ("//", &path[2..]),
-        _ if path.starts_with('/') => ("/", &path[1..]),
-        _ => ("", path),
-    };
-    let mut out: Vec<&str> = Vec::new();
-    for part in rest.split('/') {
-        match part {
-            "" | "." => {}
-            ".." if out.last().is_some_and(|l| *l != "..") => {
-                out.pop();
-            }
-            ".." if prefix.is_empty() => out.push(".."),
-            ".." => {}
-            p => out.push(p),
-        }
-    }
-    (format!("{prefix}{}", out.join("/")), lines)
-}
-
-fn is_absolute_link(path: &str) -> bool {
-    path.starts_with('/')
-        || (path.len() >= 3 && path.as_bytes()[0].is_ascii_alphabetic() && &path[1..3] == ":/")
-}
-
-/// What a relative path names in the workspace (`findFileLink`): the path itself when the search
-/// finds it, else the one file ending with it, else the picker on it for several.
-pub(crate) fn execute_resolve_code_link(srv: &Server, dir: &str, path: &str) -> Option<ResolvedCodeLink> {
-    let mut query = path;
-    while let Some(rest) = query.strip_prefix("../") {
-        query = rest;
-    }
-    if query.is_empty() || query == ".." {
-        return None;
-    }
-    let tail = format!("/{query}");
-    let matches: Vec<String> = super::data::fetch_live_find(srv, dir, query, 200)
-        .into_iter()
-        .filter(|f| f == query || f.ends_with(&tail))
-        .collect();
-    if matches.iter().any(|f| f == query) {
-        return Some(ResolvedCodeLink::File(query.to_owned()));
-    }
-    match matches.len() {
-        0 => None,
-        1 => matches.into_iter().next().map(ResolvedCodeLink::File),
-        _ => Some(ResolvedCodeLink::Picker(query.to_owned())),
-    }
-}
-
-/// Checks whether workspace path `target` exists inside `dir` by listing its parent folder.
-pub(crate) fn execute_check_code_path(srv: &Server, dir: &str, target: &str) -> bool {
-    let parent = opencode_kit::path::parent(target);
-    super::data::fetch_live_dir(srv, dir, parent)
-        .is_some_and(|entries| entries.iter().any(|(p, is_dir)| !is_dir && p == target))
-}
-
-/// `checkFileLinkExists` with no base: `~` names the server's `home` (no until it is known,
-/// opencode#65689) and network shares are no; an absolute path is listed in its folder; any other is
-/// searched for.
-fn reply_path_exists(srv: &Server, dir: &str, home: &str, code: &str) -> bool {
-    if browser_policy::is_raw_unc_href(code) {
-        return false;
-    }
-    let (path, _) = file_link(code);
-    let home = home.replace('\\', "/");
-    let expanded = path.strip_prefix("~/").or((path == "~").then_some("")).filter(|_| !home.is_empty()).map(|rest| {
-        let base = home.trim_end_matches('/');
-        if rest.is_empty() { base.to_owned() } else { format!("{base}/{rest}") }
-    });
-    let path = expanded.unwrap_or(path);
-    if path.is_empty() || path.starts_with('~') || path.starts_with("//") || browser_policy::is_raw_unc_href(&path) {
-        return false;
-    }
-    if !is_absolute_link(&path) {
-        return execute_resolve_code_link(srv, dir, &path).is_some();
-    }
-    // On a local server, verify fixed-drive/MNT_LOCAL and zero reparse points BEFORE asking the
-    // server to list an absolute parent directory (prevents zero-click SMB/autofs probes on
-    // mapped drives, `subst`-to-UNC, junctions, or `/net/`).
-    if srv.is_local() {
-        return browser_policy::verify_local_path(&path).is_ok_and(|v| v.is_file);
-    }
-    // Lists the folder instead of reading the file, so a check moves no content.
-    let name = opencode_kit::path::basename(&path);
-    super::data::fetch_live_dir(srv, dir, opencode_kit::path::parent(&path))
-        .is_some_and(|entries| entries.iter().any(|(p, is_dir)| !is_dir && opencode_kit::path::basename(p) == name))
-}
+pub(crate) use resolve::{execute_check_code_path, execute_resolve_code_link};
+use resolve::resolve_reply_path;
+use shadow::{outside_paths_in, shadowed_by_outside};
+pub use syntax::{path_line_suffix, reads_as_path};
+use syntax::{file_link, is_absolute_link, strip_parent_prefix};
 
 /// The single-backtick code spans of Markdown `src` outside fenced blocks that read as paths.
 fn candidates(src: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut fenced = false;
     for line in src.lines() {
-        if line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~") {
+        let lead = line.trim_start();
+        if lead.starts_with("```") || lead.starts_with("~~~") {
             fenced = !fenced;
             continue;
         }
@@ -308,7 +122,7 @@ pub fn check_code_paths(host: &mut dyn FilesHost, sid: &str, path: &str) {
         let ws = host.files_mut().sessions.entry(sid.to_owned()).or_default();
         for code in todo {
             let target = match classify(&code, &base, &dir, &home) {
-                Link::Inside { path, .. } => Some(path),
+                Link::Inside { path, .. } | Link::Machine { path, .. } => Some(path),
                 Link::Web(_) | Link::Heading(_) | Link::Outside { .. } | Link::Skill { .. } => None,
             };
             let known_exists = target.as_ref().is_some_and(|t| ws.known_files.contains(t));
@@ -360,22 +174,88 @@ pub(crate) fn apply_code_path_checked(
     }
 }
 
-/// Paths known to exist now. Reading new candidates starts their checks, not a second view;
-/// neither a streaming block nor a window without a server has anything to check.
-pub fn reply_code_links(host: &dyn FilesHost, body: &str, live: bool) -> Option<Rc<HashSet<String>>> {
+fn format_code_tip(path: &str, lines: Option<(u32, u32)>) -> String {
+    match lines {
+        Some((a, b)) if a == b => format!("{path}:{a}"),
+        Some((a, b)) => format!("{path}:{a}-{b}"),
+        None => path.to_owned(),
+    }
+}
+
+/// Inline code in finished reply `body` known to name a file, mapped to an optional hover tooltip
+/// shown when the resolved target differs from what was written (a workspace suffix match, or a
+/// workspace-root file sharing its name with an outside-workspace path mentioned in the same
+/// reply). Reading new candidates starts their checks, not a second view; suffix/picker matches
+/// shadowed by an outside-workspace path in the same reply are omitted so bare filenames never
+/// silently substitute an unrelated nested workspace file.
+pub fn reply_code_links(host: &dyn FilesHost, session: &str, body: &str, live: bool) -> Option<Rc<HashMap<String, Option<String>>>> {
     if live || !body.contains('`') {
         return None;
     }
     let server = host.live_server()?;
-    let sid = host.active_session_id()?;
+    let sid = if session.is_empty() { host.active_session_id()? } else { session };
     let codes = candidates(body);
     if codes.is_empty() {
         return None;
     }
+    let dir = link_directory(host, sid);
+    let home = host.home_directory().into_owned();
     let waker = host.waker();
-    host.files_untracked()
+    let raw = host
+        .files_untracked()
         .replies
-        .read(sid, codes, server, || link_directory(host, sid), host.home_directory().into_owned(), waker.as_ref())
+        .read(sid, codes, server, || dir.clone(), home.clone(), waker.as_ref())?;
+    let need_shadow_check = raw.iter().any(|(code, hit)| match hit {
+        ReplyMatch::Substituted(_) | ReplyMatch::Picker => true,
+        ReplyMatch::Exact { outside: false } => {
+            let (path, _) = file_link(code);
+            !is_absolute_link(&path) && !path.starts_with('~')
+        }
+        ReplyMatch::Exact { outside: true } => false,
+    });
+    let phys = need_shadow_check
+        .then(|| host.session_physical_directory(sid))
+        .flatten();
+    let outside = if need_shadow_check {
+        outside_paths_in(body, &dir, phys.as_deref(), &home, &raw)
+    } else {
+        Vec::new()
+    };
+    let mut out = HashMap::with_capacity(raw.len());
+    for (code, hit) in raw {
+        match hit {
+            ReplyMatch::Exact { outside: true } => {
+                out.insert(code, None);
+            }
+            ReplyMatch::Exact { outside: false } => {
+                let (path, lines) = file_link(&code);
+                let relative = !is_absolute_link(&path) && !path.starts_with('~');
+                let tip = if relative && shadowed_by_outside(&path, &outside, &dir) {
+                    let root = opencode_kit::path::basename(&dir).trim_end_matches(['/', '\\']);
+                    let label = if root.is_empty() { path } else { format!("{root}/{path}") };
+                    Some(format_code_tip(&label, lines))
+                } else {
+                    None
+                };
+                out.insert(code, tip);
+            }
+            ReplyMatch::Substituted(file) => {
+                let (path, lines) = file_link(&code);
+                if shadowed_by_outside(strip_parent_prefix(&path), &outside, &dir) {
+                    continue;
+                }
+                out.insert(code, Some(format_code_tip(&file, lines)));
+            }
+            ReplyMatch::Picker => {
+                let (path, _) = file_link(&code);
+                if shadowed_by_outside(strip_parent_prefix(&path), &outside, &dir) {
+                    continue;
+                }
+                out.insert(code, None);
+            }
+        }
+    }
+    (!out.is_empty()).then(|| Rc::new(out))
 }
 
 /// A click on reply code naming a file (`code`): a plugin's link handler takes it first, as
@@ -392,7 +272,14 @@ pub fn open_code_path(host: &mut dyn FilesHost, code: &str, tx: &mut Tx) {
     }
     let Some(sid) = host.active_session_id().map(str::to_owned) else { return };
     let (path, lines) = file_link(code);
-    if path.is_empty() || is_absolute_link(&path) || path.starts_with('~') || path.starts_with("//") {
+    let machine = crate::data::is_machine_file(path_line_suffix(code.trim()).0);
+    if machine
+        || path.is_empty()
+        || is_absolute_link(&path)
+        || opencode_kit::path::is_absolute(&path)
+        || path.starts_with('~')
+        || path.starts_with("//")
+    {
         return open_link(host, &sid, None, code, tx);
     }
     let dir = link_directory(host, &sid);

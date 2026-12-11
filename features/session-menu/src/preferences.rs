@@ -121,76 +121,32 @@ impl State {
             (Self::BootedDirty { prefs, generation }, Event::HydrateReady(_)) => {
                 *self = Self::Ready { prefs, generation };
             }
-            (Self::Booted { mut prefs, generation }, Event::Set(kind, k, on)) => {
-                if prefs.apply(kind, k, on) {
-                    let value = prefs.to_json();
-                    *self = Self::BootedDirty { prefs, generation: generation + 1 };
-                    return Some(value);
-                }
-                *self = Self::Booted { prefs, generation };
-            }
-            (Self::BootedDirty { mut prefs, mut generation }, Event::Set(kind, k, on)) => {
-                let out = prefs.apply(kind, k, on).then(|| {
+            (
+                state @ (Self::Booted { .. } | Self::BootedDirty { .. } | Self::Ready { .. }),
+                ev @ (Event::Set(..) | Event::HideUntilReply(..) | Event::ShowAgain(..)),
+            ) => {
+                let (mut prefs, mut generation, booted) = match state {
+                    Self::Booted { prefs, generation } => (prefs, generation, Some(true)),
+                    Self::BootedDirty { prefs, generation } => (prefs, generation, Some(false)),
+                    Self::Ready { prefs, generation } => (prefs, generation, None),
+                    Self::Waiting => unreachable!(),
+                };
+                let changed = match ev {
+                    Event::Set(kind, k, on) => prefs.apply(kind, k, on),
+                    Event::HideUntilReply(k, at) => prefs.hide_until_reply(k, at),
+                    Event::ShowAgain(k) => prefs.show_again(k),
+                    Event::HydrateBoot(_) | Event::HydrateReady(_) => unreachable!(),
+                };
+                let out = changed.then(|| {
                     generation += 1;
                     prefs.to_json()
                 });
-                *self = Self::BootedDirty { prefs, generation };
-                return out;
-            }
-            (Self::Ready { mut prefs, mut generation }, Event::Set(kind, k, on)) => {
-                let out = prefs.apply(kind, k, on).then(|| {
-                    generation += 1;
-                    prefs.to_json()
-                });
-                *self = Self::Ready { prefs, generation };
-                return out;
-            }
-            (Self::Booted { mut prefs, generation }, Event::HideUntilReply(k, at)) => {
-                if prefs.hide_until_reply(k, at) {
-                    let value = prefs.to_json();
-                    *self = Self::BootedDirty { prefs, generation: generation + 1 };
-                    return Some(value);
-                }
-                *self = Self::Booted { prefs, generation };
-            }
-            (Self::BootedDirty { mut prefs, mut generation }, Event::HideUntilReply(k, at)) => {
-                let out = prefs.hide_until_reply(k, at).then(|| {
-                    generation += 1;
-                    prefs.to_json()
-                });
-                *self = Self::BootedDirty { prefs, generation };
-                return out;
-            }
-            (Self::Ready { mut prefs, mut generation }, Event::HideUntilReply(k, at)) => {
-                let out = prefs.hide_until_reply(k, at).then(|| {
-                    generation += 1;
-                    prefs.to_json()
-                });
-                *self = Self::Ready { prefs, generation };
-                return out;
-            }
-            (Self::Booted { mut prefs, generation }, Event::ShowAgain(k)) => {
-                if prefs.show_again(k) {
-                    let value = prefs.to_json();
-                    *self = Self::BootedDirty { prefs, generation: generation + 1 };
-                    return Some(value);
-                }
-                *self = Self::Booted { prefs, generation };
-            }
-            (Self::BootedDirty { mut prefs, mut generation }, Event::ShowAgain(k)) => {
-                let out = prefs.show_again(k).then(|| {
-                    generation += 1;
-                    prefs.to_json()
-                });
-                *self = Self::BootedDirty { prefs, generation };
-                return out;
-            }
-            (Self::Ready { mut prefs, mut generation }, Event::ShowAgain(k)) => {
-                let out = prefs.show_again(k).then(|| {
-                    generation += 1;
-                    prefs.to_json()
-                });
-                *self = Self::Ready { prefs, generation };
+                *self = match booted {
+                    Some(true) if changed => Self::BootedDirty { prefs, generation },
+                    Some(true) => Self::Booted { prefs, generation },
+                    Some(false) => Self::BootedDirty { prefs, generation },
+                    None => Self::Ready { prefs, generation },
+                };
                 return out;
             }
             (state, _) => {
@@ -207,21 +163,29 @@ impl State {
         }
     }
 
-    fn has(&self, kind: Kind, k: &str) -> bool {
+    fn has(&self, kind: Kind, server: &str, id: &str) -> bool {
+        let eq = |x: &String| x.strip_prefix(server).and_then(|r| r.strip_prefix(SEP)) == Some(id);
         match self {
             Self::Waiting => false,
             Self::Booted { prefs, .. } | Self::BootedDirty { prefs, .. } | Self::Ready { prefs, .. } => match kind {
-                Kind::Hidden => prefs.hidden.iter().any(|x| x == k),
-                Kind::Muted => prefs.muted.iter().any(|x| x == k),
+                Kind::Hidden => prefs.hidden.iter().any(eq),
+                Kind::Muted => prefs.muted.iter().any(eq),
             },
         }
     }
 
-    fn hidden_at(&self, k: &str) -> Option<i64> {
+    fn hidden_at(&self, server: &str, id: &str) -> Option<i64> {
         match self {
             Self::Waiting => None,
             Self::Booted { prefs, .. } | Self::BootedDirty { prefs, .. } | Self::Ready { prefs, .. } => {
-                prefs.hidden_until_reply.get(k).copied()
+                if prefs.hidden_until_reply.is_empty() {
+                    return None;
+                }
+                prefs
+                    .hidden_until_reply
+                    .iter()
+                    .find(|(k, _)| k.strip_prefix(server).and_then(|r| r.strip_prefix(SEP)) == Some(id))
+                    .map(|(_, &at)| at)
             }
         }
     }
@@ -238,6 +202,16 @@ fn read_prefs(host: &dyn SessionMenuHost) -> Prefs {
 /// Hydrates per-session preferences from the boot packet immediately and reconciles once full
 /// storage is ready; `true` when this window has a change to draw.
 pub fn poll(host: &mut dyn SessionMenuHost) -> bool {
+    if let Some(generation) = PREFS.with_borrow(|state| match state {
+        State::Ready { generation, .. } => Some(*generation),
+        _ => None,
+    }) {
+        if host.menus().preferences_generation == generation {
+            return false;
+        }
+        host.menus_mut().preferences_generation = generation;
+        return true;
+    }
     let storage_ready = host.storage_ready();
     let boot_readable = storage_ready || host.storage_boot_readable();
     let next = PREFS.with_borrow_mut(|state| {
@@ -264,20 +238,11 @@ pub fn poll(host: &mut dyn SessionMenuHost) -> bool {
 }
 
 pub fn hidden(server: &ServerKey, id: &str) -> bool {
-    PREFS.with_borrow(|state| state.has(Kind::Hidden, &session_key(server.as_str(), id)))
+    PREFS.with_borrow(|state| state.has(Kind::Hidden, server.as_str(), id))
 }
 
 pub fn muted(server: &ServerKey, id: &str) -> bool {
-    PREFS.with_borrow(|state| state.has(Kind::Muted, &session_key(server.as_str(), id)))
-}
-
-/// A fixture can start before persistent storage is hydrated. Seed its in-memory
-/// preference through the normal transitions, without writing to the user's store.
-pub fn scene_muted(server: &ServerKey, id: &str) {
-    PREFS.with_borrow_mut(|state| {
-        state.step(Event::HydrateReady(Prefs::default()));
-        state.step(Event::Set(Kind::Muted, &session_key(server.as_str(), id), true));
-    });
+    PREFS.with_borrow(|state| state.has(Kind::Muted, server.as_str(), id))
 }
 
 /// Notifications skip a session muted itself or through its root (`host-apis.tsx`'s notify,
@@ -296,9 +261,24 @@ pub fn update(host: &mut dyn SessionMenuHost, kind: Kind, server: &ServerKey, id
     }
 }
 
+/// Monotonic preference generation for in-process view caches.
+pub fn current_generation() -> u64 {
+    PREFS.with_borrow(|state| state.generation().unwrap_or(0))
+}
+
+/// Fast O(1) check whether any session currently carries a `hiddenUntilReply` mark.
+pub fn has_hidden_until_reply() -> bool {
+    PREFS.with_borrow(|state| match state {
+        State::Waiting => false,
+        State::Booted { prefs, .. } | State::BootedDirty { prefs, .. } | State::Ready { prefs, .. } => {
+            !prefs.hidden_until_reply.is_empty()
+        }
+    })
+}
+
 /// Timestamp (ms) at which `(server, id)` was hidden until reply, if any (`opencode#67795`).
 pub fn hidden_at(server: &ServerKey, id: &str) -> Option<i64> {
-    PREFS.with_borrow(|state| state.hidden_at(&session_key(server.as_str(), id)))
+    PREFS.with_borrow(|state| state.hidden_at(server.as_str(), id))
 }
 
 /// Hides `(server, id)` until its next reply after `activity_ms` (`hideUntilReply`, `opencode#67795`).

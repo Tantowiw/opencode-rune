@@ -38,7 +38,7 @@ pub fn run(dir: &str, now_ms: i64) -> Result<Usage, Failure> {
     if login.expires_at.is_some_and(|at| at <= now_ms) {
         return Err(Failure::Expired);
     }
-    let agent: ureq::Agent = net_trust::agent_config().timeout_global(Some(TIMEOUT)).http_status_as_error(false).build().into();
+    let agent: ureq::Agent = net_trust::build_agent(net_trust::agent_config().timeout_global(Some(TIMEOUT)).http_status_as_error(false).build());
     let mut resp = agent
         .get(URL)
         .header("Authorization", format!("Bearer {}", login.token))

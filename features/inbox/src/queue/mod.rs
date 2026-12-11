@@ -20,10 +20,10 @@ pub mod restore;
 pub mod run;
 pub mod view;
 
-pub use edit::{base_rows, composer_draft, confirm_edit, edit_queued, editing, key, leave_edits, rows};
+pub use edit::{ConfirmedEdit, base_rows, composer_draft, confirm_edit, edit_queued, editing, key, leave_edit, leave_edits, park_edit, resume_edit, rows};
 pub use restore::{Removed, RestoreTask, execute_restore, unwithdraw};
 pub use run::{QueueJob, QueueReply, RewriteTask, Run, Runs, apply_reply, execute_rewrite};
-pub use view::{alternate_hint, panel, pending_label, row_key};
+pub use view::{alternate_hint, alternate_hint_for_room, launch_row_steer, panel, pending_label, row_key};
 
 use crate::send_failed::{self, SendFailedHost, Sent, State as SendState};
 use machine::{Effect, Event, Operation, Stage};
@@ -36,6 +36,7 @@ pub struct EditWire {
     pub agents: Vec<AgentInput>,
     pub skills: Vec<SkillInput>,
     pub files: Vec<FileInput>,
+    pub attachment_mentions: HashMap<String, Vec<opencode_kit::prompt::Mention>>,
 }
 
 /// Object-safe host boundary for the session prompt queue strip, edit-in-composer workflow,
@@ -114,6 +115,11 @@ pub trait QueueHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
         Write::Send { session: session.to_owned(), prompt }
     }
 
+    /// Whether `session`'s active draft has attachment blobs still hydrating from storage.
+    fn has_pending_draft_blobs(&self, _session: &str) -> bool {
+        false
+    }
+
     /// Active composer text editor.
     fn composer(&self) -> &TextEdit;
     /// Mutable active composer text editor.
@@ -130,6 +136,22 @@ pub trait QueueHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     fn extend_composer_attachments(&mut self, files: Vec<Attachment>, paths: Vec<PathAttachment>);
     /// Replaces staged composer file and path attachments (e.g. edit load/restore).
     fn set_composer_attachments(&mut self, files: Vec<Attachment>, paths: Vec<PathAttachment>);
+    /// Selection context items currently staged on the composer.
+    fn composer_context(&self) -> &[opencode_runtime::ContextFile] {
+        &[]
+    }
+    /// Replaces staged selection context items on the composer (edit load/restore).
+    fn set_composer_context(&mut self, context: Vec<opencode_runtime::ContextFile>) {
+        let _ = context;
+    }
+    /// Quote comments currently staged on the composer.
+    fn composer_quotes(&self) -> Vec<PromptComment> {
+        Vec::new()
+    }
+    /// Replaces staged quote comments on the composer (edit load/restore).
+    fn set_composer_quotes(&mut self, quotes: Vec<PromptComment>) {
+        let _ = quotes;
+    }
     /// Whether the composer is currently in shell mode.
     fn composer_shell(&self) -> bool {
         false
@@ -145,6 +167,14 @@ pub trait QueueHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     /// Clears pending code/diff line comments for `session` on admission.
     fn clear_line_comments(&mut self, session: &str) {
         let _ = session;
+    }
+    /// Whether the active composer currently holds `session`'s draft (even mid-close before `show_draft` swaps).
+    fn composer_holds_session(&self, session: &str) -> bool {
+        self.active_session_id() == Some(session)
+    }
+    /// Replaces the saved/parked draft of a non-shown `session` (e.g. restoring an edit stash).
+    fn set_parked_draft(&mut self, session: &str, draft: machine::Draft) {
+        let _ = (session, draft);
     }
     /// Merges text and attachments into the saved/parked draft of a non-shown `session`.
     fn merge_parked_draft(&mut self, session: &str, text: String, files: Vec<Attachment>, paths: Vec<PathAttachment>) {
@@ -165,6 +195,10 @@ pub trait QueueHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
 
     /// Notified when a steer prompt or steered edit is admitted for `session`.
     fn on_steered(&mut self, session: &str, id: &str) {
+        let _ = (session, id);
+    }
+    /// Notified when an optimistic steer or steered edit is rolled back before server admission.
+    fn on_steer_reverted(&mut self, session: &str, id: &str) {
         let _ = (session, id);
     }
     /// Notified when an own user prompt is enqueued via SSE (for recent-session recency).
@@ -222,7 +256,7 @@ pub fn admit(host: &mut dyn QueueHost, session: &str, prompt: Prompt, delivery: 
 
 /// Like [`admit`], with `first = true` for `Alt+Enter` queue-first (`#63109`): queues the prompt
 /// at the front of the durable outbox and moves it ahead of existing queued prompts once admitted.
-pub fn admit_with(host: &mut dyn QueueHost, session: &str, mut prompt: Prompt, delivery: Delivery, first: bool) {
+pub fn admit_with(host: &mut dyn QueueHost, session: &str, mut prompt: Prompt, delivery: Delivery, first: bool) -> bool {
     prompt.delivery = Some(delivery);
     let id = prompt.id.clone().unwrap_or_default();
     let files = host.composer_files().to_vec();
@@ -244,11 +278,11 @@ pub fn admit_with(host: &mut dyn QueueHost, session: &str, mut prompt: Prompt, d
         };
         if !ok {
             host.extend_composer_paths(paths);
-            return;
+            return false;
         }
     } else {
         if !inbox_write(host, write) {
-            return;
+            return false;
         }
         if let Some(sf) = host.send_failed_mut() {
             sf.unsent_mut().note(sent);
@@ -274,6 +308,7 @@ pub fn admit_with(host: &mut dyn QueueHost, session: &str, mut prompt: Prompt, d
         // Fixtures and non-journaled hosts admit synchronously, so move to front at once.
         first_queued(host, session, &id, Vec::new(), false);
     }
+    true
 }
 
 /// Moves an admitted queued prompt ahead of existing queued prompts (`Alt+Enter`, `#63109`),
@@ -386,7 +421,7 @@ pub fn step_queue(host: &mut dyn QueueHost, session: &str, event: Event) {
             ),
             Effect::Reverted => host.toast_say(opencode_i18n::t!("session.queue.reverted").into(), String::new()),
             Effect::UndoShell => host.toast_say(opencode_i18n::t!("session.queue.undoShell").into(), String::new()),
-            Effect::Load(_) | Effect::Restore { .. } | Effect::Merge { .. } => {}
+            Effect::Load(_) | Effect::Park(_) | Effect::Resume(_) | Effect::Restore(_) | Effect::Merge { .. } => {}
         }
     }
     let now_busy = host.queue_ops().get(session).is_some_and(machine::Queue::busy);
@@ -441,12 +476,15 @@ pub fn queue_settled(host: &mut dyn QueueHost, session: &str, attempt: u32, resu
         if let Operation::Remove { id } | Operation::Undo { id, .. } | Operation::Delete { id } = &active {
             model::set_user_files(id, Vec::new());
         }
-        if let Operation::Steer { id } = &active {
+        if host.is_fixture()
+            && let Operation::Steer { id } = &active
+        {
             host.on_steered(session, id);
         }
         host.on_peer_touch();
         return step_queue(host, session, Event::Succeeded { attempt, now });
     }
+    run::rollback_optimistic_op(host, session, &active, false);
     step_queue(host, session, Event::Failed { attempt, hidden: Vec::new(), why: why.flatten(), now });
 }
 
@@ -461,13 +499,20 @@ pub fn poll_timers(host: &mut dyn QueueHost, tx: &mut Tx) -> bool {
         .collect();
     let changed = !due.is_empty();
     for session in due {
-        let (stage, hidden) = match host.queue_ops().get(&session).and_then(|q| q.running()) {
+        let running = host.queue_ops().get(&session).and_then(|q| q.running()).map(|(a, o)| (a, o.clone()));
+        let (stage, hidden) = match &running {
             // An undo's cancel goes out at once, so it waits for its answer (`committed`).
             Some((_, Operation::Undo { .. })) => (Stage::Committed, Vec::new()),
-            Some((attempt, _)) => host.queue_runs().progress(&session, attempt),
+            Some((attempt, _)) => host.queue_runs().progress(&session, *attempt),
             None => (Stage::Running, Vec::new()),
         };
         step_queue(host, &session, Event::Tick { now, stage, hidden });
+        if !matches!(stage, Stage::Committed | Stage::Settled)
+            && let Some((attempt, op)) = running
+            && host.queue_ops().get(&session).and_then(|q| q.running()).is_none_or(|(a, _)| a != attempt)
+        {
+            run::rollback_optimistic_op(host, &session, &op, false);
+        }
     }
     if let Some(next) = host.queue_ops().values().filter_map(machine::Queue::due).reduce(f64::min) {
         tx.wake_after(std::time::Duration::from_secs_f64((next - now).max(0.0)));
@@ -489,6 +534,21 @@ pub fn apply_inbox(host: &mut dyn QueueHost, ty: &str, data: &serde_json::Value,
     } else {
         false
     };
+    if ty != "session.inbox.enqueued" {
+        let id = data["inboxID"].as_str().unwrap_or("");
+        // Delivered: its raw payload is no longer read, whichever window holds the inbox.
+        if ty == "session.inbox.delivered" {
+            model::forget_inbox_payload(id);
+        }
+        let relevant = host.inboxes().get(sid).is_some_and(|inbox| {
+            inbox.items.iter().any(|i| i.id == id)
+                || inbox.waiting_notices().any(|n| n.id == id)
+                || inbox.compaction.as_deref() == Some(id)
+        });
+        if !relevant {
+            return accepted;
+        }
+    }
     let change = host.inboxes_mut().entry(sid.to_owned()).or_default().apply(ty, data);
     finish_inbox(host, sid, change) || accepted
 }
@@ -502,7 +562,7 @@ fn finish_inbox(host: &mut dyn QueueHost, sid: &str, change: InboxChange) -> boo
             .iter()
             .map(|i| i.id.as_str())
             .chain(inbox.waiting_notices().map(|n| n.id.as_str()))
-            .filter(|id| t.messages.iter().any(|m| m.id() == *id))
+            .filter(|id| t.contains_id(id))
             .map(str::to_owned)
             .collect(),
         _ => Vec::new(),
@@ -512,6 +572,9 @@ fn finish_inbox(host: &mut dyn QueueHost, sid: &str, change: InboxChange) -> boo
         if !seen.is_empty() {
             inbox.items.retain(|i| !seen.iter().any(|id| id == &i.id));
             inbox.settle_notices(|id| seen.iter().any(|s| s == id));
+            for id in &seen {
+                model::forget_inbox_payload(id);
+            }
         }
         inbox.take_notice_effects()
     };
@@ -519,7 +582,7 @@ fn finish_inbox(host: &mut dyn QueueHost, sid: &str, change: InboxChange) -> boo
     let notices = !delivered.is_empty();
     for model::NoticeEffect::ToTranscript(n) in delivered {
         if let Some(t) = host.transcripts_mut().get_mut(sid)
-            && !t.messages.iter().any(|m| m.id() == n.id)
+            && !t.contains_id(&n.id)
         {
             t.messages.push(Message::Notice(n));
         }
@@ -532,9 +595,9 @@ fn finish_inbox(host: &mut dyn QueueHost, sid: &str, change: InboxChange) -> boo
                 model::set_user_files(&item.id, item.files);
             }
             if let Some(t) = host.transcripts_mut().get_mut(sid)
-                && !t.messages.iter().any(|m| m.id() == item.id)
+                && !t.contains_id(&item.id)
             {
-                t.messages.push(Message::User { id: item.id, text: item.text });
+                t.messages.push(Message::User { id: item.id, text: item.text.into() });
             }
             true
         }
@@ -560,10 +623,34 @@ pub fn inbox_landed(host: &mut dyn QueueHost, ty: &str, data: &serde_json::Value
 
 /// Replaces `sid`'s inbox with a freshly listed server snapshot and reconciles pending sends.
 pub fn inbox_listed(host: &mut dyn QueueHost, sid: &str, rows: &[serde_json::Value]) {
+    let inflight = host.queue_ops().get(sid).and_then(|q| q.running()).map(|(a, o)| (a, o.clone()));
+    let rewrite_live = inflight.as_ref().is_some_and(|(a, _)| host.queue_runs().has(sid, *a));
+    let already_delivered = |id: &str| host.transcripts().get(sid).is_some_and(|t| t.contains_id(id));
+    let mut keep_steer_edit = None;
+    if rewrite_live
+        && let Some((_, Operation::Edit(e))) = &inflight
+        && e.delivery == Delivery::Steer
+    {
+        let id = e.moved_id.clone();
+        if !already_delivered(&id) {
+            keep_steer_edit = Some(InboxItem {
+                id,
+                text: e.text.clone(),
+                delivery: Delivery::Steer,
+                files: e.prompt.files.clone(),
+            });
+        }
+    }
     let dropped: Vec<InboxItem> = {
         let inbox = host.inboxes_mut().entry(sid.to_owned()).or_default();
         let previous = std::mem::take(&mut inbox.items);
         inbox.replace(rows);
+        if let Some((_, Operation::Steer { id })) = &inflight {
+            inbox.set_delivery(id, Delivery::Steer);
+        }
+        if let Some(item) = keep_steer_edit {
+            inbox.upsert(item);
+        }
         previous.into_iter().filter(|o| !inbox.items.iter().any(|i| i.id == o.id)).collect()
     };
     let kept = host.send_failed().map(|sf| sf.unsent().keep_in_inbox(sid, dropped)).unwrap_or_default();

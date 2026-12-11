@@ -8,12 +8,14 @@ const machine = {};
 machine.SNAPSHOT_TIMEOUT = 15;
 // How long a pause, resume or clear may take before its button frees up again.
 machine.COMMAND_TIMEOUT = 15;
+// Leading-edge cooldown and trailing debounce (seconds) when cycling sessions rapidly.
+machine.ATTACH_DEBOUNCE_S = 0.15;
 // Waits before the 1st, 2nd and 3rd refetch of a snapshot that failed; then the session shows no
 // goal.
 const RETRY_DELAYS = [1, 2, 4];
 
 machine.new = function () {
-    return { issued: 0, target: null, sessions: {}, commands: {} };
+    return { issued: 0, target: null, pace: { kind: "idle" }, sessions: {}, commands: {} };
 };
 
 // `Goal.State` as the server sends it; null for `null` or anything unreadable.
@@ -39,7 +41,7 @@ machine.goal = function (state, key) {
         return null;
     } else if (e.kind === "live") {
         return e.goal;
-    } else if (e.kind === "loading") {
+    } else if (e.kind === "loading" || e.kind === "debouncing") {
         return e.cached;
     }
     return null;
@@ -91,10 +93,54 @@ machine.step = function (state, event) {
         detach(state);
         const old = state.sessions[event.key];
         const cached = old && old.kind === "stale" ? old.goal : null;
-        const attempt = next(state);
-        state.sessions[event.key] = { kind: "loading", attempt, retries: 0, cached };
         state.target = { key: event.key, directory: event.directory };
-        return [{ type: "fetch", attempt, session: event.key, directory: event.directory }];
+        if (state.pace.kind === "idle") {
+            const attempt = next(state);
+            const token = next(state);
+            state.sessions[event.key] = { kind: "loading", attempt, retries: 0, cached };
+            state.pace = { kind: "cooldown", token };
+            return [
+                { type: "fetch", attempt, session: event.key, directory: event.directory },
+                { type: "schedule-attach", token, delay: machine.ATTACH_DEBOUNCE_S },
+            ];
+        }
+        const token = next(state);
+        state.sessions[event.key] = { kind: "debouncing", token, cached };
+        state.pace = { kind: "debouncing", token, key: event.key, directory: event.directory };
+        return [{ type: "schedule-attach", token, delay: machine.ATTACH_DEBOUNCE_S }];
+    } else if (event.type === "attach.due") {
+        if (state.pace.kind === "cooldown" && state.pace.token === event.token) {
+            state.pace = { kind: "idle" };
+            return [];
+        }
+        if (state.pace.kind === "debouncing" && state.pace.token === event.token) {
+            const { key, directory } = state.pace;
+            state.pace = { kind: "idle" };
+            const target = state.target;
+            const cur = state.sessions[key];
+            if (target == null || target.key !== key || target.directory !== directory) {
+                return [];
+            }
+            if (cur == null || cur.kind !== "debouncing" || cur.token !== event.token) {
+                return [];
+            }
+            const attempt = next(state);
+            const token = next(state);
+            state.sessions[key] = { kind: "loading", attempt, retries: 0, cached: cur.cached };
+            state.pace = { kind: "cooldown", token };
+            return [
+                { type: "fetch", attempt, session: key, directory },
+                { type: "schedule-attach", token, delay: machine.ATTACH_DEBOUNCE_S },
+            ];
+        }
+        return [];
+    } else if (event.type === "detach") {
+        detach(state);
+        if (state.pace.kind !== "idle") {
+            state.pace = { kind: "idle" };
+            return [{ type: "cancel-attach" }];
+        }
+        return [];
     } else if (event.type === "changed") {
         // A change is newer than any snapshot in flight. Another session's change updates only a
         // goal this window showed.
@@ -159,7 +205,25 @@ machine.step = function (state, event) {
         return [{ type: "toast-error", message: null }];
     }
     if (event.error != null) {
-        return [{ type: "toast-error", message: event.error }];
+        const effects = [{ type: "toast-error", message: event.error }];
+        // Resync the routed session's goal if a command failed (for example after a missed event
+        // left a stale pill on screen while the server already cleared or changed the goal).
+        if (state.target != null && state.target.key === event.key) {
+            const cached = machine.goal(state, event.key);
+            const attempt = next(state);
+            state.sessions[event.key] = { kind: "loading", attempt, retries: 0, cached };
+            effects.push({ type: "fetch", attempt, session: event.key, directory: state.target.directory });
+        }
+        return effects;
+    }
+    if (c.action === "clear") {
+        // The server confirmed `/goal clear` deleted the session's goal; clear local state right
+        // away so the pill never stays stuck if `rpc.opencode.goal.changed` is missed or delayed.
+        if (state.target != null && state.target.key === event.key) {
+            state.sessions[event.key] = { kind: "live", goal: null };
+        } else {
+            delete state.sessions[event.key];
+        }
     }
     return [];
 };

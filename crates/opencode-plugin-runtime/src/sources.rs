@@ -37,16 +37,27 @@ impl Tier {
     }
 }
 
-/// One embedded built-in plugin record `(plugin_id, files, catalog_table)`.
-pub type BuiltinEntry<'a> = (&'a str, &'a [(&'a str, &'a str)], &'static [u8]);
+/// One embedded built-in plugin record `(plugin_id, files, psbc, catalog_table)`.
+pub type BuiltinEntry<'a> = (
+    &'a str,
+    &'a [(&'a str, &'a str)],
+    &'a [(&'a str, &'static [u8])],
+    &'static [u8],
+);
 
 /// A plugin's files: a folder, or the copy built into the binary.
 #[derive(Clone, Debug)]
 pub enum Origin {
     /// A folder, with its files as they were read: what runs, and what a trust OK was for.
     Dir { dir: PathBuf, files: Arc<[(String, String)]> },
-    /// Its files (no `locales/`) and its catalogs' table.
-    Embedded(&'static [(&'static str, &'static str)], &'static [u8]),
+    /// Non-script metadata/asset files (`plugin.toml`, `icons/*.svg`; `locales/` are packed into
+    /// `catalogs` and precompiled scripts live exclusively in `psbc`), build-time precompiled
+    /// `.psbc` bytecode, and its catalogs' table.
+    Embedded {
+        files: &'static [(&'static str, &'static str)],
+        psbc: &'static [(&'static str, &'static [u8])],
+        catalogs: &'static [u8],
+    },
 }
 
 /// A plugin folder, or why it doesn't read as one.
@@ -88,23 +99,32 @@ pub fn parse(src: &str) -> Result<Manifest, String> {
     Ok(m)
 }
 
-/// Reads an embedded built-in plugin entry `(files, catalog_table)` into a [`Found`] descriptor.
+/// Reads an embedded built-in plugin entry `(files, psbc, catalog_table)` into a [`Found`] descriptor.
 pub fn read_embedded(
     files: &'static [(&'static str, &'static str)],
+    psbc: &'static [(&'static str, &'static [u8])],
     catalogs: &'static [u8],
 ) -> Option<Found> {
     let toml = files.iter().find(|(p, _)| *p == "plugin.toml")?.1;
     Some(match parse(toml) {
         Ok(manifest) => Found {
             manifest,
-            origin: Origin::Embedded(files, catalogs),
+            origin: Origin::Embedded {
+                files,
+                psbc,
+                catalogs,
+            },
             tier: Tier::Bundled,
             error: None,
             hash: None,
         },
         Err(e) => Found {
             manifest: placeholder("embedded"),
-            origin: Origin::Embedded(files, catalogs),
+            origin: Origin::Embedded {
+                files,
+                psbc,
+                catalogs,
+            },
             tier: Tier::Bundled,
             error: Some(format!("plugin.toml: {e}")),
             hash: None,
@@ -125,7 +145,7 @@ pub fn scan(tier: Tier, dir: &Path) -> Vec<Found> {
         .map(|e| e.path())
         .filter(|p| p.join("plugin.toml").is_file())
         .collect();
-    dirs.sort();
+    dirs.sort_unstable();
     dirs.iter().filter_map(|d| read(tier, d)).collect()
 }
 
@@ -169,7 +189,7 @@ pub fn builtin_message(
     lang: &str,
     key: &str,
 ) -> Option<&'static str> {
-    let (_, _, bytes) = builtins.iter().find(|(id, _, _)| *id == plugin_id)?;
+    let (_, _, _, bytes) = builtins.iter().find(|(id, _, _, _)| *id == plugin_id)?;
     let table = Catalogs::Table(bytes);
     match table.get(lang, key).or_else(|| table.get("en", key))? {
         std::borrow::Cow::Borrowed(s) => Some(s),
@@ -198,15 +218,24 @@ impl Origin {
         folder: &str,
         entry: &str,
     ) -> rune_psychoscript::Sources {
-        script_sources(files, folder, entry)
+        let psbc = match self {
+            Origin::Embedded { psbc, .. } => *psbc,
+            Origin::Dir { .. } => &[],
+        };
+        script_sources_with_psbc(
+            files.iter().map(|(p, s)| (p.as_str(), s.as_str())),
+            psbc,
+            folder,
+            entry,
+        )
     }
 
     /// Assembles [`rune_psychoscript::Sources`] directly from this origin's files without
     /// cloning embedded `&'static str` entries or duplicating `Origin::Dir` buffers.
     pub fn own_scripts(&self, folder: &str, entry: &str) -> rune_psychoscript::Sources {
         match self {
-            Origin::Embedded(files, _) => {
-                script_sources_iter(files.iter().copied(), folder, entry)
+            Origin::Embedded { files, psbc, .. } => {
+                script_sources_with_psbc(files.iter().copied(), psbc, folder, entry)
             }
             Origin::Dir { files, .. } => script_sources(files, folder, entry),
         }
@@ -216,7 +245,7 @@ impl Origin {
     /// read again.
     pub fn files(&self) -> Vec<(String, String)> {
         match self {
-            Origin::Embedded(files, _) => files
+            Origin::Embedded { files, .. } => files
                 .iter()
                 .map(|(p, s)| ((*p).to_owned(), (*s).to_owned()))
                 .collect(),
@@ -227,7 +256,7 @@ impl Origin {
     pub fn dir(&self) -> Option<&Path> {
         match self {
             Origin::Dir { dir, .. } => Some(dir),
-            Origin::Embedded(..) => None,
+            Origin::Embedded { .. } => None,
         }
     }
 
@@ -235,7 +264,7 @@ impl Origin {
     /// `files`, each language parsed the first time a string is read in it.
     pub fn catalogs(&self, files: &[(String, String)]) -> Catalogs {
         match self {
-            Origin::Embedded(_, table) => Catalogs::Table(table),
+            Origin::Embedded { catalogs, .. } => Catalogs::Table(catalogs),
             Origin::Dir { .. } => Catalogs::folder(files),
         }
     }
@@ -243,23 +272,29 @@ impl Origin {
     /// Its message catalogs built directly from this origin without cloning its file list.
     pub fn own_catalogs(&self) -> Catalogs {
         match self {
-            Origin::Embedded(_, table) => Catalogs::Table(table),
-            Origin::Dir { files, .. } => Catalogs::folder(files),
+            Origin::Embedded { catalogs, .. } => Catalogs::Table(catalogs),
+            Origin::Dir { files, .. } => Catalogs::folder_shared(Arc::clone(files)),
         }
     }
 
     /// Sanitizes and interns this origin's `icons/<name>.svg` files without cloning its sources.
     pub fn intern_icons(&self, plugin: &str) -> Vec<(String, String)> {
         match self {
-            Origin::Embedded(files, _) => intern_icons_iter(plugin, files.iter().copied()),
+            Origin::Embedded { files, .. } => intern_icons_iter(plugin, files.iter().copied()),
             Origin::Dir { files, .. } => intern_icons(plugin, files),
         }
     }
 
-    /// The SHA-256 of every file in this origin without cloning its file list.
+    /// The SHA-256 of every file (and embedded `.psbc` bytecode) in this origin without cloning
+    /// its file list.
     pub fn content_hash(&self) -> String {
         match self {
-            Origin::Embedded(files, _) => content_hash_iter(files.iter().copied()),
+            Origin::Embedded { files, psbc, .. } => content_hash_bytes_iter(
+                files
+                    .iter()
+                    .map(|&(p, s)| (p, s.as_bytes()))
+                    .chain(psbc.iter().copied()),
+            ),
             Origin::Dir { files, .. } => content_hash(files),
         }
     }
@@ -276,18 +311,19 @@ impl Origin {
 pub fn read_files(dir: &Path) -> Vec<(String, String)> {
     let mut out = Vec::new();
     walk(dir, dir, &mut out);
-    out.sort();
+    out.sort_unstable();
     out
 }
 
 fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
-    for path in std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-    {
-        if path.is_dir() {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        // The entry's type comes with the directory read (no `stat` per entry); only a symlink
+        // still follows its target, so a linked folder is walked as `path.is_dir()` did.
+        let is_dir = entry
+            .file_type()
+            .map_or_else(|_| path.is_dir(), |t| t.is_dir() || (t.is_symlink() && path.is_dir()));
+        if is_dir {
             walk(root, &path, out);
             continue;
         }
@@ -302,13 +338,15 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
 
 /// `path` under plugin folder `root`, `/`-separated.
 pub fn relative(root: &Path, path: &Path) -> Option<String> {
-    let rel: Vec<String> = path
-        .strip_prefix(root)
-        .ok()?
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    Some(rel.join("/"))
+    let rel = path.strip_prefix(root).ok()?;
+    let mut out = String::with_capacity(rel.as_os_str().len());
+    for (i, c) in rel.components().enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        out.push_str(&c.as_os_str().to_string_lossy());
+    }
+    Some(out)
 }
 
 /// Whether `path` is a runnable JavaScript, JSX, TypeScript, or TSX module (skipping `.d.ts`
@@ -365,11 +403,21 @@ pub fn script_sources(
     folder: &str,
     entry: &str,
 ) -> rune_psychoscript::Sources {
-    script_sources_iter(files.iter().map(|(p, s)| (p.as_str(), s.as_str())), folder, entry)
+    script_sources_with_psbc(
+        files.iter().map(|(p, s)| (p.as_str(), s.as_str())),
+        &[],
+        folder,
+        entry,
+    )
 }
 
-fn script_sources_iter<'a>(
+/// Assembles [`rune_psychoscript::Sources`] from raw source/JSON `files` plus zero-copy
+/// build-time precompiled `.psbc` bytecode. Embedded built-ins omit duplicate raw script text
+/// once compiled, so default entry detection and script filtering inspect both `files` and
+/// `psbc` and attach matching `.psbc` modules directly.
+fn script_sources_with_psbc<'a>(
     files: impl Iterator<Item = (&'a str, &'a str)> + Clone,
+    psbc: &'static [(&'static str, &'static [u8])],
     folder: &str,
     entry: &str,
 ) -> rune_psychoscript::Sources {
@@ -379,7 +427,9 @@ fn script_sources_iter<'a>(
         rune_psychoscript::ENTRY_TSX,
         rune_psychoscript::ENTRY_JSX,
     ];
-    let has = |p: &str| files.clone().any(|(path, _)| path == p);
+    let has = |p: &str| {
+        files.clone().any(|(path, _)| path == p) || psbc.iter().any(|(path, _)| *path == p)
+    };
     let entry = if entry.is_empty() || (entry == rune_psychoscript::ENTRY && !has(entry)) {
         DEFAULT_ENTRIES
             .iter()
@@ -391,30 +441,37 @@ fn script_sources_iter<'a>(
     };
     let entry_is_ts =
         entry.ends_with(".tsx") || (entry.ends_with(".ts") && !entry.ends_with(".d.ts"));
-    files
-        .filter(|(p, _)| {
-            if entry_is_ts {
-                is_script(p) || p.ends_with(".json")
-            } else {
-                p.ends_with(".js") || p.ends_with(".jsx") || p.ends_with(".json")
-            }
-        })
+    let keep_script = |p: &str| {
+        if entry_is_ts {
+            is_script(p)
+        } else {
+            p.ends_with(".js") || p.ends_with(".jsx")
+        }
+    };
+    let mut sources = files
+        .filter(|(p, _)| keep_script(p) || (p.ends_with(".json") && !p.starts_with("locales/")))
         .fold(rune_psychoscript::Sources::new(), |s, (p, text)| s.with(p, text))
         .folder(folder)
-        .entry(entry)
+        .entry(entry);
+    for &(path, bytes) in psbc {
+        if keep_script(path) {
+            sources.insert_psbc(path, bytes);
+        }
+    }
+    sources
 }
 
 /// The SHA-256 of every file the plugin runs from: what trusting it means.
 pub fn content_hash(files: &[(String, String)]) -> String {
-    content_hash_iter(files.iter().map(|(p, s)| (p.as_str(), s.as_str())))
+    content_hash_bytes_iter(files.iter().map(|(p, s)| (p.as_str(), s.as_bytes())))
 }
 
-fn content_hash_iter<'a>(files: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
+fn content_hash_bytes_iter<'a>(files: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> String {
     let mut h = Sha256::new();
-    for (path, text) in files {
+    for (path, bytes) in files {
         h.update(path.as_bytes());
         h.update([0]);
-        h.update(text.as_bytes());
+        h.update(bytes);
         h.update([0]);
     }
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()

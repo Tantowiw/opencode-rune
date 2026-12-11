@@ -62,6 +62,9 @@ pub enum Event<'a> {
     /// Marks cached sessions for `server` stale (cancelling any stale in-flight fetch) so the
     /// next Home poll refetches from the server (`projectSessionsQuery` invalidation).
     Invalidate { server: &'a ServerKey },
+    /// Drops cached `Stale` sessions while off Home during periodic memory sweeps so up to
+    /// `HOME_SESSION_INDEX_LIMIT` `SessionInfo` rows are not retained indefinitely after leaving Home.
+    SweepOffHome,
 }
 
 pub enum Effect {
@@ -187,9 +190,9 @@ impl State {
                         if target.server == *server =>
                     {
                         if let Some(s) = sessions.iter_mut().find(|s| s.id == id)
-                            && s.title != title
+                            && &*s.title != title
                         {
-                            s.title = title.to_owned();
+                            s.title = Box::from(title);
                         }
                     }
                     _ => {}
@@ -218,6 +221,12 @@ impl State {
                     Effects::none()
                 }
             },
+            Event::SweepOffHome => {
+                if matches!(self, State::Stale { .. }) {
+                    *self = State::Idle;
+                }
+                Effects::none()
+            }
         }
     }
 
@@ -259,7 +268,45 @@ impl Default for ProjectSessions {
     }
 }
 
+impl Target {
+    fn estimated_bytes(&self) -> usize {
+        let mut total = self
+            .scope
+            .capacity()
+            .saturating_add(self.directories.capacity().saturating_mul(size_of::<String>()));
+        for dir in &self.directories {
+            total = total.saturating_add(dir.capacity());
+        }
+        total
+    }
+}
+
 impl ProjectSessions {
+    /// Approximate heap bytes retained by Home's selected-project session cache (`state` target
+    /// and `sessions` capacity, including stale/refreshing entries), deduplicating shared session
+    /// interner handles via `seen_bytes`.
+    pub fn estimated_bytes(
+        &self,
+        seen_bytes: &mut std::collections::HashSet<usize>,
+        session_bytes: fn(&SessionInfo, &mut std::collections::HashSet<usize>) -> usize,
+    ) -> usize {
+        let (target, sessions) = match &self.state {
+            State::Idle => return 0,
+            State::Loading { target, .. } | State::Failed { target } => (target, None),
+            State::Refreshing { target, sessions, .. }
+            | State::Loaded { target, sessions }
+            | State::Stale { target, sessions } => (target, Some(sessions)),
+        };
+        let mut total = target.estimated_bytes();
+        if let Some(sessions) = sessions {
+            total = total.saturating_add(sessions.capacity().saturating_mul(size_of::<SessionInfo>()));
+            for s in sessions {
+                total = total.saturating_add(session_bytes(s, seen_bytes));
+            }
+        }
+        total
+    }
+
     pub fn set_waker(&mut self, waker: Waker) {
         self.fetch = Latest::new(waker);
     }
@@ -282,6 +329,44 @@ impl ProjectSessions {
         }
     }
 
+    /// True when `leave_home` would change state or cancel an in-flight fetch.
+    pub fn needs_leave_home(&self) -> bool {
+        !matches!(self.state, State::Idle | State::Stale { .. })
+    }
+
+    /// True when [`Self::sweep_off_home`] would release cached `Stale` sessions.
+    pub fn has_stale_sessions(&self) -> bool {
+        matches!(self.state, State::Stale { .. })
+    }
+
+    /// Owning server of cached `Stale` sessions, if currently in `State::Stale`.
+    pub fn stale_server(&self) -> Option<&ServerKey> {
+        match &self.state {
+            State::Stale { target, .. } => Some(&target.server),
+            _ => None,
+        }
+    }
+
+    /// Drains a completed background fetch without requiring `&mut self`.
+    pub fn take_ready(&self) -> Option<(Attempt, Option<Vec<SessionInfo>>)> {
+        self.fetch.take()
+    }
+
+    /// True when `Event::Synced` for `(target, can_fetch)` would change state or trigger an effect.
+    pub fn needs_sync(&self, target: Option<&Target>, can_fetch: bool) -> bool {
+        match (target, can_fetch) {
+            (None, _) => !matches!(self.state, State::Idle),
+            (Some(t), false) => !matches!(&self.state, State::Idle)
+                && !matches!(&self.state, State::Stale { target: cur, .. } if cur.scope == t.scope),
+            (Some(t), true) if t.directories.is_empty() => !matches!(self.state, State::Idle),
+            (Some(t), true) => !matches!(
+                &self.state,
+                State::Loading { .. } | State::Refreshing { .. } | State::Loaded { .. } | State::Failed { .. }
+                    if self.state.target() == Some(t)
+            ),
+        }
+    }
+
     /// Cancels in-flight work and marks cached sessions stale when leaving Home (`refetchOnMount`).
     pub fn leave_home(&mut self) {
         for effect in self.state.step(&mut self.seq, Event::LeftHome) {
@@ -289,6 +374,16 @@ impl ProjectSessions {
                 self.fetch.cancel();
             }
         }
+    }
+
+    /// Releases cached `Stale` sessions while off Home (`State::Stale -> State::Idle`).
+    /// Returns `true` when a `Stale` session list was dropped.
+    pub fn sweep_off_home(&mut self) -> bool {
+        if !self.has_stale_sessions() {
+            return false;
+        }
+        self.state.step(&mut self.seq, Event::SweepOffHome);
+        true
     }
 
     /// Removes `ids` locally from `server`'s cached project sessions without starting a refetch.
@@ -301,9 +396,9 @@ impl ProjectSessions {
 
     /// Updates a cached session's title in place on `server`. Returns `true` if it changed.
     pub fn rename(&mut self, server: &ServerKey, id: &str, title: &str) -> bool {
-        let changed = self.session(id).is_some_and(|s| s.title != title);
+        let changed = self.session(id).is_some_and(|s| &*s.title != title);
         self.state.step(&mut self.seq, Event::Renamed { server, id, title });
-        changed && self.session(id).is_some_and(|s| s.title == title)
+        changed && self.session(id).is_some_and(|s| &*s.title == title)
     }
 
     /// Marks `server`'s cached project sessions stale and cancels any stale in-flight fetch so
@@ -319,8 +414,20 @@ impl ProjectSessions {
     /// Polls in-flight results and syncs the target to the currently selected Home project.
     /// Returns `true` when loaded sessions changed.
     pub fn poll(&mut self, target: Option<Target>, connected: bool, server: Option<Server>) -> bool {
+        let fetched = self.fetch.take();
+        self.poll_with(fetched, target, connected, server)
+    }
+
+    /// Variant of [`Self::poll`] taking a result already drained via [`Self::take_ready`].
+    pub fn poll_with(
+        &mut self,
+        fetched: Option<(Attempt, Option<Vec<SessionInfo>>)>,
+        target: Option<Target>,
+        connected: bool,
+        server: Option<Server>,
+    ) -> bool {
         let mut changed = false;
-        if let Some((attempt, sessions)) = self.fetch.take() {
+        if let Some((attempt, sessions)) = fetched {
             let before_len = self.current_len();
             self.state.step(&mut self.seq, Event::Resolved { attempt, sessions });
             let after_len = self.current_len();
@@ -358,7 +465,7 @@ fn fetch_dir_sessions(server: &Server, dir: &str) -> Option<Vec<SessionInfo>> {
     server
         .get(&path)
         .ok()
-        .map(|v| model::parse_sessions(&v).into_iter().filter(|s| s.parent.is_none() && s.archived.is_none()).collect())
+        .map(|v| model::parse_sessions(&v).into_iter().filter(|s| s.parent.is_none() && !s.is_archived()).collect())
 }
 
 /// Fetches checkout directories concurrently on native (`Promise.allSettled` in

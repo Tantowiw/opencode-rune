@@ -1,6 +1,5 @@
 //! Local OpenCode background service discovery, ensuring, contender management, and termination
-//! (packages/client/src/promise/service.ts, service-probe.ts, service-contender.ts,
-//! service-timing.ts, service-version.ts).
+//! (`packages/client/src/promise/service.ts`, `service-contender.ts`, `service-timing.ts`).
 
 #![forbid(unsafe_code)]
 
@@ -12,67 +11,31 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use base64::Engine as _;
 use rune::time::Instant;
-use serde::Deserialize;
-use serde_json::Value;
 
+pub(super) use super::probe::{Endpoint, Info, PtyMode, auth_header, normalize_origin, read_info};
+use super::probe::{
+    Decision, ProbeAgent, ProbeOutcome, ServiceState, decide, matches_version, probe_result, same_info,
+    same_registration,
+};
 use super::{process, pty_handoff};
 
-/// Info (packages/client/src/service.ts:47-58).
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-pub(super) struct Info {
-    #[serde(default)]
-    pub(super) id: Option<String>,
-    #[serde(default)]
-    pub(super) version: Option<String>,
-    pub(super) url: String,
-    pub(super) pid: u32,
-    #[serde(default)]
-    pub(super) password: Option<String>,
-}
+/// After SIGTERM, a service has this many milliseconds to tear down before it reports what is
+/// stuck and exits (`shutdownDeadline`, `packages/client/src/service.ts:37-38`).
+const SHUTDOWN_DEADLINE_MS: u32 = 10_000;
+/// Milliseconds a service then takes to flush its logs before it exits
+/// (`shutdownLogFlush`, `packages/client/src/service.ts:40-41`).
+const SHUTDOWN_LOG_FLUSH_MS: u32 = 1_500;
+const STOP_POLL_INTERVAL_MS: u32 = 50;
+/// Synchronous graceful-stop cap on app quit before escalating to force terminate, keeping
+/// `shutdown_on_quit` snappy instead of blocking the UI thread for the full daemon teardown budget.
+const QUIT_STOP_TIMEOUT_MS: u32 = 2_000;
+/// Bounded wait after `SIGKILL`/`TerminateProcess`: a force-killed process exits immediately
+/// unless wedged in uninterruptible kernel state.
+const FORCE_STOP_TIMEOUT_MS: u32 = 500;
+const FORCE_STOP_POLL_ATTEMPTS: u32 = FORCE_STOP_TIMEOUT_MS.div_ceil(STOP_POLL_INTERVAL_MS);
 
-/// Endpoint (packages/client/src/service.ts:2-13).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Endpoint {
-    pub(super) url: String,
-    pub(super) password: Option<String>,
-}
-
-/// LocalService.state (packages/client/src/service-probe.ts:14).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ServiceState {
-    Ready,
-    Waiting,
-    Failed,
-}
-
-/// LocalService (packages/client/src/service-probe.ts:10-16).
-#[derive(Clone, Debug)]
-pub(super) struct LocalService {
-    pub(super) info: Info,
-    pub(super) endpoint: Endpoint,
-    pub(super) version: Option<String>,
-    pub(super) state: ServiceState,
-    pub(super) compatible: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PtyMode {
-    Clear,
-    Handoff,
-}
-
-/// decide outcome (packages/client/src/service-probe.ts:22-32).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Decision {
-    Reuse,
-    Wait,
-    Replace { pty: PtyMode },
-    Fail(String),
-}
-
-/// EnsureTiming (packages/client/src/service-timing.ts:1-25).
+/// EnsureTiming (packages/client/src/service-timing.ts:1-28).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct EnsureTiming {
     pub(super) poll_interval: Duration,
@@ -90,8 +53,22 @@ pub(super) const DEFAULT_TIMING: EnsureTiming = EnsureTiming {
     spawn_delay: Duration::from_secs(5),
     max_spawn_delay: Duration::from_secs(30),
     promise_timeout: Duration::from_secs(120),
-    stop_poll_interval: Duration::from_millis(50),
-    stop_poll_attempts: 100,
+    stop_poll_interval: Duration::from_millis(STOP_POLL_INTERVAL_MS as u64),
+    // Give a stopping service its whole shutdown deadline before SIGKILL cuts its teardown short.
+    stop_poll_attempts: (SHUTDOWN_DEADLINE_MS + SHUTDOWN_LOG_FLUSH_MS).div_ceil(STOP_POLL_INTERVAL_MS),
+};
+
+const _: () = assert!(
+    DEFAULT_TIMING.stop_poll_attempts == 230
+        && DEFAULT_TIMING.stop_poll_interval.as_millis() * (DEFAULT_TIMING.stop_poll_attempts as u128)
+            >= (SHUTDOWN_DEADLINE_MS + SHUTDOWN_LOG_FLUSH_MS) as u128
+);
+
+/// Bounded stop timing for synchronous app quit (`shutdown_on_quit`), capping the graceful wait
+/// to 2 s before escalating to [`process::terminate_force`].
+pub(super) const QUIT_TIMING: EnsureTiming = EnsureTiming {
+    stop_poll_attempts: QUIT_STOP_TIMEOUT_MS.div_ceil(STOP_POLL_INTERVAL_MS),
+    ..DEFAULT_TIMING
 };
 
 pub(super) struct EnsureOptions<'a> {
@@ -113,143 +90,23 @@ pub(super) fn state_dir_with(var: impl Fn(&str) -> Option<std::ffi::OsString>) -
     Some(home.join(".local").join("state"))
 }
 
-/// Normalizes a local service URL to <scheme>://<host>[:<port>], mapping 0.0.0.0 to
-/// 127.0.0.1 (packages/desktop/src/main/service/background-service.ts:133-135).
-pub(super) fn normalize_origin(raw: &str) -> Option<String> {
-    let mut parsed = url::Url::parse(raw.trim()).ok()?;
-    if parsed.host_str() == Some("0.0.0.0") {
-        let _ = parsed.set_host(Some("127.0.0.1"));
-    }
-    let scheme = parsed.scheme();
-    let host = parsed.host_str()?;
-    match parsed.port() {
-        Some(port) => Some(format!("{scheme}://{host}:{port}")),
-        None => Some(format!("{scheme}://{host}")),
-    }
-}
-
-/// headers() (packages/client/src/service-probe.ts:90-95).
-pub(super) fn auth_header(password: Option<&str>) -> Option<String> {
-    let pw = password.filter(|p| !p.is_empty())?;
-    let encoded = base64::engine::general_purpose::STANDARD.encode(format!("opencode:{pw}"));
-    Some(format!("Basic {encoded}"))
-}
-
-/// same() (packages/client/src/service-probe.ts:44-46).
-fn same_info(left: &Info, right: &Info) -> bool {
-    left.id == right.id && left.version == right.version && left.url == right.url && left.pid == right.pid
-}
-
-/// matchesVersion() (packages/client/src/service-version.ts:3-8).
-pub(super) fn matches_version(version: Option<&str>, required: Option<&str>) -> bool {
-    let Some(req) = required else { return true };
-    version == Some(req)
-}
-
-/// decide() (packages/client/src/service-probe.ts:22-32).
-pub(super) fn decide(service: &LocalService, required_version: Option<&str>) -> Decision {
-    if !matches_version(service.version.as_deref(), required_version) {
-        let pty = if service.state == ServiceState::Ready { PtyMode::Handoff } else { PtyMode::Clear };
-        return Decision::Replace { pty };
-    }
-    if !service.compatible {
-        return Decision::Fail(
-            "Background service uses an incompatible health protocol. Update this client or explicitly restart the service."
-                .into(),
-        );
-    }
-    match service.state {
-        ServiceState::Ready => Decision::Reuse,
-        ServiceState::Failed => Decision::Fail("Background service failed to start".into()),
-        ServiceState::Waiting => Decision::Wait,
-    }
-}
-
-/// Reads and parses service.json.
-pub(super) fn read_info(file: &Path) -> Option<Info> {
-    let text = std::fs::read_to_string(file).ok()?;
-    serde_json::from_str::<Info>(&text).ok()
-}
-
-/// probeResult() (packages/client/src/service-probe.ts:48-87).
-pub(super) fn probe_result(info: &Info, timeout: Duration) -> (Option<LocalService>, bool) {
-    let Some(origin) = normalize_origin(&info.url) else {
-        return (None, false);
-    };
-    let endpoint = Endpoint { url: origin.clone(), password: info.password.clone() };
-    let agent: ureq::Agent = net_trust::agent_config_for(&origin)
-        .timeout_global(Some(timeout))
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .proxy(None)
-        .build()
-        .into();
-    let mut req = agent.get(format!("{origin}/api/info"));
-    if let Some(auth) = auth_header(info.password.as_deref()) {
-        req = req.header("Authorization", &auth);
-    }
-    let mut resp = match req.call() {
-        Ok(r) => r,
-        Err(e) => return (None, matches!(e, ureq::Error::Timeout(_))),
-    };
-    let status = resp.status().as_u16();
-    if status == 404 {
-        return (
-            Some(LocalService {
-                info: info.clone(),
-                endpoint,
-                version: info.version.clone(),
-                state: ServiceState::Ready,
-                compatible: false,
-            }),
-            false,
-        );
-    }
-    let Ok(bytes) = resp.body_mut().with_config().limit(256 << 10).read_to_vec() else {
-        return (None, false);
-    };
-    let Ok(body) = serde_json::from_slice::<Value>(&bytes) else {
-        return (None, false);
-    };
-    let Some(version) = body.get("version").and_then(Value::as_str).map(str::to_owned) else {
-        return (None, false);
-    };
-    let Some(pid) = body.get("pid").and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok()) else {
-        return (None, false);
-    };
-    if pid != info.pid {
-        return (None, false);
-    }
-    if let Some(expected) = &info.version
-        && *expected != version
-    {
-        return (None, false);
-    }
-    let state = match status {
-        200..=299 => ServiceState::Ready,
-        500 => ServiceState::Failed,
-        _ => ServiceState::Waiting,
-    };
-    (Some(LocalService { info: info.clone(), endpoint, version: Some(version), state, compatible: true }), false)
-}
-
-struct Registered {
-    info: Option<Info>,
-    service: Option<LocalService>,
-    timed_out: bool,
-}
-
-fn registered(file: &Path, timeout: Duration) -> Registered {
-    let Some(info) = read_info(file) else {
-        return Registered { info: None, service: None, timed_out: false };
-    };
-    let (service, timed_out) = probe_result(&info, timeout);
-    Registered { info: Some(info), service, timed_out }
-}
+/// Cap on poll sleep while waiting in `SpawnClock::Cooldown` (`25ms -> 50ms -> 100ms -> 200ms -> 250ms`).
+const MAX_COOLDOWN_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Consecutive non-OpenCode HTTP `500` / unauthenticated `401` responses before treating a live
+/// registration as dangling and recruiting a fresh service without waiting out the cooldown.
+const NON_OPENCODE_REJECT_ATTEMPTS: u32 = 3;
+/// Minimum interval between re-probes of a rejected `service.json` registration so a transiently
+/// failing incumbent that recovers without rewriting `service.json` is still adopted without
+/// hammering loopback while a contender boots.
+const REJECTED_REPROBE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Service.discover() (packages/client/src/promise/service.ts:16-22).
 pub(super) fn discover(file: &Path, required_version: Option<&str>) -> Option<Endpoint> {
-    let found = registered(file, DEFAULT_TIMING.request_timeout).service?;
+    let info = read_info(file)?;
+    let mut agent = ProbeAgent::new(DEFAULT_TIMING.request_timeout);
+    let ProbeOutcome::Service(found) = probe_result(&info, &mut agent) else {
+        return None;
+    };
     if found.state != ServiceState::Ready || !found.compatible {
         return None;
     }
@@ -260,6 +117,10 @@ pub(super) fn discover(file: &Path, required_version: Option<&str>) -> Option<En
 }
 
 const STDERR_LIMIT: usize = 8 * 1024;
+/// A process the server started can inherit its stderr and keep the pipe open after the server
+/// exits, so EOF may never arrive. Wait up to this long after a failed exit for the reader thread
+/// to drain already-buffered output, then stop waiting (`stderrDrain`, `opencode#68281`).
+const STDERR_DRAIN: Duration = Duration::from_millis(100);
 
 /// Ensures an exited or released child process is reaped on Unix so detached `opencode-cli`
 /// contenders never accumulate as `<defunct>` zombies of the desktop process.
@@ -282,8 +143,16 @@ struct Contender {
     child: Option<Child>,
     pid: u32,
     stderr: Arc<Mutex<Vec<u8>>>,
+    stderr_eof: Arc<AtomicBool>,
     released: Arc<AtomicBool>,
-    exited: Option<ExitStatus>,
+    exited: Option<(ExitStatus, Instant)>,
+}
+
+/// The error shown when the service command can't even start, kept off the spawn path.
+#[cold]
+#[inline(never)]
+fn start_failed(e: std::io::Error) -> String {
+    format!("Failed to start server: {e}")
 }
 
 impl Contender {
@@ -291,16 +160,17 @@ impl Contender {
         let Some((program, args)) = command.split_first() else {
             return Err("Missing service command".into());
         };
-        let mut child = process::spawn_detached(program, args, env)
-            .map_err(|e| format!("Failed to start server: {e}"))?;
+        let mut child = process::spawn_detached(program, args, env).map_err(start_failed)?;
         let pid = child.id();
         let stderr = Arc::new(Mutex::new(Vec::new()));
+        let stderr_eof = Arc::new(AtomicBool::new(child.stderr.is_none()));
         let released = Arc::new(AtomicBool::new(false));
         if let Some(mut pipe) = child.stderr.take() {
             let buf = stderr.clone();
+            let eof = stderr_eof.clone();
             let flag = released.clone();
             // Drain stderr until EOF even after release so the detached server never hits SIGPIPE.
-            std::thread::Builder::new()
+            let spawned = std::thread::Builder::new()
                 .name("opencode-svc-stderr".into())
                 .spawn(move || {
                     let mut chunk = [0u8; 2048];
@@ -326,24 +196,33 @@ impl Contender {
                             }
                         }
                     }
-                })
-                .ok();
+                    eof.store(true, Ordering::Release);
+                });
+            if spawned.is_err() {
+                stderr_eof.store(true, Ordering::Release);
+            }
         }
-        Ok(Self { child: Some(child), pid, stderr, released, exited: None })
+        Ok(Self { child: Some(child), pid, stderr, stderr_eof, released, exited: None })
     }
 
     fn poll_exited(&mut self) -> Option<ExitStatus> {
-        if let Some(status) = self.exited {
-            return Some(status);
-        }
-        let child = self.child.as_mut()?;
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                self.exited = Some(status);
+        let (status, at) = match self.exited {
+            Some(pair) => pair,
+            None => {
+                let child = self.child.as_mut()?;
+                let Ok(Some(status)) = child.try_wait() else { return None };
+                let pair = (status, Instant::now());
+                self.exited = Some(pair);
                 self.child = None;
-                Some(status)
+                pair
             }
-            _ => None,
+        };
+        // Wait up to STDERR_DRAIN on a failed exit so buffered stderr lands even if a descendant
+        // keeps the pipe open (`packages/client/src/service-contender.ts:45-52`, `opencode#68281`).
+        if status.success() || self.stderr_eof.load(Ordering::Acquire) || at.elapsed() >= STDERR_DRAIN {
+            Some(status)
+        } else {
+            None
         }
     }
 
@@ -482,6 +361,14 @@ impl ContenderPool {
         self.contenders.push(contender);
         self.clock = SpawnClock::Cooldown(Instant::now());
     }
+
+    fn in_cooldown(&self) -> bool {
+        matches!(self.clock, SpawnClock::Cooldown(_))
+    }
+
+    fn has_contenders(&self) -> bool {
+        !self.contenders.is_empty()
+    }
 }
 
 impl Drop for ContenderPool {
@@ -520,11 +407,47 @@ enum RetryReport {
     Reported,
 }
 
+/// Consecutive abnormal probe responses observed for the same `service.json` registration.
+enum ProbeStreak {
+    None,
+    TimedOut { info: Box<Info>, count: u32 },
+    NonOpenCode { info: Box<Info>, count: u32 },
+    Rejected { info: Box<Info>, last_probe: Instant },
+}
+
+/// Exponential poll sleep backoff while waiting on `SpawnClock::Cooldown` (`25ms -> 250ms`),
+/// resetting to `base` when leaving cooldown, spawning/replacing/terminating a service, or
+/// leaving `ProbeStreak::Rejected`.
+struct PollBackoff {
+    base: Duration,
+    max: Duration,
+    current: Duration,
+}
+
+impl PollBackoff {
+    fn new(base: Duration) -> Self {
+        Self { base, max: base.max(MAX_COOLDOWN_POLL_INTERVAL), current: base }
+    }
+
+    fn reset(&mut self) {
+        self.current = self.base;
+    }
+
+    fn next_sleep(&mut self, in_cooldown: bool, remaining: Duration) -> Duration {
+        let wait = self.current;
+        self.current = if in_cooldown { self.current.saturating_mul(2).min(self.max) } else { self.base };
+        wait.min(remaining)
+    }
+}
+
 /// Service.ensure() (packages/client/src/promise/service.ts:24-95).
 pub(super) fn ensure(opts: &EnsureOptions<'_>, disposed: &AtomicBool) -> Result<Endpoint, String> {
     let deadline = Instant::now() + opts.timing.promise_timeout;
     let mut pool = ContenderPool::new(opts.timing);
-    let mut timeouts: Option<(Info, u32)> = None;
+    let mut agent = ProbeAgent::new(opts.timing.request_timeout);
+    let mut backoff = PollBackoff::new(opts.timing.poll_interval);
+    let mut streak = ProbeStreak::None;
+    let mut immediate_recruit_for: Option<Box<Info>> = None;
     let mut spawns: u32 = 0;
     let mut replaces: u32 = 0;
     let mut reported = RetryReport::Quiet;
@@ -540,32 +463,106 @@ pub(super) fn ensure(opts: &EnsureOptions<'_>, disposed: &AtomicBool) -> Result<
                 .unwrap_or_else(|| "Timed out waiting for the background service to start".into()));
         }
 
-        let reg = registered(opts.file, opts.timing.request_timeout);
-        if reg.timed_out
-            && let Some(info) = &reg.info
+        let info = read_info(opts.file);
+        if immediate_recruit_for
+            .as_deref()
+            .is_some_and(|prev| info.as_ref().is_none_or(|current| !same_registration(prev, current)))
         {
-            let count = match &timeouts {
-                Some((prev, n)) if same_info(prev, info) => n + 1,
-                _ => 1,
-            };
-            timeouts = Some((info.clone(), count));
-            if count >= 3 {
-                eprintln!("opencode-rune: background service (pid {}) is unresponsive; replacing it", info.pid);
-                pty_handoff::clear(opts.file);
-                // Evict first so if `info.pid` is a contender of ours, its reaper reaps it immediately
-                // on exit instead of `wait_until_stopped` stalling on a Unix zombie.
-                pool.evict(info.pid);
-                terminate(opts.file, info, opts.timing)?;
-                pool.recruit_now();
-                timeouts = None;
+            immediate_recruit_for = None;
+        }
+        let (outcome, probed_now) = match (&streak, &info) {
+            (ProbeStreak::Rejected { info: rejected, last_probe }, Some(current))
+                if same_registration(rejected, current) && last_probe.elapsed() < REJECTED_REPROBE_INTERVAL =>
+            {
+                (ProbeOutcome::AuthRejected, false)
             }
-        } else {
-            timeouts = None;
+            (_, Some(current)) => (probe_result(current, &mut agent), true),
+            (_, None) => (ProbeOutcome::Unavailable, false),
+        };
+
+        let mut dangling = false;
+        match (&outcome, &info) {
+            (ProbeOutcome::TimedOut, Some(current)) => {
+                let count = match &streak {
+                    ProbeStreak::TimedOut { info: prev, count } if same_info(prev, current) => count + 1,
+                    _ => 1,
+                };
+                if count >= 3 {
+                    eprintln!("opencode-rune: background service (pid {}) is unresponsive; replacing it", current.pid);
+                    pty_handoff::clear(opts.file);
+                    // Evict first so if `current.pid` is a contender of ours, its reaper reaps it immediately
+                    // on exit instead of `wait_until_stopped` stalling on a Unix zombie.
+                    pool.evict(current.pid);
+                    terminate(opts.file, current, opts.timing)?;
+                    pool.recruit_now();
+                    backoff.reset();
+                    streak = ProbeStreak::None;
+                } else {
+                    streak = ProbeStreak::TimedOut { info: Box::new(current.clone()), count };
+                }
+            }
+            (ProbeOutcome::AuthRejected, Some(current)) => {
+                dangling = true;
+                if let ProbeStreak::Rejected { info: prev, last_probe } = &mut streak
+                    && same_registration(prev, current)
+                {
+                    if probed_now {
+                        *last_probe = Instant::now();
+                    }
+                } else {
+                    eprintln!(
+                        "opencode-rune: registered background service (pid {}) rejected credentials; starting a fresh service",
+                        current.pid
+                    );
+                    streak = ProbeStreak::Rejected { info: Box::new(current.clone()), last_probe: Instant::now() };
+                    if !pool.has_contenders()
+                        && immediate_recruit_for.as_deref().is_none_or(|prev| !same_registration(prev, current))
+                    {
+                        immediate_recruit_for = Some(Box::new(current.clone()));
+                        pool.recruit_now();
+                    }
+                }
+            }
+            (ProbeOutcome::NonOpenCodeError, Some(current)) => {
+                if let ProbeStreak::Rejected { info: prev, last_probe } = &mut streak
+                    && same_registration(prev, current)
+                {
+                    dangling = true;
+                    *last_probe = Instant::now();
+                } else {
+                    let count = match &streak {
+                        ProbeStreak::NonOpenCode { info: prev, count } if same_registration(prev, current) => count + 1,
+                        _ => 1,
+                    };
+                    if count >= NON_OPENCODE_REJECT_ATTEMPTS {
+                        dangling = true;
+                        eprintln!(
+                            "opencode-rune: registered background service (pid {}) returned non-OpenCode errors; starting a fresh service",
+                            current.pid
+                        );
+                        streak = ProbeStreak::Rejected { info: Box::new(current.clone()), last_probe: Instant::now() };
+                        if !pool.has_contenders()
+                            && immediate_recruit_for.as_deref().is_none_or(|prev| !same_registration(prev, current))
+                        {
+                            immediate_recruit_for = Some(Box::new(current.clone()));
+                            pool.recruit_now();
+                        }
+                    } else {
+                        streak = ProbeStreak::NonOpenCode { info: Box::new(current.clone()), count };
+                    }
+                }
+            }
+            _ => {
+                if matches!(streak, ProbeStreak::Rejected { .. }) {
+                    backoff.reset();
+                }
+                streak = ProbeStreak::None;
+            }
         }
 
         let reaped_error = pool.reap();
 
-        if let Some(svc) = reg.service {
+        if let ProbeOutcome::Service(svc) = outcome {
             pool.service_answered();
             match decide(&svc, opts.version) {
                 Decision::Fail(err) => return Err(err),
@@ -585,16 +582,25 @@ pub(super) fn ensure(opts: &EnsureOptions<'_>, disposed: &AtomicBool) -> Result<
                     }
                     pool.evict(svc.info.pid);
                     let _ = stop(opts.file, pty, opts.timing);
+                    backoff.reset();
                 }
                 Decision::Wait => {}
             }
         } else {
             if let Some(failed) = reaped_error {
+                if !probed_now
+                    && let Some(current) = &info
+                    && let ProbeOutcome::Service(svc) = probe_result(current, &mut agent)
+                    && decide(&svc, opts.version) == Decision::Reuse
+                {
+                    pty_handoff::complete(opts.file, &svc.info);
+                    return Ok(svc.endpoint);
+                }
                 return Err(failed);
             }
             // Match service-contender.ts:100-108: give a live booting registration one spawn
-            // delay before competing, while a stale registration from a dead PID recruits at once.
-            let live_reg = reg.info.as_ref().is_some_and(|i| process::is_alive(i.pid));
+            // delay before competing, while a stale or rejected registration recruits at once.
+            let live_reg = !dangling && info.as_ref().is_some_and(|i| process::is_alive(i.pid));
             if pool.should_recruit(live_reg) {
                 spawns = spawns.saturating_add(1);
                 let child_env = pty_handoff::environment(opts.file, opts.env);
@@ -611,10 +617,14 @@ pub(super) fn ensure(opts: &EnsureOptions<'_>, disposed: &AtomicBool) -> Result<
                     }
                 }
                 pool.add(contender);
+                backoff.reset();
             }
         }
 
-        std::thread::sleep(opts.timing.poll_interval);
+        let wait = backoff.next_sleep(pool.in_cooldown(), deadline.saturating_duration_since(Instant::now()));
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
     }
 }
 
@@ -631,13 +641,15 @@ pub(super) fn stop(file: &Path, pty: PtyMode, timing: EnsureTiming) -> Result<()
     Ok(())
 }
 
-fn wait_until_stopped(pid: u32, timing: EnsureTiming) -> bool {
-    for attempt in 0..=timing.stop_poll_attempts {
+/// 50ms cadence bounded by `attempts`, for stop escalation
+/// (`packages/client/src/effect/service.ts:166-168`).
+fn wait_until_stopped(pid: u32, interval: Duration, attempts: u32) -> bool {
+    for attempt in 0..=attempts {
         if !process::is_alive(pid) {
             return true;
         }
-        if attempt < timing.stop_poll_attempts {
-            std::thread::sleep(timing.stop_poll_interval);
+        if attempt < attempts {
+            std::thread::sleep(interval);
         }
     }
     false
@@ -649,10 +661,13 @@ fn terminate(file: &Path, info: &Info, timing: EnsureTiming) -> Result<(), Strin
     if !same_info(&current, info) {
         return Ok(());
     }
-    process::terminate_graceful(info.pid);
-    if !wait_until_stopped(info.pid, timing) {
+    let signaled = process::terminate_graceful(info.pid);
+    if !(signaled && wait_until_stopped(info.pid, timing.stop_poll_interval, timing.stop_poll_attempts))
+        && process::is_alive(info.pid)
+    {
         process::terminate_force(info.pid);
-        if !wait_until_stopped(info.pid, timing) {
+        let force_attempts = timing.stop_poll_attempts.min(FORCE_STOP_POLL_ATTEMPTS);
+        if !wait_until_stopped(info.pid, timing.stop_poll_interval, force_attempts) {
             return Err(format!("Server process {} is still running", info.pid));
         }
     }
