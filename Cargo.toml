@@ -145,6 +145,15 @@ naga = { git = "https://github.com/anomalyco/rune", rev = "720a619c8cc7696a5abbd
 debug = false
 opt-level = 2
 
+# Fork-only: Rune's macOS dot-cycle host (rune `platform/macos/dot_cycle.rs`, pin 720a619) sends `-[NSColor CGColor]`
+# typed as `*const c_void`; on macOS 27 the colour is an `NSColorSpaceColor` whose method is encoded
+# `^{CGColor=}`, and objc2's debug-assertions check of every message's encoding panics ("invalid message
+# send") on the first spinner shown. Only the check is switched off (it is `#[cfg(debug_assertions)]` inside
+# objc2); the app's own debug_assertions, and so its data folder, stay as they are. Drop this once upstream types
+# the send.
+[profile.dev.package."objc2@0.6.5"]
+debug-assertions = false
+
 [profile.dev.package.project-icon]
 opt-level = 3
 [profile.dev.package.rune]
