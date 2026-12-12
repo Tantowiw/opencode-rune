@@ -208,12 +208,37 @@ pub fn expand(dir: &str) -> String {
     identity(dir, home().as_deref())
 }
 
+/// `GET /api/config` with each global document's `info` read again from its file on disk, when that
+/// file is plain JSON. The server leaves a provider's own `settings` out of what it answers (since
+/// CLI dev-14xx; they can hold an API key), so `configDir` — the active folder — is only in the
+/// file. Only for a local server, whose files these are. Off the UI thread.
+pub(super) fn read_config(srv: &Server) -> Result<Value, String> {
+    let mut config = srv.get("/api/config").map_err(|e| e.to_string())?;
+    let wrapped = config["data"].is_array();
+    let list = if wrapped { &mut config["data"] } else { &mut config };
+    if let Some(items) = list.as_array_mut() {
+        let end = items.iter().position(|e| e["type"] == "directory").unwrap_or(items.len());
+        for doc in items[..end].iter_mut().filter(|e| e["type"] == "document") {
+            let Some(path) = doc["path"].as_str().map(Path::new) else { continue };
+            if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) {
+                continue;
+            }
+            if let Ok(text) = fs::read_to_string(path)
+                && let Ok(info @ Value::Object(_)) = serde_json::from_str::<Value>(&text)
+            {
+                doc["info"] = info;
+            }
+        }
+    }
+    Ok(config)
+}
+
 /// Reads the server's config and works out the folders. Off the UI thread.
 pub fn probe(srv: &Server) -> Result<Snapshot, Why> {
     if !srv.is_local() {
         return Err(Why::NotLocal);
     }
-    let config = srv.get("/api/config").map_err(|_| Why::Request)?;
+    let config = read_config(srv).map_err(|_| Why::Request)?;
     plain_json_target(&config)?;
     snapshot(&config, home().as_deref())
 }
@@ -223,7 +248,7 @@ pub fn save(srv: &Server, choice: Choice<'_>) -> Result<(), String> {
     if !srv.is_local() {
         return Err("Can't switch: the server isn't on this computer".to_owned());
     }
-    let config = srv.get("/api/config").map_err(|e| e.to_string())?;
+    let config = read_config(srv)?;
     let path = plain_json_target(&config).map_err(|why| match why {
         Why::NotPlainJson => "Can't switch: config isn't plain JSON".to_owned(),
         Why::NoConfig => "Can't switch: no global config file".to_owned(),
