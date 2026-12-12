@@ -125,7 +125,7 @@ pub fn run(srv: &Server, edit: &Edit) -> Result<Report, String> {
     if !srv.is_local() {
         return Err("Can't update models: the server isn't on this computer".to_owned());
     }
-    let config = srv.get("/api/config").map_err(|e| e.to_string())?;
+    let config = super::config::read_config(srv)?;
     let path = config::plain_json_target(&config).map_err(|why| match why {
         Why::NotPlainJson => "Can't update models: config isn't plain JSON".to_owned(),
         Why::NoConfig => "Can't update models: no global config file".to_owned(),
